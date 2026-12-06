@@ -18,6 +18,7 @@ import (
 	"github.com/Autumn-27/artex/internal/einoruntime/middleware"
 	"github.com/Autumn-27/artex/internal/einoruntime/runner"
 	"github.com/cloudwego/eino/adk"
+	"github.com/cloudwego/eino/compose"
 	"github.com/cloudwego/eino/schema"
 )
 
@@ -148,6 +149,11 @@ type Engine struct {
 	// onInterrupt records Eino checkpoint IDs on intercept_pending rows when a worker
 	// pauses on a StatefulInterrupt approval gate.
 	onInterrupt func(cpID string, recs []runner.InterruptRecord)
+
+	// Top-level Eino compose.Graph orchestrating gate -> planner -> goal_verify -> worker_dispatch.
+	graphOnce sync.Once
+	taskGraph compose.Runnable[*TaskGraphState, *TaskGraphState]
+	workWake  sync.Map // taskID -> chan struct{} (buf 1) for immediate worker wakeup
 }
 
 // SetInterruptHandler registers a callback invoked whenever a worker pauses for
@@ -295,6 +301,7 @@ func (e *Engine) StopTask(taskID string) {
 	e.coordStarted.Delete(taskID)
 	e.clockMu.Unlock()
 	e.inflight.Delete(taskID)
+	e.workWake.Delete(taskID)
 	e.deleteMu.Lock()
 	e.deleting.Delete(taskID)
 	e.deleteMu.Unlock()
@@ -814,9 +821,8 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 	heartbeat := time.NewTimer(interval)
 	defer heartbeat.Stop()
 
-	// runRound 跑一轮规划(含 debounce 合并 + 各 guard)。src 仅用于日志区分触发来源。
+	// runRound 跑一轮规划(含 debounce 合并)，经 Eino compose.Graph 执行 gate -> planner -> goal_verify -> worker_dispatch。
 	runRound := func(src string) {
-		// debounce: coalesce a burst of changes into one planning round
 		timer := time.NewTimer(e.debounce)
 	drain:
 		for {
@@ -826,85 +832,9 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 				break drain
 			}
 		}
-		planner, _ := e.snapshotFor(t)
-		if planner == nil {
-			return // idle until LLM configured
+		if _, err := e.runPlanGraph(ctx, t, src); err != nil && ctx.Err() == nil {
+			log.Printf("[engine] task %s graph round failed: %v", t.ID, err)
 		}
-		if e.IsPaused(t.ID) {
-			return // user-paused: don't plan
-		}
-		if e.IsDeleting(t.ID) {
-			return
-		}
-		// terminal task (goals all met → done, or failed): the run is over. A
-		// resume/nudge — e.g. auto-resume of the active task on restart — must NOT
-		// re-plan (it would burn an LLM round and re-confirm a settled result).
-		if isTerminalStatus(t.lifecycleSnapshot().Status) {
-			return
-		}
-		// 任务级超时收尾中:丢弃普通唤醒——worker 收尾写回、Resume 的 Notify 都不再
-		// 触发常规规划轮;终局那一轮由协调器(settleTask)直接驱动,不走这里。
-		if e.isSettling(t.ID) {
-			return
-		}
-		// goalless（人工直投）分支：任务已无 open 目标时 planner 不跑——跑了会重判
-		// met→cancelExec 杀掉用户经主 agent 直投的意图。是否结束改由 frontier 决定：
-		// 还有 open/running 意图 → 保持 running、静默等待；意图已全部跑干 → 落 done。
-		// 整段纯 Go、不触发任何 LLM 调用，也不打规划轮 marker。
-		if open, err := t.Store.HasOpenGoal(); err == nil && !open {
-			t.drainTriggers() // 丢弃累积的 done/finding 触发，避免 goalless 长会话里无界增长
-			if active, err := t.Store.HasActiveIntent(); err == nil && !active {
-				// frontier 抽干且无在跑意图 → 收尾。用 Guarded 版做 CAS，避免踩到并发的
-				// pause/delete/超时收尾的状态转换。
-				if won, err := e.m.SetTaskStatusGuarded(t.ID, "done"); err != nil {
-					log.Printf("[goalless] task %s 收尾落 done 失败: %v", t.ID, err)
-				} else if won {
-					e.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
-						Summary: "目标已全部达成，直投意图已执行完毕，任务结束"})
-				}
-			}
-			return // goalless 分支永不进入 planner.Plan
-		}
-		if !e.beginTaskOperation(t.ID) {
-			return
-		}
-		defer e.decInflight(t.ID)
-		e.stampFirstRun(t) // 首次真正规划 → 盖 first_run_at + 算 deadline(仅带 timeout 的任务)
-		e.touch(t.ID)
-		emit := func(r db.Activity) { e.emitActivity(t, r) }
-		ectx := e.clockCtx(e.execContextFor(ctx, t.ID), t, false) // cancellable by Pause; 带任务 deadline
-		if ectx.Err() != nil || e.IsDeleting(t.ID) {
-			return
-		}
-		log.Printf("[planner] task %s 规划中…(%s 触发)", t.ID, src)
-		// round marker: each Plan() is one planner round; emit a boundary so the
-		// UI can separate rounds in the transcript (kind='round').
-		e.emitActivity(t, db.Activity{Worker: "planner", Kind: "round",
-			Summary: fmt.Sprintf("第 %d 轮规划", e.nextPlannerRound(t.ID))})
-		// what fired this round (worker done / finding; may be several — debounce
-		// coalesces a burst; empty for time/heartbeat wakes).
-		triggers := t.drainTriggers()
-		taskIDInt, _ := strconv.ParseInt(t.ID, 10, 64)
-		e.BeginLLMCall(t.ID)
-		met, reason, err := planner.Plan(ectx, taskIDInt, e.m.assets, t.Store, t.Goal, triggers, emit)
-		e.EndLLMCall(t.ID)
-		switch {
-		case err != nil && ectx.Err() == nil:
-			log.Printf("[planner] task %s 规划出错: %v", t.ID, err)
-		case met:
-			log.Printf("[planner] task %s 判定目标达成: %s", t.ID, reason)
-			// 所有目标达成 → 持久化任务状态为 done（前端 DTO 会优先展示该终态）。
-			if err := e.m.SetTaskStatus(t.ID, "done"); err != nil {
-				log.Printf("[planner] task %s 标记完成落库失败: %v", t.ID, err)
-			}
-			// 任务已判完成 → 立刻取消在跑的 worker：它们手头的意图跑出来也没意义了。
-			// 下一轮 worker 循环撞终态门就不再领新意图;被取消的这批走下方"任务已完成"分支
-			// 归为 stopped(而非 blocked)。
-			e.cancelExec(t.ID, agent.AbortGoalMet)
-		default:
-			log.Printf("[planner] task %s 规划完成", t.ID)
-		}
-		e.touch(t.ID)
 	}
 
 	for {
@@ -962,8 +892,16 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, name string) {
 		}
 		claimed := e.runWorkerStep(ctx, t, name, worker)
 		e.decInflight(t.ID)
-		if !claimed && sleepCtx(ctx, 800*time.Millisecond) {
-			return
+		if !claimed {
+			timer := time.NewTimer(800 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-e.workWakeChan(t.ID):
+				timer.Stop()
+			case <-timer.C:
+			}
 		}
 	}
 }
