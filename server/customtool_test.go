@@ -92,6 +92,9 @@ func TestExecPython(t *testing.T) {
 		if err != nil {
 			t.Skip("python3 unavailable")
 		}
+		if err := exec.Command(interp, "--version").Run(); err != nil {
+			t.Skipf("python3 unusable (%v)", err)
+		}
 	}
 
 	code := `import json,sys,os
@@ -134,19 +137,16 @@ func TestRunHTTPTool(t *testing.T) {
 		"headers": map[string]string{"Authorization": "Bearer {token}"},
 		"body":    `{"flag":"{flag}"}`,
 	})
-	res, err := (&Server{}).runHTTPTool(context.Background(), execRaw,
-		map[string]any{"flag": "CTF{x}", "token": "sekret"}, nil)
-	if err != nil {
-		t.Fatalf("runHTTPTool: %v", err)
-	}
-	if res.IsError || len(res.Content) == 0 {
-		t.Fatalf("unexpected result: %+v", res)
+	outStr, isErr := (&Server{}).runHTTPTool(context.Background(), execRaw,
+		map[string]any{"flag": "CTF{x}", "token": "sekret"})
+	if isErr || outStr == "" {
+		t.Fatalf("unexpected result: isErr=%v out=%q", isErr, outStr)
 	}
 	var out struct {
 		Status int    `json:"status"`
 		Body   string `json:"body"`
 	}
-	_ = json.Unmarshal([]byte(res.Content[0].Text), &out)
+	_ = json.Unmarshal([]byte(outStr), &out)
 
 	if gotMethod != "POST" {
 		t.Fatalf("method: %q", gotMethod)
@@ -182,11 +182,10 @@ func TestHTTPToolTruncatesLargeBody(t *testing.T) {
 	defer srv.Close()
 
 	execRaw, _ := json.Marshal(map[string]any{"method": "GET", "url": srv.URL})
-	res, err := (&Server{}).runHTTPTool(context.Background(), execRaw, map[string]any{}, nil)
-	if err != nil {
-		t.Fatalf("runHTTPTool: %v", err)
+	out, isErr := (&Server{}).runHTTPTool(context.Background(), execRaw, map[string]any{})
+	if isErr {
+		t.Fatalf("runHTTPTool failed: %s", out)
 	}
-	out := res.Flatten()
 	if len(out) >= 40000 {
 		t.Fatalf("oversized http body was not truncated: len=%d", len(out))
 	}

@@ -4,13 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	actool "github.com/Autumn-27/norma/tool"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	einotools "github.com/Autumn-27/artex/internal/einoruntime/tools"
+	einotool "github.com/cloudwego/eino/components/tool"
 )
 
 func TestAsyncExecutionOwnershipAndCancellation(t *testing.T) {
@@ -18,27 +20,27 @@ func TestAsyncExecutionOwnershipAndCancellation(t *testing.T) {
 	defer m.Close()
 	m.opts.ToolWaitSeconds = 0
 	stopped := make(chan struct{})
-	tool := m.Wrap(actool.Build(actool.Spec{Name: "mcp__test__wait", Run: func(ctx context.Context, _ json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+	wrapped := m.Wrap(einotools.NewFuncTool("mcp__test__wait", "wait", map[string]any{"type": "object"}, false, false, func(ctx context.Context, _ string) (string, error) {
 		<-ctx.Done()
 		close(stopped)
-		return actool.Errorf(ctx.Err().Error()), nil
-	}}))
-	r, err := tool.Call(t.Context(), json.RawMessage(`{}`), nil)
-	if err != nil || r.IsError {
-		t.Fatal(r, err)
+		return "Error: " + ctx.Err().Error(), nil
+	})).(einotool.InvokableTool)
+	out, err := wrapped.InvokableRun(t.Context(), `{}`)
+	if err != nil || strings.HasPrefix(out, "Error:") {
+		t.Fatal(out, err)
 	}
 	var status struct {
 		ID string `json:"execution_id"`
 	}
-	if json.Unmarshal([]byte(r.Flatten()), &status) != nil || status.ID == "" {
-		t.Fatal(r.Flatten())
+	if json.Unmarshal([]byte(out), &status) != nil || status.ID == "" {
+		t.Fatal(out)
 	}
 	other := New(t.Context())
 	defer other.Close()
 	in, _ := json.Marshal(map[string]string{"execution_id": status.ID})
-	res, _ := other.Tools()[0].Call(t.Context(), in, nil)
-	if !res.IsError {
-		t.Fatal("cross-session execution readable")
+	res, _ := other.Tools()[0].(einotool.InvokableTool).InvokableRun(t.Context(), string(in))
+	if !strings.HasPrefix(res, "Error:") {
+		t.Fatal("cross-session execution readable:", res)
 	}
 	m.Close()
 	select {
@@ -54,11 +56,12 @@ func TestRecipeProcessUsesLiteralArgv(t *testing.T) {
 		t.Fatal(err)
 	}
 	arg := `literal $(echo injected); & space`
-	r, err := RunCommand(t.Context(), exe, []string{"-test.run=TestRecipeProcessHelper", "--", arg}, &actool.ToolContext{WorkingDir: t.TempDir(), Env: []string{"ARTEX_RECIPE_HELPER=1"}}, 0)
-	if err != nil || r.IsError || !strings.Contains(r.Flatten(), arg) {
-		t.Fatalf("%v %s", err, r.Flatten())
+	r, err := RunCommand(t.Context(), exe, []string{"-test.run=TestRecipeProcessHelper", "--", arg}, einotools.RunContext{WorkingDir: t.TempDir(), Env: []string{"ARTEX_RECIPE_HELPER=1"}}, 0)
+	if err != nil || r.IsError || !strings.Contains(r.Text, arg) {
+		t.Fatalf("%v %s", err, r.Text)
 	}
 }
+
 func TestRecipeProcessHelper(t *testing.T) {
 	if os.Getenv("ARTEX_RECIPE_HELPER") != "1" {
 		return
@@ -97,9 +100,9 @@ func TestRecipeCancellationStopsDescendants(t *testing.T) {
 	dir := t.TempDir()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	done := make(chan actool.Result, 1)
+	done := make(chan CommandResult, 1)
 	go func() {
-		r, _ := RunCommand(ctx, exe, []string{"-test.run=TestRecipeProcessHelper", "--", "spawn-child"}, &actool.ToolContext{WorkingDir: dir, Env: []string{"ARTEX_RECIPE_HELPER=1"}}, 0)
+		r, _ := RunCommand(ctx, exe, []string{"-test.run=TestRecipeProcessHelper", "--", "spawn-child"}, einotools.RunContext{WorkingDir: dir, Env: []string{"ARTEX_RECIPE_HELPER=1"}}, 0)
 		done <- r
 	}()
 	path := filepath.Join(dir, "heartbeat")
@@ -145,8 +148,8 @@ func TestRecipeIdleWatchdog(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 	defer cancel()
-	r, e := RunCommand(ctx, exe, []string{"-test.run=TestRecipeProcessHelper", "--", "quiet"}, &actool.ToolContext{WorkingDir: t.TempDir(), Env: []string{"ARTEX_RECIPE_HELPER=1"}}, 50*time.Millisecond)
+	r, e := RunCommand(ctx, exe, []string{"-test.run=TestRecipeProcessHelper", "--", "quiet"}, einotools.RunContext{WorkingDir: t.TempDir(), Env: []string{"ARTEX_RECIPE_HELPER=1"}}, 50*time.Millisecond)
 	if e != nil || !r.IsError || ctx.Err() != nil {
-		t.Fatalf("idle watchdog failed: %v %s", e, r.Flatten())
+		t.Fatalf("idle watchdog failed: %v %s", e, r.Text)
 	}
 }

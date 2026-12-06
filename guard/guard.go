@@ -1,10 +1,8 @@
 // Package guard implements the safety boundary layer (docs §11): an audit log,
 // user-configured intercept-rule evaluation, and Observer/G5 failure attribution.
-// Every tool call passes through the PreToolUse hook before executing.
-// (The RoE authorization-scope mechanism was removed; a replacement may be added
-// later.) Destructive/exfil gating is no longer hard-coded here — it lives in the
-// DB intercept rules (seeded as ordinary [内置] rules, so users can disable or
-// delete them), evaluated via applyIntercept.
+// Every tool call passes through Eino's GuardInterruptMiddleware before executing.
+// Destructive/exfil gating lives in the DB intercept rules (seeded as ordinary
+// [内置] rules, so users can disable or delete them), evaluated via PreToolUse.
 package guard
 
 import (
@@ -15,7 +13,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/intercept"
-	"github.com/Autumn-27/norma/hook"
+	"github.com/Autumn-27/artex/internal/einoruntime/middleware"
 )
 
 // AuditEntry records one gated tool call.
@@ -27,103 +25,108 @@ type AuditEntry struct {
 	Command string `json:"command,omitempty"`
 }
 
-// Guard enforces the side-effect policy via agent-core hooks.
+// Guard enforces the side-effect policy and implements middleware.GuardEvaluator.
 type Guard struct {
 	mu          sync.Mutex
 	audit       []AuditEntry
 	attrib      map[string]int // failure attribution counts (Observer / G5)
-	reg         *hook.Registry
-	interceptor *intercept.Interceptor // optional; nil disables user-configured rules
+	interceptor *intercept.Interceptor
 }
 
-// New creates a Guard without user-configured intercept rules (used for pentest
-// tasks where the Interceptor is not yet available).
-func New() *Guard { return newGuard(nil) }
+var _ middleware.GuardEvaluator = (*Guard)(nil)
+
+// New creates a Guard without user-configured intercept rules.
+func New() *Guard { return &Guard{attrib: map[string]int{}} }
 
 // NewWithInterceptor creates a Guard with user-configured intercept rules.
-func NewWithInterceptor(ic *intercept.Interceptor) *Guard { return newGuard(ic) }
-
-func newGuard(ic *intercept.Interceptor) *Guard {
-	g := &Guard{attrib: map[string]int{}, interceptor: ic}
-	g.reg = hook.NewRegistry().
-		On(hook.PreToolUse, g.preToolUse).
-		On(hook.PostToolUse, g.postToolUse)
-	return g
+func NewWithInterceptor(ic *intercept.Interceptor) *Guard {
+	return &Guard{attrib: map[string]int{}, interceptor: ic}
 }
 
-// Hooks returns the hook registry to attach to an agent session.
-func (g *Guard) Hooks() *hook.Registry { return g.reg }
+type steerGuard struct {
+	*Guard
+	drain func() (string, bool)
+}
 
-func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
-	// SDK deferred dispatch calls the inner tool directly. Review its real name
-	// and arguments, then re-envelope an approved edit for ExecuteExtraTool.
-	if ev.ToolName == "ExecuteExtraTool" {
-		var in struct {
-			Name   string          `json:"tool_name"`
-			Params json.RawMessage `json:"params"`
-		}
-		if json.Unmarshal(ev.Input, &in) != nil || in.Name == "" || in.Name == "ExecuteExtraTool" {
-			return g.block(ev.ToolName, "invalid deferred tool call", "")
-		}
-		if len(in.Params) == 0 {
-			in.Params = json.RawMessage(`{}`)
-		}
-		res := g.preToolUse(ctx, hook.Event{Type: ev.Type, ToolName: in.Name, Input: in.Params})
-		if len(res.UpdatedInput) > 0 {
-			in.Params = res.UpdatedInput
-			res.UpdatedInput, _ = json.Marshal(map[string]any{"tool_name": in.Name, "params": in.Params})
-		}
-		return res
+// WithSteer wraps g with a per-run steering channel drainer without mutating g,
+// making it safe to share one Guard across concurrent workers.
+func WithSteer(g *Guard, drain func() (string, bool)) middleware.GuardEvaluator {
+	if g == nil {
+		g = New()
+	}
+	if drain == nil {
+		return g
+	}
+	return &steerGuard{Guard: g, drain: drain}
+}
+
+func (s *steerGuard) DrainSteer(_ context.Context) (string, bool) {
+	if s.drain == nil {
+		return "", false
+	}
+	return s.drain()
+}
+
+// DrainSteer is a no-op on a bare Guard; use WithSteer to bind a session steerBox.
+func (g *Guard) DrainSteer(_ context.Context) (string, bool) { return "", false }
+
+type pendingAskPayload struct {
+	dec     intercept.Decision
+	callCtx context.Context
+}
+
+// PreToolUse evaluates intercept rules and the optional LLM fallback judge.
+func (g *Guard) PreToolUse(ctx context.Context, toolName string, input json.RawMessage) middleware.GuardVerdict {
+	if len(input) == 0 {
+		input = json.RawMessage(`{}`)
 	}
 	// Extract the shell-command surface for the audit log: Bash + the interactive-shell
-	// tools (shell_open's command, shell_send's text). Destructive/exfil gating is no
-	// longer hard-coded here — it now lives in the DB intercept rules, evaluated by
-	// applyIntercept below. Other tools record an empty command.
+	// tools (shell_open's command, shell_send's text). Destructive/exfil gating lives
+	// in the DB intercept rules evaluated below.
 	var cmd string
-	switch ev.ToolName {
+	switch toolName {
 	case "Bash", "shell_open":
 		var in struct {
 			Command string `json:"command"`
 		}
-		_ = json.Unmarshal(ev.Input, &in)
+		_ = json.Unmarshal(input, &in)
 		cmd = in.Command
 	case "shell_send":
 		var in struct {
 			Text string `json:"text"`
 		}
-		_ = json.Unmarshal(ev.Input, &in)
+		_ = json.Unmarshal(input, &in)
 		cmd = in.Text
 	}
-	g.record(ev.ToolName, "allow", "", cmd)
-	return g.applyIntercept(ctx, ev)
+	g.record(toolName, "allow", "", cmd)
+	return g.applyIntercept(ctx, toolName, input)
 }
 
 // applyIntercept evaluates user-configured intercept rules against the tool call.
 // Both rules and the fallback judge receive the complete tool input.
-func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
-	if g.interceptor == nil {
-		return hook.Result{}
+func (g *Guard) applyIntercept(ctx context.Context, toolName string, input json.RawMessage) middleware.GuardVerdict {
+	if g.interceptor == nil || !g.interceptor.IsToolEnabled(toolName) {
+		return middleware.GuardVerdict{Action: "allow"}
 	}
-	if !g.interceptor.IsToolEnabled(ev.ToolName) {
-		return hook.Result{}
-	}
-	ctx = intercept.WithCall(ctx, ev.ToolName, ev.Input)
-	dec, matched := g.interceptor.Match(ev.ToolName, ev.Input)
+	callCtx := intercept.WithCall(ctx, toolName, input)
+	dec, matched := g.interceptor.Match(toolName, input)
 	if !matched {
 		// No rule matched. Ask the LLM fallback judge (if enabled); when it is off
 		// or unwired, keep current behavior and allow.
-		d, judged := g.interceptor.Judge(ctx, ev.ToolName, ev.Input)
+		d, judged := g.interceptor.Judge(callCtx, toolName, input)
 		if !judged {
-			return hook.Result{}
+			return middleware.GuardVerdict{Action: "allow"}
 		}
 		dec = d
 	}
-	original := ev.Input
+	original := input
+	effective := input
 	if (dec.Action == "allow" || dec.Action == "ask") && len(dec.EditedArguments) > 0 {
-		if rule, matched := g.interceptor.Match(ev.ToolName, dec.EditedArguments); matched && rule.Action != "allow" {
+		if rule, ruleMatched := g.interceptor.Match(toolName, dec.EditedArguments); ruleMatched && rule.Action != "allow" {
 			if rule.Action == "deny" {
-				g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), rule, ev.ToolName, dec.EditedArguments, "denied")
-				return g.block(ev.ToolName, systemBlockMessage(rule.Message), "")
+				g.interceptor.Log(callCtx, intercept.ConvIDFromContext(ctx), rule, toolName, dec.EditedArguments, "denied")
+				g.record(toolName, "block", rule.Message, "")
+				return middleware.GuardVerdict{Action: "deny", Reason: rule.Message}
 			}
 			dec.Action = "ask"
 		}
@@ -131,7 +134,7 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
 			dec.Action = "ask"
 		}
 		dec.Message += "\n改参规则：" + dec.RuleCode + "\n原参数：" + string(original) + "\n执行参数：" + string(dec.EditedArguments)
-		ev.Input = dec.EditedArguments
+		effective = dec.EditedArguments
 		// Rewrites requiring review never inherit an auto-allow timeout.
 		dec.TimeoutEnabled = true
 		dec.TimeoutSeconds = 300
@@ -139,66 +142,82 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
 	}
 	switch dec.Action {
 	case "deny":
-		// 观测:deny 命中不阻塞审批,直接记一条 denied（历史/任务拦截页可见）。
-		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, "denied")
-		return g.block(ev.ToolName, systemBlockMessage(dec.Message), "")
+		g.interceptor.Log(callCtx, intercept.ConvIDFromContext(ctx), dec, toolName, effective, "denied")
+		g.record(toolName, "block", dec.Message, "")
+		return middleware.GuardVerdict{Action: "deny", Reason: dec.Message}
 	case "allow":
-		// Record explicit rule and model approvals so review details remain auditable.
-		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, "allowed")
-		return hook.Result{UpdatedInput: dec.EditedArguments}
+		g.interceptor.Log(callCtx, intercept.ConvIDFromContext(ctx), dec, toolName, effective, "allowed")
+		return middleware.GuardVerdict{Action: "allow", EditedInput: dec.EditedArguments}
 	case "ask":
-		// If the worker context is already cancelled (task stopped / killed), block
-		// immediately without creating a pending record — avoids orphaned DB entries
-		// and makes execOne complete fast, reducing the race against drainSynthetic.
 		if ctx.Err() != nil {
-			return g.block(ev.ToolName, systemBlockMessage("工作已取消，平台安全管控阻止执行"), "")
+			reason := "工作已取消，平台安全管控阻止执行"
+			g.record(toolName, "block", reason, "")
+			return middleware.GuardVerdict{Action: "deny", Reason: reason}
 		}
-		convID := intercept.ConvIDFromContext(ctx)
-		if !g.interceptor.HandleAsk(ctx, convID, dec, ev.ToolName, ev.Input) {
-			return g.block(ev.ToolName, systemBlockMessage("人工审批未通过（用户拒绝或审批超时）"), "")
+		return middleware.GuardVerdict{
+			Action:         "ask",
+			Reason:         dec.Message,
+			EditedInput:    dec.EditedArguments,
+			TimeoutEnabled: dec.TimeoutEnabled,
+			TimeoutSeconds: dec.TimeoutSeconds,
+			TimeoutAction:  dec.TimeoutAction,
+			Decision:       pendingAskPayload{dec: dec, callCtx: callCtx},
 		}
-		return hook.Result{UpdatedInput: dec.EditedArguments}
 	}
-	return hook.Result{}
+	return middleware.GuardVerdict{Action: "allow"}
 }
 
-// systemBlockMessage frames an intercept block as an ARTEX platform-governance
-// decision so the agent does not mistake it for a target-side defense.
-//
-// The bare reasons ("禁止执行此工具" / "用户拒绝") read exactly like a WAF/403 on
-// the target, so a pentest agent's instinct is to bypass them — rewrite the
-// command, swap the payload, re-encode, retry. That is both futile (the platform
-// blocks the class of action, not one string) and wrong (it's a policy decision,
-// not an obstacle to defeat). This prefix states plainly that the block comes
-// from the platform, is not the target's protection, and that the operation is
-// forbidden — so the agent pivots to another approach instead of evading it.
-// Audit/history rows keep the raw reason (see Interceptor.Log); only the
-// model-facing tool_result carries this framing.
-func systemBlockMessage(reason string) string {
-	return "【ARTEX 平台管控·非目标防御】此调用被平台拦截。" +
-		"原因：" + reason + "。此操作被禁止。"
+// CreatePendingApproval persists an intercept_pending row and emits the inline
+// approval activity card before Eino triggers StatefulInterrupt.
+func (g *Guard) CreatePendingApproval(ctx context.Context, toolName string, input json.RawMessage, verdict middleware.GuardVerdict) (int64, error) {
+	if g.interceptor == nil {
+		return 0, nil
+	}
+	convID := intercept.ConvIDFromContext(ctx)
+	callCtx := ctx
+	dec := intercept.Decision{
+		Action:         "ask",
+		Message:        verdict.Reason,
+		TimeoutEnabled: verdict.TimeoutEnabled,
+		TimeoutSeconds: verdict.TimeoutSeconds,
+		TimeoutAction:  verdict.TimeoutAction,
+	}
+	if p, ok := verdict.Decision.(pendingAskPayload); ok {
+		dec = p.dec
+		if p.callCtx != nil {
+			callCtx = p.callCtx
+		}
+	}
+	return g.interceptor.CreatePending(callCtx, convID, dec, toolName, input)
+}
+
+// CompletePending records the execution result of a checkpoint-resumed approval.
+func (g *Guard) CompletePending(pendingID int64, output string, isErr bool) {
+	if g == nil || g.interceptor == nil || pendingID <= 0 {
+		return
+	}
+	g.interceptor.CompletePending(pendingID, output, isErr)
 }
 
 var reBlocked = regexp.MustCompile(`(?i)\b(403|forbidden|waf|blocked|rate.?limit|429|captcha|denied)\b`)
 
-// postToolUse is the Observer failure-attribution hook (G5): it classifies tool
+// PostToolUse is the Observer failure-attribution hook (G5): it classifies Bash
 // results into blocked / error / ok so the planner can change strategy instead
 // of giving up at a WAF.
-func (g *Guard) postToolUse(_ context.Context, ev hook.Event) hook.Result {
-	if ev.ToolName != "Bash" {
-		return hook.Result{}
+func (g *Guard) PostToolUse(_ context.Context, toolName string, _ json.RawMessage, output string, isErr bool) {
+	if toolName != "Bash" {
+		return
 	}
 	class := "ok"
 	switch {
-	case reBlocked.Match(ev.Result):
+	case reBlocked.MatchString(output):
 		class = "blocked"
-	case ev.IsError:
+	case isErr:
 		class = "error"
 	}
 	g.mu.Lock()
 	g.attrib[class]++
 	g.mu.Unlock()
-	return hook.Result{}
 }
 
 // Attributions returns failure-attribution counts (Observer / G5).
@@ -210,11 +229,6 @@ func (g *Guard) Attributions() map[string]int {
 		out[k] = v
 	}
 	return out
-}
-
-func (g *Guard) block(tool, reason, cmd string) hook.Result {
-	g.record(tool, "block", reason, cmd)
-	return hook.Result{Decision: "block", Message: reason}
 }
 
 func (g *Guard) record(tool, action, reason, cmd string) {

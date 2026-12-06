@@ -2,18 +2,27 @@
 package tooloutput
 
 import (
+	"context"
 	"fmt"
-	actool "github.com/Autumn-27/norma/tool"
 	"os"
 	"path/filepath"
 	"strings"
 	"unicode/utf8"
+
+	einotools "github.com/Autumn-27/artex/internal/einoruntime/tools"
 )
 
-func Capture(tc *actool.ToolContext, s string) string {
+// Capture bounds s using the RunContext attached to ctx (or defaults when absent).
+func Capture(ctx context.Context, s string) string {
+	return CaptureWith(einotools.RunContextFrom(ctx), s)
+}
+
+// CaptureWith bounds s to rc.MaxOutputChars (default 30000) and spills the full
+// content into rc.OutputDir when configured.
+func CaptureWith(rc einotools.RunContext, s string) string {
 	limit := 30000
-	if tc != nil && tc.MaxOutputChars > 0 {
-		limit = tc.MaxOutputChars
+	if rc.MaxOutputChars > 0 {
+		limit = rc.MaxOutputChars
 	}
 	if len(s) <= limit {
 		return s
@@ -27,11 +36,11 @@ func Capture(tc *actool.ToolContext, s string) string {
 		tail++
 	}
 	note := "Full output could not be persisted (no output directory)."
-	if tc != nil && tc.OutputDir != "" {
-		err := os.MkdirAll(tc.OutputDir, 0700)
+	if rc.OutputDir != "" {
+		err := os.MkdirAll(rc.OutputDir, 0700)
 		if err == nil {
 			var f *os.File
-			f, err = os.CreateTemp(tc.OutputDir, "mcp-*.log")
+			f, err = os.CreateTemp(rc.OutputDir, "mcp-*.log")
 			if err == nil {
 				_, err = f.WriteString(s)
 				closeErr := f.Close()
@@ -40,8 +49,8 @@ func Capture(tc *actool.ToolContext, s string) string {
 				}
 				if err == nil {
 					path := f.Name()
-					if tc.WorkingDir != "" {
-						if rel, e := filepath.Rel(tc.WorkingDir, path); e == nil && filepath.IsLocal(rel) {
+					if rc.WorkingDir != "" {
+						if rel, e := filepath.Rel(rc.WorkingDir, path); e == nil && filepath.IsLocal(rel) {
 							path = rel
 						}
 					}
@@ -56,5 +65,5 @@ func Capture(tc *actool.ToolContext, s string) string {
 		}
 	}
 	// Always cap, even when the remote content forges a persisted-output marker.
-	return strings.ToValidUTF8(s[:head], "�") + "\n...\n" + strings.ToValidUTF8(s[tail:], "�") + "\n<persisted-output>" + note + "</persisted-output>"
+	return strings.ToValidUTF8(s[:head], "") + "\n...\n" + strings.ToValidUTF8(s[tail:], "") + "\n<persisted-output>" + note + "</persisted-output>"
 }

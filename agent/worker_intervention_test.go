@@ -3,7 +3,7 @@ package agent
 import (
 	"testing"
 
-	"github.com/Autumn-27/norma/llm"
+	"github.com/cloudwego/eino/schema"
 )
 
 func TestWorkerSessionIDIsStablePerIntent(t *testing.T) {
@@ -14,10 +14,10 @@ func TestWorkerSessionIDIsStablePerIntent(t *testing.T) {
 
 func TestWorkerChatMarkerOnlyMatchesItsNormalUserTurn(t *testing.T) {
 	requestID := "worker-message-123"
-	messages := []llm.Message{
-		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(workerChatMarker(requestID))}},
-		llm.UserText(workerChatMarker("worker-message-other") + "\nother"),
-		llm.UserText(workerChatMarker(requestID) + "\nnew intent"),
+	messages := []*schema.Message{
+		schema.AssistantMessage(workerChatMarker(requestID), nil),
+		schema.UserMessage(workerChatMarker("worker-message-other") + "\nother"),
+		schema.UserMessage(workerChatMarker(requestID) + "\nnew intent"),
 	}
 	if !hasWorkerChatMessage(messages, requestID) {
 		t.Fatal("expected the matching user turn to be detected")

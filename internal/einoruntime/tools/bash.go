@@ -291,11 +291,28 @@ func NewBashTool(cfg Config) *FuncTool {
 					timeout = 600 * time.Second
 				}
 			}
+			c := cfg
+			rc := RunContextFrom(ctx)
+			if c.WorkingDir == "" {
+				c.WorkingDir = rc.WorkingDir
+			}
+			if c.OutputDir == "" {
+				c.OutputDir = rc.OutputDir
+			}
+			if c.MaxOutputChars <= 0 {
+				c.MaxOutputChars = rc.MaxOutputChars
+			}
+			if len(c.BashEnv) == 0 {
+				c.BashEnv = rc.Env
+			}
+			if c.Tasks == nil {
+				c.Tasks = rc.Tasks
+			}
 			if in.RunInBackground {
-				if cfg.Tasks == nil {
+				if c.Tasks == nil {
 					return "Error: background tasks are not enabled in this session", nil
 				}
-				bt, err := cfg.Tasks.start(cfg, in.Command, timeout)
+				bt, err := c.Tasks.start(c, in.Command, timeout)
 				if err != nil {
 					return fmt.Sprintf("Error starting background command: %v", err), nil
 				}
@@ -306,8 +323,8 @@ func NewBashTool(cfg Config) *FuncTool {
 			defer cancel()
 			bin, args := shellCommand(in.Command)
 			cmd := exec.CommandContext(runCtx, bin, args...)
-			cmd.Dir = cfg.WorkingDir
-			cmd.Env = mergeEnv(os.Environ(), cfg.BashEnv)
+			cmd.Dir = c.WorkingDir
+			cmd.Env = mergeEnv(os.Environ(), c.BashEnv)
 			var buf bytes.Buffer
 			cmd.Stdout = &buf
 			cmd.Stderr = &buf
@@ -340,7 +357,7 @@ func NewBashTool(cfg Config) *FuncTool {
 			if strings.TrimSpace(out) == "" {
 				out = "(no output)"
 			}
-			return CaptureOutput(cfg.OutputDir, cfg.WorkingDir, cfg.MaxOutputChars, out), nil
+			return CaptureOutput(c.OutputDir, c.WorkingDir, c.MaxOutputChars, out), nil
 		})
 }
 

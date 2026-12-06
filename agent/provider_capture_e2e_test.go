@@ -9,16 +9,13 @@ import (
 	"strings"
 	"testing"
 
+	einomodel "github.com/Autumn-27/artex/internal/einoruntime/model"
 	"github.com/Autumn-27/artex/llmrec"
-	"github.com/Autumn-27/norma/llm"
+	"github.com/cloudwego/eino/components/model"
+	"github.com/cloudwego/eino/schema"
 )
 
-// End-to-end through a real norma provider: the Capture rides the context into
-// norma, survives its internal request building, and comes back holding the
-// exact bytes buildBody() put on the wire. This is the load-bearing assumption
-// of the whole feature — norma must propagate the caller's context down to
-// http.NewRequestWithContext.
-func TestCapturePropagatesThroughNormaProvider(t *testing.T) {
+func TestCapturePropagatesThroughChatModel(t *testing.T) {
 	sse := strings.Join([]string{
 		`event: message_start`,
 		`data: {"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":11,"output_tokens":1}}}`,
@@ -34,8 +31,6 @@ func TestCapturePropagatesThroughNormaProvider(t *testing.T) {
 		``,
 	}, "\n")
 
-	// Record exactly what the server receives, so the capture can be compared
-	// against it byte for byte rather than merely spot-checked for fields.
 	var gotPath, serverSaw string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotPath = r.URL.Path
@@ -50,53 +45,51 @@ func TestCapturePropagatesThroughNormaProvider(t *testing.T) {
 	defer srv.Close()
 
 	cfg := Config{
-		Format:  llm.FormatAnthropic,
+		Format:  einomodel.FormatAnthropic,
 		BaseURL: srv.URL,
 		APIKey:  "test-key",
 		Model:   "claude-test",
+		Stream:  true,
 	}
-	prov, err := cfg.NewProvider()
+	cm, err := cfg.NewChatModel()
 	if err != nil {
-		t.Fatalf("NewProvider: %v", err)
+		t.Fatalf("NewChatModel: %v", err)
+	}
+	ti, err := einomodel.ToolInfoFromMap("bash", "run a shell command", map[string]any{
+		"type":       "object",
+		"properties": map[string]any{"command": map[string]any{"type": "string"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cm, err = cm.WithTools([]*schema.ToolInfo{ti})
+	if err != nil {
+		t.Fatal(err)
 	}
 
 	ctx, capt := llmrec.NewCapture(context.Background())
-	req := llm.CompletionRequest{
-		System:   []string{"you are a scanner"},
-		Messages: []llm.Message{{Role: "user", Content: []llm.ContentBlock{{Type: "text", Text: "go"}}}},
-		Tools: []llm.ToolSchema{{
-			Name:        "bash",
-			Description: "run a shell command",
-			InputSchema: map[string]any{"type": "object", "properties": map[string]any{"command": map[string]any{"type": "string"}}},
-		}},
-		MaxTokens: 1024,
+	sr, err := cm.Stream(ctx, []*schema.Message{
+		schema.SystemMessage("you are a scanner"),
+		schema.UserMessage("go"),
+	}, model.WithMaxTokens(1024))
+	if err != nil {
+		t.Fatalf("Stream: %v", err)
 	}
-
-	var text strings.Builder
-	for ev, err := range prov.Stream(ctx, req) {
-		if err != nil {
-			t.Fatalf("stream: %v", err)
-		}
-		if ev.Type == llm.SETextDelta {
-			text.WriteString(ev.Text)
-		}
+	msg, err := schema.ConcatMessageStream(sr)
+	if err != nil {
+		t.Fatalf("ConcatMessageStream: %v", err)
 	}
-	if text.String() != "hello" {
-		t.Fatalf("stream text=%q, capture interfered with delivery", text.String())
+	if msg.Content != "hello" {
+		t.Fatalf("stream text=%q, capture interfered with delivery", msg.Content)
 	}
 	if gotPath != "/v1/messages" {
 		t.Fatalf("path=%q", gotPath)
 	}
 
-	// The raw request must be what norma actually sent, not the recorder's
-	// re-serialization — which is exactly why it carries fields the normalized
-	// view drops.
 	raw := capt.RawRequest()
 	if raw == "" {
 		t.Fatal("no raw request captured — context did not reach the transport")
 	}
-	// The load-bearing claim: what we stored equals, byte for byte, what the
-	// server received — not merely "has the right fields".
 	if raw != serverSaw {
 		t.Fatalf("captured request != what the server received:\n got: %q\nsaw: %q", raw, serverSaw)
 	}
@@ -105,12 +98,11 @@ func TestCapturePropagatesThroughNormaProvider(t *testing.T) {
 		t.Fatalf("raw request is not valid JSON: %v\n%s", err, raw)
 	}
 	if body["model"] != "claude-test" {
-		t.Errorf("model=%v want claude-test (absent from CompletionRequest)", body["model"])
+		t.Errorf("model=%v want claude-test", body["model"])
 	}
 	if body["stream"] != true {
 		t.Errorf("stream=%v want true", body["stream"])
 	}
-	// The full tool schema is the headline gain: the normalized view keeps names only.
 	tools, _ := body["tools"].([]any)
 	if len(tools) != 1 {
 		t.Fatalf("tools=%v", body["tools"])
@@ -122,9 +114,6 @@ func TestCapturePropagatesThroughNormaProvider(t *testing.T) {
 	if tool["input_schema"] == nil {
 		t.Errorf("tool input_schema missing: %v", tool)
 	}
-
-	// And the response is the untouched SSE frames, including the events the
-	// recorder never turns into stored output.
 	if capt.RawResponse() != sse {
 		t.Errorf("RawResponse mismatch:\n got: %q\nwant: %q", capt.RawResponse(), sse)
 	}

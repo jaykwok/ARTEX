@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -14,8 +15,10 @@ import (
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
-	"github.com/Autumn-27/norma/harness"
-	"github.com/Autumn-27/norma/llm"
+	"github.com/Autumn-27/artex/internal/einoruntime/middleware"
+	"github.com/Autumn-27/artex/internal/einoruntime/runner"
+	"github.com/cloudwego/eino/adk"
+	"github.com/cloudwego/eino/schema"
 )
 
 // isFKViolation identifies a missing parent row in the SQLite business store.
@@ -69,8 +72,8 @@ var errWorkControlConflict = errors.New("work control conflict")
 // retryableWorkerModelError excludes errors already handled by the task router.
 // In particular, a quota error after partial streaming advances the task cursor
 // for the next LLM call but must not replay this whole intent on the backup.
-func retryableWorkerModelError(reason harness.TerminalReason, err error) bool {
-	return reason == harness.ReasonModelError && !isTaskLLMRuntimeError(err)
+func retryableWorkerModelError(reason middleware.TerminalReason, err error) bool {
+	return reason == middleware.ReasonModelError && !isTaskLLMRuntimeError(err)
 }
 
 // Engine drives the event-driven exploration loop with real LLM agents
@@ -142,6 +145,15 @@ type Engine struct {
 	// readiness reports whether a global LLM provider is configured — the signal behind
 	// Ready()/the llm_configured indicator. Wired once at startup; nil → not ready.
 	readiness func() bool
+	// onInterrupt records Eino checkpoint IDs on intercept_pending rows when a worker
+	// pauses on a StatefulInterrupt approval gate.
+	onInterrupt func(cpID string, recs []runner.InterruptRecord)
+}
+
+// SetInterruptHandler registers a callback invoked whenever a worker pauses for
+// approval via Eino StatefulInterrupt.
+func (e *Engine) SetInterruptHandler(fn func(cpID string, recs []runner.InterruptRecord)) {
+	e.onInterrupt = fn
 }
 
 type taskRuntime struct {
@@ -521,90 +533,89 @@ func (e *Engine) drainSteer(intentID int64) (string, bool) {
 	return msg, true
 }
 
-// steerHooks wraps the guard's hook runner so the planner can steer a running work:
-// before each tool call it drains a queued course-correction (if any) and blocks the
-// call, handing the message back to the model — which re-plans its next step instead
-// of running the tool. No queued message → the guard behaves exactly as before.
-// 它同时负责「空转回合」的续跑，见 Stop。
+// steerHooks wraps the guard's middleware.GuardEvaluator so the planner can steer
+// a running work and nudge thinking-only empty turns via middleware.StopEvaluator.
 type steerHooks struct {
-	inner harness.HookRunner
-	drain func() (string, bool)
-	// nudges 是本条意图已注入的空转续跑次数，上限 limit。指针:harness 持有的是
-	// steerHooks 的值拷贝，计数必须共享同一份。
+	inner  middleware.GuardEvaluator
+	drain  func() (string, bool)
 	nudges *atomic.Int64
-	// limit 是空转续跑的次数上限，由 Engine.emptyTurnNudgeLimit() 从「空响应重试
-	// 次数」解析而来。<=0 = 不介入(用户显式关掉了这层)。
-	limit int
-	// label 形如 "worker-1 · #42"，只用于日志。
-	label string
+	limit  int
+	label  string
 }
 
-// 空转回合(只有思考、既无正文也无工具调用)续跑次数的默认值，与 SDK 空响应重试的
-// 内置默认(norma/llm/openai.go 的 emptyResponseRetries)保持一致——两层共用同一个
-// 旋钮，不配置时的行为也该对齐。解析见 Engine.emptyTurnNudgeLimit。
-//
-// 注意这个数是「一条意图的总量」，不是「连续几次」:harness 自身的 stopHookActive
-// 已经限死了连续空转只推一次——推完那一轮若还是空转，Stop 钩子不会再被调到，run 直接
-// 收场;只有真正发生过一次工具回合，配额才刷新(norma/harness/query.go:534)。所以这个
-// 闸挡的是「工具 → 空转 → 推 → 工具 → 空转」这种病态循环，别让它把意图预算耗光。
+var (
+	_ middleware.GuardEvaluator = (*steerHooks)(nil)
+	_ middleware.StopEvaluator  = (*steerHooks)(nil)
+)
+
 const defaultEmptyTurnNudges = 2
 
-// emptyTurnNudge 是空转回合注入的续跑指令。
-//
-// 这种回合在 harness 眼里是一次自然结束(stop_reason=end_turn 且无 tool_use)，五层
-// LLM 重试一层都不适用——它不是错误，是模型「想完了但没动手」。SDK 的空响应重试也
-// 够不着:它以「有没有 yield 过事件」判空，而思考增量本身就是事件(norma/llm/openai.go
-// 的 SEThinkingDelta)，所以 thinking-only 不算空。何况那层是原样重发整个 prompt，
-// 对这种由上下文形状决定的空转，重发只会让模型再想一遍。这里换成追加一条指令，让它
-// 带着已经产出的思考继续，输入变了才有理由给出不同的行为。
 const emptyTurnNudge = "【空转提醒】你上一轮只输出了思考过程，既没有给出正文回复，也没有调用任何工具，" +
 	"这一轮等于没有产出。请直接执行你刚才想好的下一步：要么调用工具，要么给出结论文字。不要重复思考。"
 
 // isThinkingOnlyTurn reports whether the latest assistant turn produced neither
 // text nor a tool call — i.e. the model spent the whole round thinking.
-func isThinkingOnlyTurn(messages []llm.Message) bool {
+func isThinkingOnlyTurn(messages []*schema.Message) bool {
 	for i := len(messages) - 1; i >= 0; i-- {
 		m := messages[i]
-		if m.Role != llm.RoleAssistant {
+		if m == nil || m.Role != schema.Assistant {
 			continue
 		}
-		return strings.TrimSpace(m.Text()) == "" && len(m.ToolUses()) == 0
+		return strings.TrimSpace(m.Content) == "" && len(m.ToolCalls) == 0
 	}
 	return false
 }
 
-func (h steerHooks) PreToolUse(ctx context.Context, name string, input []byte) (bool, string, []byte) {
-	if msg, ok := h.drain(); ok {
-		return true, "【规划者实时纠偏】" + msg +
-			"\n（这是规划者对本意图的即时指令；本次工具调用未执行，请据此调整下一步。若与你当前打算冲突，以此为准。）", nil
+func (h steerHooks) DrainSteer(ctx context.Context) (string, bool) {
+	if h.drain != nil {
+		if msg, ok := h.drain(); ok {
+			return msg, true
+		}
 	}
+	if h.inner != nil {
+		return h.inner.DrainSteer(ctx)
+	}
+	return "", false
+}
+
+func (h steerHooks) PreToolUse(ctx context.Context, name string, input json.RawMessage) middleware.GuardVerdict {
 	if h.inner != nil {
 		return h.inner.PreToolUse(ctx, name, input)
 	}
-	return false, "", nil
+	return middleware.GuardVerdict{Action: "allow"}
 }
 
-func (h steerHooks) PostToolUse(ctx context.Context, name string, input, result []byte, isErr bool) {
+func (h steerHooks) CreatePendingApproval(ctx context.Context, name string, input json.RawMessage, verdict middleware.GuardVerdict) (int64, error) {
 	if h.inner != nil {
-		h.inner.PostToolUse(ctx, name, input, result, isErr)
+		return h.inner.CreatePendingApproval(ctx, name, input, verdict)
+	}
+	return 0, errors.New("no guard evaluator configured")
+}
+
+func (h steerHooks) PostToolUse(ctx context.Context, name string, input json.RawMessage, output string, isErr bool) {
+	if h.inner != nil {
+		h.inner.PostToolUse(ctx, name, input, output, isErr)
 	}
 }
 
-// Stop 在 guard 原有语义之上补一层「空转回合」续跑:模型只输出了思考、既没给正文
-// 也没调工具时，harness 会把它当成自然结束并以空 summary 收场(query.go 的
-// ReasonCompleted + asst.Text())，一条本来还没做完的意图就这样断在半路。此时注入
-// 一条续跑指令，让模型带着已有思考接着走。
-func (h steerHooks) Stop(ctx context.Context, messages []llm.Message) (bool, []string, string) {
+func (h steerHooks) CompletePending(pendingID int64, output string, isErr bool) {
+	if comp, ok := h.inner.(interface {
+		CompletePending(pendingID int64, output string, isErr bool)
+	}); ok {
+		comp.CompletePending(pendingID, output, isErr)
+	}
+}
+
+// CheckStop 在 guard 原有语义之上补一层「空转回合」续跑。
+func (h steerHooks) CheckStop(ctx context.Context, messages []*schema.Message) (bool, []string, string) {
 	var (
 		prevent  bool
 		blocking []string
 		msg      string
 	)
-	if h.inner != nil {
-		prevent, blocking, msg = h.inner.Stop(ctx, messages)
+	if innerStop, ok := h.inner.(middleware.StopEvaluator); ok {
+		prevent, blocking, msg = innerStop.CheckStop(ctx, messages)
 	}
-	// inner 已经决定硬停、或已经要注入自己的续跑消息 → 尊重它，不再叠加。
-	// limit<=0 = 用户把「空响应重试次数」配成了 -1，即显式关掉这层。
 	if prevent || len(blocking) > 0 || h.nudges == nil || h.limit <= 0 || !isThinkingOnlyTurn(messages) {
 		return prevent, blocking, msg
 	}
@@ -978,22 +989,26 @@ func (e *Engine) runWorkerStep(ctx context.Context, t *Task, name string, worker
 // must already hold one task-operation admission for the whole sequence so a delete
 // cannot observe quiescence between the LLM return and the final DB writes.
 func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *agent.Worker, intent *db.Node, requestID, message string) bool {
+	return e.runIntentWithResume(ctx, t, name, worker, intent, requestID, message, "", nil)
+}
+
+func (e *Engine) runIntentWithResume(ctx context.Context, t *Task, name string, worker *agent.Worker, intent *db.Node, requestID, message, checkpointID string, resumeParams *adk.ResumeParams) bool {
 	hasChatMessage := message != ""
+	isResume := resumeParams != nil
 	e.stampFirstRun(t) // 首次真正执行 → 盖 first_run_at + 算 deadline(仅带 timeout 的任务)
 	e.touch(t.ID)
 	emit := func(r db.Activity) { e.emitActivity(t, r) }
 	ectx := e.clockCtx(e.execContextFor(ctx, t.ID), t, false) // cancellable by Pause; 带任务 deadline
 	if ectx.Err() != nil || e.IsDeleting(t.ID) {
-		if err := transitionIntentState(t.Store, intent.ID, "running", "open"); err != nil {
-			log.Printf("[worker %s] task %s 意图 #%d 领取后回退失败: %v", name, t.ID, intent.ID, err)
+		if !isResume {
+			if err := transitionIntentState(t.Store, intent.ID, "running", "open"); err != nil {
+				log.Printf("[worker %s] task %s 意图 #%d 领取后回退失败: %v", name, t.ID, intent.ID, err)
+			}
 		}
 		return true
 	}
-	// per-work child context so the planner's kill_work can stop just this work.
 	workCtx, workCancel := context.WithCancelCause(ectx)
 	e.registerWork(intent.ID, workCancel)
-	// wrap the guard hooks so steer_work can inject a mid-run course-correction
-	// for THIS intent (drained before the worker's next tool call).
 	iid := intent.ID
 	taskEmit := func(a db.Activity) {
 		nid := iid
@@ -1002,10 +1017,11 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	}
 	label := fmt.Sprintf("%s · #%d", name, iid)
 	workCtx = intercept.WithTaskContext(workCtx, t.ID, label, taskEmit)
-	// nudges 有意建在 model_error 重跑循环之外:空转续跑的上限是「这条意图」的总量，
-	// 重跑一轮不该把额度清零重来。
+	if e.onInterrupt != nil {
+		workCtx = agent.WithInterruptHandler(workCtx, e.onInterrupt)
+	}
 	hooks := steerHooks{
-		inner:  t.Guard.Hooks(),
+		inner:  t.Guard,
 		drain:  func() (string, bool) { return e.drainSteer(iid) },
 		nudges: &atomic.Int64{},
 		limit:  e.emptyTurnNudgeLimit(),
@@ -1013,18 +1029,17 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	}
 	wTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
 	e.BeginLLMCall(t.ID)
-	var reason harness.TerminalReason
+	var reason middleware.TerminalReason
 	var wrote agent.WriteCounts
 	var err error
-	if hasChatMessage {
+	if isResume {
+		reason, wrote, err = worker.ResumeExecution(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFinding, checkpointID, resumeParams)
+	} else if hasChatMessage {
 		reason, wrote, err = worker.ExecuteWithMessage(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFinding, requestID, message)
 	} else {
 		reason, wrote, err = worker.Execute(workCtx, name, wTaskID, e.m.assets, t.Store, intent, hooks, emit, e.m.enrich, t.NotifyFinding)
 	}
 	e.EndLLMCall(t.ID)
-	// model_error 收场 → 额外重跑几次（退避后再试）。仅在意图仍属本 work、任务
-	// 未暂停/未终止/未取消【且未进入收尾】时重试；否则让位给对应分支处理(收尾期不
-	// 再重试,避免退避挤占其他 worker 的优雅收尾窗口)。
 	maxRetries, retryBackoff := e.modelErrorRetryPolicy()
 	for attempt := 1; attempt <= maxRetries &&
 		retryableWorkerModelError(reason, err) &&
@@ -1032,7 +1047,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		log.Printf("[worker %s] task %s 意图 #%d model_error 收场，%v 后重试 (%d/%d)",
 			name, t.ID, intent.ID, retryBackoff, attempt, maxRetries)
 		if sleepCtx(workCtx, retryBackoff) {
-			break // 退避期间被取消（终止/暂停）→ 交给下方分支处理
+			break
 		}
 		e.BeginLLMCall(t.ID)
 		if hasChatMessage {
@@ -1042,17 +1057,9 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		}
 		e.EndLLMCall(t.ID)
 	}
-	// Capture kill state before detachWork cancels workCtx. kill = this work's
-	// ctx was cancelled (planner kill_work) while the TASK ctx kept running; a
-	// pause cancels the task ctx (ectx) instead. Checking workCtx.Err() AFTER
-	// unregister would always be true (unregister cancels it) → every completed
-	// work would be wrongly marked stopped.
 	workCause := context.Cause(workCtx)
 	killed := workCtx.Err() != nil && ectx.Err() == nil
 	action, completeWork := e.detachWork(intent.ID)
-	// A caller may stop waiting and release its in-memory reservation before the
-	// agent honors cancellation. The named context cause remains authoritative and
-	// still settles the stopped run into a recoverable state.
 	if action == "" {
 		switch {
 		case errors.Is(workCause, agent.AbortWorkPausedByUser):
@@ -1063,6 +1070,13 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	}
 	var controlErr error
 	defer func() { completeWork(controlErr) }()
+	// Interrupted for human approval via Eino StatefulInterrupt: release the worker
+	// goroutine cleanly while keeping the intent in "running" until approval resumes it.
+	if reason == middleware.ReasonInterrupted && action == "" && ectx.Err() == nil && !killed {
+		log.Printf("[worker %s] task %s 意图 #%d 挂起等待人工审批（已保存检查点，释放协程）", name, t.ID, intent.ID)
+		e.touch(t.ID)
+		return true
+	}
 	if action == "pause" {
 		controlErr = transitionIntentState(t.Store, intent.ID, "running", "paused")
 		if controlErr != nil {
@@ -1134,10 +1148,10 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	switch {
 	case err != nil:
 		state = "blocked"
-	case reason == harness.ReasonMaxTurns:
+	case reason == middleware.ReasonMaxTurns:
 		state = "exhausted"
 		log.Printf("[worker %s] intent %d 撞步数上限(exhausted)，本次写回 %s", name, intent.ID, wrote)
-	case reason == harness.ReasonTimeout:
+	case reason == middleware.ReasonTimeout:
 		state = "exhausted"
 		log.Printf("[worker %s] intent %d 运行超时(exhausted)，收尾后写回 %s", name, intent.ID, wrote)
 	}
@@ -1205,6 +1219,45 @@ func (e *Engine) runDetachedIntent(ctx context.Context, t *Task, intentID int64,
 	go func() {
 		defer e.decInflight(t.ID)
 		e.runIntent(ctx, t, "chat", worker, node, requestID, agentMessage)
+	}()
+	return nil
+}
+
+// resumeInterruptedIntent resumes a worker intent paused on an Eino StatefulInterrupt
+// approval checkpoint in its own goroutine under task-operation admission.
+func (e *Engine) resumeInterruptedIntent(ctx context.Context, t *Task, intentID int64, checkpointID string, resumeParams *adk.ResumeParams) error {
+	if !e.beginTaskOperation(t.ID) {
+		return fmt.Errorf("task is being deleted")
+	}
+	release := true
+	defer func() {
+		if release {
+			e.decInflight(t.ID)
+		}
+	}()
+	_, worker := e.snapshotFor(t)
+	if worker == nil {
+		return fmt.Errorf("worker 尚未就绪")
+	}
+	node, err := t.Store.GetNode(intentID)
+	if err != nil {
+		return err
+	}
+	if node == nil || node.Kind != db.KindIntent {
+		return fmt.Errorf("intent not found")
+	}
+	if node.State != "running" {
+		_, _ = t.Store.CompareAndSetIntentState(intentID, node.State, "running")
+		node.State = "running"
+	}
+	workerName := node.Owner
+	if workerName == "" {
+		workerName = "work#resume"
+	}
+	release = false
+	go func() {
+		defer e.decInflight(t.ID)
+		e.runIntentWithResume(ctx, t, workerName, worker, node, "", "", checkpointID, resumeParams)
 	}()
 	return nil
 }

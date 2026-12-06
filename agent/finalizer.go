@@ -1,16 +1,13 @@
 package agent
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
-	"sync/atomic"
 
 	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/internal/einoruntime/middleware"
 	"github.com/Autumn-27/artex/internal/toolrun"
-	"github.com/Autumn-27/norma/harness"
-	"github.com/Autumn-27/norma/llm"
 )
 
 func (t *ToolSet) verifyGoal(goal, ev *db.Node) error {
@@ -105,58 +102,22 @@ func (t *ToolSet) allGoalsVerified() (bool, error) {
 	return len(goals) > 0, nil
 }
 
-// A stop check stays inside the SDK loop, so MaxTurns/MaxDuration still apply.
-// Never initiate new probes just to satisfy a writeback check.
-type workerFinalizer struct {
-	base    harness.HookRunner
-	tools   *ToolSet
-	runs    *toolrun.Manager
-	probed  atomic.Bool
-	retries int
-	failed  bool
-}
-
-func (f *workerFinalizer) PreToolUse(ctx context.Context, n string, in []byte) (bool, string, []byte) {
-	if f.base != nil {
-		return f.base.PreToolUse(ctx, n, in)
-	}
-	return false, "", nil
-}
-func (f *workerFinalizer) PostToolUse(ctx context.Context, n string, in, out []byte, isErr bool) {
-	if n == "ExecuteExtraTool" {
-		var call struct {
-			Name string `json:"tool_name"`
-		}
-		if json.Unmarshal(in, &call) == nil && (strings.HasPrefix(call.Name, "mcp__") || strings.HasPrefix(call.Name, "recipe__")) {
-			f.probed.Store(true)
-		}
-	}
-	if n == "Bash" || n == "WebFetch" || strings.HasPrefix(n, "mcp__") || strings.HasPrefix(n, "recipe__") {
-		f.probed.Store(true)
-	}
-	if f.base != nil {
-		f.base.PostToolUse(ctx, n, in, out, isErr)
-	}
-}
-func (f *workerFinalizer) Stop(ctx context.Context, msgs []llm.Message) (bool, []string, string) {
-	if f.base != nil {
-		p, e, m := f.base.Stop(ctx, msgs)
-		if p || len(e) > 0 {
-			return p, e, m
-		}
-	}
-	if ctx.Err() != nil {
-		return false, nil, ""
-	}
-	pending := f.runs != nil && f.runs.Pending() > 0
-	missing := f.probed.Load() && f.tools.Writes().Total() == 0
-	if !pending && !missing {
-		return false, nil, ""
-	}
-	if f.retries >= 2 {
-		f.failed = true
-		return true, nil, "终态验收未通过：后台工具未收束或探测结论未写回"
-	}
-	f.retries++
-	return false, []string{"结束前请 wait/cancel 尚在运行的工具；把已有结果或失败原因用 record_fact 写回图谱。不要为凑证据发起新探测，不要编造发现。"}, ""
+// newWorkerFinalizer builds the Eino WorkerFinalizerMiddleware enforcing that
+// background tools have settled and probe findings/facts were written back
+// before a worker cleanly exits (max 2 nudges).
+func newWorkerFinalizer(tools *ToolSet, runs *toolrun.Manager) *middleware.WorkerFinalizerMiddleware {
+	return middleware.NewWorkerFinalizerMiddleware(
+		func() int {
+			if runs == nil {
+				return 0
+			}
+			return runs.Pending()
+		},
+		func() int {
+			if tools == nil {
+				return 0
+			}
+			return tools.Writes().Total()
+		},
+	)
 }

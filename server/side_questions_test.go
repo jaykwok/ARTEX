@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"iter"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -16,45 +15,66 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	einomodel "github.com/Autumn-27/artex/internal/einoruntime/model"
 	"github.com/Autumn-27/artex/sidequestion"
-	"github.com/Autumn-27/norma/harness"
-	"github.com/Autumn-27/norma/llm"
+	"github.com/cloudwego/eino/components/model"
+	"github.com/cloudwego/eino/schema"
 )
 
 type sideHTTPProvider struct {
-	started chan llm.CompletionRequest
+	started chan []*schema.Message
 	release chan struct{}
-	summary func(context.Context, llm.CompletionRequest) (llm.Message, llm.Usage, error)
+	summary func(context.Context, []*schema.Message, []*schema.ToolInfo) (*schema.Message, error)
+	tools   []*schema.ToolInfo
 }
 
-func (p *sideHTTPProvider) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
-	return func(y func(llm.StreamEvent, error) bool) {
-		p.started <- req
-		if !y(llm.StreamEvent{Type: llm.SEMessageStart, Usage: llm.Usage{InputTokens: 19}}, nil) {
-			return
-		}
-		if !y(llm.StreamEvent{Type: llm.SETextDelta, Text: "partial answer"}, nil) {
+func (p *sideHTTPProvider) WithTools(tools []*schema.ToolInfo) (model.ToolCallingChatModel, error) {
+	cp := *p
+	cp.tools = append([]*schema.ToolInfo(nil), tools...)
+	return &cp, nil
+}
+
+func (p *sideHTTPProvider) Stream(ctx context.Context, input []*schema.Message, _ ...model.Option) (*schema.StreamReader[*schema.Message], error) {
+	sr, sw := schema.Pipe[*schema.Message](4)
+	go func() {
+		defer sw.Close()
+		p.started <- input
+		if sw.Send(&schema.Message{
+			Role:         schema.Assistant,
+			Content:      "partial answer",
+			ResponseMeta: &schema.ResponseMeta{Usage: &schema.TokenUsage{PromptTokens: 19}},
+		}, nil) {
 			return
 		}
 		select {
 		case <-p.release:
-			y(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
+			sw.Send(&schema.Message{
+				Role:         schema.Assistant,
+				ResponseMeta: &schema.ResponseMeta{FinishReason: "stop", Usage: &schema.TokenUsage{PromptTokens: 19}},
+			}, nil)
 		case <-ctx.Done():
-			y(llm.StreamEvent{}, ctx.Err())
+			sw.Send(nil, ctx.Err())
 		}
-	}
+	}()
+	return sr, nil
 }
-func (p *sideHTTPProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
-	if req.Thinking == "disabled" && p.summary != nil {
-		msg, usage, err := p.summary(ctx, req)
-		return msg, "end_turn", usage, err
+
+func (p *sideHTTPProvider) Generate(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.Message, error) {
+	extra := model.GetImplSpecificOptions(&einomodel.CallOptions{}, opts...)
+	if extra.Thinking == "disabled" && p.summary != nil {
+		return p.summary(ctx, input, p.tools)
 	}
-	for _, err := range p.Stream(ctx, req) {
-		if err != nil {
-			return llm.Message{}, "", llm.Usage{}, err
-		}
+	p.started <- input
+	select {
+	case <-p.release:
+		return &schema.Message{
+			Role:         schema.Assistant,
+			Content:      "atomic answer",
+			ResponseMeta: &schema.ResponseMeta{FinishReason: "stop", Usage: &schema.TokenUsage{PromptTokens: 19}},
+		}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
-	return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("atomic answer")}}, "end_turn", llm.Usage{InputTokens: 19}, nil
 }
 
 func TestSideHTTPPreparationCancellationAndClear(t *testing.T) {
@@ -76,13 +96,17 @@ func TestSideHTTPPreparationCancellationAndClear(t *testing.T) {
 				}
 			}
 			started := make(chan struct{})
-			f.provider.summary = func(ctx context.Context, req llm.CompletionRequest) (llm.Message, llm.Usage, error) {
-				if len(req.Tools) != 0 {
+			f.provider.summary = func(ctx context.Context, _ []*schema.Message, tools []*schema.ToolInfo) (*schema.Message, error) {
+				if len(tools) != 0 {
 					t.Error("summary has tools")
 				}
 				close(started)
 				<-ctx.Done()
-				return llm.UserText("late summary"), llm.Usage{InputTokens: 17}, nil
+				return &schema.Message{
+					Role:         schema.Assistant,
+					Content:      "late summary",
+					ResponseMeta: &schema.ResponseMeta{Usage: &schema.TokenUsage{PromptTokens: 17}},
+				}, nil
 			}
 			e := decodeSide(t, f.call(t, "POST", path, map[string]string{"question": "follow-up", "client_request_id": "new"}, 202))
 			select {
@@ -147,8 +171,8 @@ func newSideHTTPFixture(t *testing.T) *sideHTTPFixture {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, jwtKey: []byte("btw-test-signing-key-only"), chatBusy: map[string]bool{}}
 	s.initSideQuestions()
-	p := &sideHTTPProvider{started: make(chan llm.CompletionRequest, 16), release: make(chan struct{})}
-	cfg := agent.Config{Format: llm.FormatOpenAI, BaseURL: "http://fixture.invalid", Model: "fixture", Stream: true}
+	p := &sideHTTPProvider{started: make(chan []*schema.Message, 16), release: make(chan struct{})}
+	cfg := agent.Config{Format: einomodel.FormatOpenAI, BaseURL: "http://fixture.invalid", Model: "fixture", Stream: true}
 	s.cfgMu.Lock()
 	s.llmCfg = cfg
 	s.llmOn = true
@@ -193,7 +217,7 @@ func (f *sideHTTPFixture) conversation(t *testing.T) (sidequestion.Parent, strin
 }
 func (f *sideHTTPFixture) checkpoint(t *testing.T, p sidequestion.Parent) sidequestion.Snapshot {
 	t.Helper()
-	snap := sidequestion.Snapshot{Parent: p, RunID: time.Now().UnixNano(), Version: 1, CapturedAt: time.Now().UTC(), Model: sideModel(f.s.llmCfg, 0, "fixture"), Request: llm.CompletionRequest{MaxTokens: 128, Messages: []llm.Message{llm.UserText("main context marker")}}}
+	snap := sidequestion.Snapshot{Parent: p, RunID: time.Now().UnixNano(), Version: 1, CapturedAt: time.Now().UTC(), Model: sideModel(f.s.llmCfg, 0, "fixture"), Request: sidequestion.Request{MaxTokens: 128, Messages: []*schema.Message{schema.UserMessage("main context marker")}}}
 	if err := f.m.pg.SaveSideSnapshot(t.Context(), snap); err != nil {
 		t.Fatal(err)
 	}
@@ -235,8 +259,12 @@ func TestSideHTTPBusyIsolationClearAndReconnect(t *testing.T) {
 	f.s.chatMu.Unlock()
 	e := decodeSide(t, f.call(t, "POST", path, map[string]string{"question": "question", "client_request_id": "one"}, 202))
 	select {
-	case req := <-f.provider.started:
-		if !strings.Contains(req.Messages[0].Text(), "main context marker") {
+	case msgs := <-f.provider.started:
+		joined := ""
+		for _, m := range msgs {
+			joined += m.Content + "\n"
+		}
+		if !strings.Contains(joined, "main context marker") {
 			t.Fatal("missing checkpoint")
 		}
 	case <-time.After(time.Second):
@@ -356,12 +384,20 @@ func TestSideCheckpointPersistsBeforeAdmissionAndRestart(t *testing.T) {
 	f := newSideHTTPFixture(t)
 	p, path := f.conversation(t)
 	bound := bindSideProvider(f.provider, f.s.llmCfg, 0, "fixture")
-	ctx, deps := sidequestion.Attach(f.s.ctx, p, harness.QueryDeps{}, bound)
-	mainCtx, stopMain := context.WithCancel(ctx)
+	ctx, _ := sidequestion.Attach(f.s.ctx, p)
+	mainCtx, stopMain := context.WithCancel(sidequestion.WithMainAttempt(ctx))
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		for range deps.CallModel(mainCtx, llm.CompletionRequest{Messages: []llm.Message{llm.UserText("live checkpoint")}, MaxTokens: 128}) {
+		sr, err := bound.Stream(mainCtx, []*schema.Message{schema.UserMessage("live checkpoint")}, model.WithMaxTokens(128))
+		if err != nil {
+			return
+		}
+		defer sr.Close()
+		for {
+			if _, rErr := sr.Recv(); rErr != nil {
+				return
+			}
 		}
 	}()
 	select {
@@ -371,7 +407,7 @@ func TestSideCheckpointPersistsBeforeAdmissionAndRestart(t *testing.T) {
 	}
 	e := decodeSide(t, f.call(t, "POST", path, map[string]string{"question": "side", "client_request_id": "live"}, 202))
 	snap, err := f.m.pg.SideSnapshot(t.Context(), p.Key())
-	if err != nil || snap == nil || snap.Request.Messages[0].Text() != "live checkpoint" {
+	if err != nil || snap == nil || len(snap.Request.Messages) == 0 || snap.Request.Messages[0].Content != "live checkpoint" {
 		t.Fatalf("admission checkpoint not durable %+v %v", snap, err)
 	}
 	stopMain()
@@ -402,7 +438,7 @@ func TestSideCheckpointPersistsBeforeAdmissionAndRestart(t *testing.T) {
 	if _, err = restarted.sideProvider(restored.Model); err != nil {
 		t.Fatal(err)
 	}
-	if req, err := sidequestion.BuildRequest(*restored, nil, "continue after restart"); err != nil || req.Messages[0].Text() != "live checkpoint" {
+	if req, err := sidequestion.BuildRequest(*restored, nil, "continue after restart"); err != nil || len(req.Messages) == 0 || req.Messages[0].Content != "live checkpoint" {
 		t.Fatal("restart cannot ask from stored context")
 	}
 	// All routes pass the same authentication middleware.
@@ -521,14 +557,14 @@ func TestSideRestoredWorkerRuntimePublishesNewCheckpoint(t *testing.T) {
 	p := sidequestion.Parent{TaskID: id, ExplorationID: task.ExpID, IntentID: iid}
 	close(f.provider.release)
 	bound := bindSideProvider(f.provider, f.s.llmCfg, 0, "fixture")
-	ctx, deps := sidequestion.Attach(runtime.ctx, p, harness.QueryDeps{}, bound)
-	_, _, _, err = deps.CallModelSync(ctx, llm.CompletionRequest{Messages: []llm.Message{llm.UserText("after restart context")}})
+	ctx, _ := sidequestion.Attach(runtime.ctx, p)
+	_, err = bound.Generate(sidequestion.WithMainAttempt(ctx), []*schema.Message{schema.UserMessage("after restart context")})
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.s.flushSideSnapshots()
 	snap, err := f.m.pg.SideSnapshot(t.Context(), p.Key())
-	if err != nil || snap == nil || snap.Request.Messages[0].Text() != "after restart context" {
+	if err != nil || snap == nil || len(snap.Request.Messages) == 0 || snap.Request.Messages[0].Content != "after restart context" {
 		t.Fatalf("restored runtime lost checkpoint publisher: %+v %v", snap, err)
 	}
 }

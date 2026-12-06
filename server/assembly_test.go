@@ -8,23 +8,12 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
-	actool "github.com/Autumn-27/norma/tool"
 )
 
-// hasSkillTool reports whether the packed tool set contains the Skill meta-tool.
-func hasSkillTool(tools []actool.CoreTool) bool {
-	for _, t := range tools {
-		if t.Name() == "Skill" {
-			return true
-		}
-	}
-	return false
-}
-
 // TestAssembleVisibleSkill verifies a filesystem skill made visible to an agent is
-// packed into that agent's tool set (as the single Skill meta-tool) via the wired
-// ToolAugment hook. Skills live on disk under skillDir; visibility is a per-agent
-// (agent × skill_name) row keyed by the skill's directory name.
+// loaded into DeferredInfo.SkillCatalog via the wired ToolAugment hook. Skills
+// live on disk under skillDir; visibility is a per-agent (agent × skill_name)
+// row keyed by the skill's directory name.
 func TestAssembleVisibleSkill(t *testing.T) {
 	dsn, _, err := db.DSN()
 	if err != nil {
@@ -36,8 +25,6 @@ func TestAssembleVisibleSkill(t *testing.T) {
 	}
 	defer pg.Close()
 
-	// Filesystem skill fixture: <skillDir>/t-assemble/SKILL.md. The directory name
-	// (t-assemble) is the visibility key matched against AgentSkillNames.
 	skillDir := t.TempDir()
 	const skillName = "t-assemble"
 	if err := os.MkdirAll(filepath.Join(skillDir, skillName), 0o755); err != nil {
@@ -56,19 +43,17 @@ func TestAssembleVisibleSkill(t *testing.T) {
 		t.Fatal("planner agent missing")
 	}
 
-	// Isolate this test from whatever skill visibility the planner already has in the
-	// shared DB: clear it now, restore it on cleanup.
 	orig, _ := pg.AgentSkillNames(ag.ID)
 	if err := pg.SetAgentSkillVisibility(ag.ID, nil); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = pg.SetAgentSkillVisibility(ag.ID, orig) })
 
-	// before: skill not visible → no Skill meta-tool
-	extra, _, cleanup := agent.ToolAugment(context.Background(), "planner")
+	// before: skill not visible -> no SkillCatalog entry
+	_, def, cleanup := agent.ToolAugment(context.Background(), "planner")
 	cleanup()
-	if hasSkillTool(extra) {
-		t.Fatalf("expected no Skill meta-tool before the skill is made visible")
+	if def.SkillCatalog != nil && len(def.SkillCatalog.Entries()) > 0 {
+		t.Fatalf("expected no visible skills before toggle, got %d", len(def.SkillCatalog.Entries()))
 	}
 
 	// make the skill visible to planner
@@ -77,17 +62,23 @@ func TestAssembleVisibleSkill(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = pg.ToggleSkillVisibility(ag.ID, skillName, false) })
 
-	// after: the Skill meta-tool is packed in
-	extra, _, cleanup = agent.ToolAugment(context.Background(), "planner")
+	// after: skill appears in SkillCatalog
+	_, def, cleanup = agent.ToolAugment(context.Background(), "planner")
 	defer cleanup()
-	if !hasSkillTool(extra) {
-		t.Fatalf("expected the Skill meta-tool after making the skill visible")
+	if def.SkillCatalog == nil {
+		t.Fatalf("expected SkillCatalog after making the skill visible")
+	}
+	if _, ok := def.SkillCatalog.Entry(skillName); !ok {
+		t.Fatalf("expected %q in SkillCatalog", skillName)
 	}
 
-	// AugmentTools appends extra to base without filtering base
-	combined, _, c2 := agent.AugmentTools(context.Background(), "planner", nil)
+	// AugmentTools propagates SkillCatalog cleanly
+	_, def2, c2 := agent.AugmentTools(context.Background(), "planner", nil)
 	defer c2()
-	if !hasSkillTool(combined) {
-		t.Fatalf("AugmentTools should surface the Skill meta-tool")
+	if def2.SkillCatalog == nil {
+		t.Fatalf("AugmentTools should surface SkillCatalog")
+	}
+	if _, ok := def2.SkillCatalog.Entry(skillName); !ok {
+		t.Fatalf("AugmentTools SkillCatalog missing %q", skillName)
 	}
 }

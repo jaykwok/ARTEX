@@ -2,14 +2,13 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"testing"
 
-	actool "github.com/Autumn-27/norma/tool"
-
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	einotools "github.com/Autumn-27/artex/internal/einoruntime/tools"
+	einotool "github.com/cloudwego/eino/components/tool"
 )
 
 type recordingToolUsage struct {
@@ -18,25 +17,22 @@ type recordingToolUsage struct {
 }
 
 func (r *recordingToolUsage) InsertToolUsage(row *db.ToolUsage) error {
-	copy := *row
-	r.rows = append(r.rows, &copy)
+	cp := *row
+	r.rows = append(r.rows, &cp)
 	return r.err
 }
 
 func TestMeterToolRecordsAttributionAndDelegates(t *testing.T) {
 	calls := 0
-	base := actool.Build(actool.Spec{
-		Name: "record_fact",
-		Run: func(context.Context, json.RawMessage, *actool.ToolContext) (actool.Result, error) {
-			calls++
-			return actool.Result{}, nil
-		},
+	base := einotools.NewFuncTool("record_fact", "", nil, false, false, func(context.Context, string) (string, error) {
+		calls++
+		return "", nil
 	})
 	recorder := &recordingToolUsage{}
 	ri := agent.RunInfo{TaskID: 42, ExplorationID: 8, IntentID: 9, SessionID: "session-1"}
-	wrapped := meterTool(base, recorder, "record_fact", "worker", ri)
+	wrapped := meterTool(base, recorder, "record_fact", "worker", ri).(einotool.InvokableTool)
 
-	if _, err := wrapped.Call(context.Background(), json.RawMessage(`{"secret":"not persisted"}`), nil); err != nil {
+	if _, err := wrapped.InvokableRun(context.Background(), `{"secret":"not persisted"}`); err != nil {
 		t.Fatal(err)
 	}
 	if calls != 1 {
@@ -54,17 +50,14 @@ func TestMeterToolRecordsAttributionAndDelegates(t *testing.T) {
 
 func TestMeterToolFailureDoesNotBreakInvocation(t *testing.T) {
 	calls := 0
-	base := actool.Build(actool.Spec{
-		Name: "list_facts",
-		Run: func(context.Context, json.RawMessage, *actool.ToolContext) (actool.Result, error) {
-			calls++
-			return actool.Result{}, nil
-		},
+	base := einotools.NewFuncTool("list_facts", "", nil, true, true, func(context.Context, string) (string, error) {
+		calls++
+		return "", nil
 	})
 	recorder := &recordingToolUsage{err: errors.New("ledger unavailable")}
-	wrapped := meterTool(base, recorder, "list_facts", "worker", agent.RunInfo{})
+	wrapped := meterTool(base, recorder, "list_facts", "worker", agent.RunInfo{}).(einotool.InvokableTool)
 
-	if _, err := wrapped.Call(context.Background(), nil, nil); err != nil {
+	if _, err := wrapped.InvokableRun(context.Background(), `{}`); err != nil {
 		t.Fatalf("metering error leaked into tool call: %v", err)
 	}
 	if calls != 1 {

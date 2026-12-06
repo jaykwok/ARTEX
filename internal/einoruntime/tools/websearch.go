@@ -14,10 +14,50 @@ import (
 	"time"
 )
 
-type searchResult struct {
+// SearchResult is one web search match returned by WebSearchProbe or the web_search tool.
+type SearchResult struct {
 	Title   string `json:"title"`
 	URL     string `json:"url"`
 	Snippet string `json:"snippet"`
+}
+
+// WebSearchProbe runs a single search against the configured backend for
+// connectivity testing from the settings page.
+func WebSearchProbe(ctx context.Context, ws WebSearchConfig, query string, maxResults int) ([]SearchResult, error) {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return nil, fmt.Errorf("query is required")
+	}
+	if maxResults <= 0 {
+		maxResults = 3
+	}
+	backend := strings.ToLower(strings.TrimSpace(ws.Backend))
+	if backend == "" {
+		backend = "ddgs"
+	}
+	hc, err := buildProxyTLSHTTPClient(ws.Proxy, ws.CACert, ws.InsecureTLS, 30*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	switch backend {
+	case "ddgs":
+		return searchDDGS(ctx, hc, q, maxResults)
+	case "brave-free":
+		return searchBrave(ctx, hc, ws.BraveKey, q, maxResults)
+	case "tavily":
+		return searchTavily(ctx, hc, ws.TavilyKey, q, maxResults)
+	case "deepseek":
+		text, err := searchDeepSeek(ctx, hc, ws.DeepSeekBaseURL, ws.DeepSeekAPIKey, ws.DeepSeekModel, q)
+		if err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(text) == "" {
+			return nil, nil
+		}
+		return []SearchResult{{Title: "DeepSeek Search", Snippet: text}}, nil
+	default:
+		return nil, fmt.Errorf("unsupported web_search backend %q", backend)
+	}
 }
 
 // NewWebSearchTool creates ARTEX's 4-backend web_search Eino tool
@@ -91,7 +131,7 @@ func NewWebSearchTool(cfg Config) *FuncTool {
 		})
 }
 
-func formatSearchResults(res []searchResult) string {
+func formatSearchResults(res []SearchResult) string {
 	if len(res) == 0 {
 		return "(no search results)"
 	}
@@ -115,7 +155,7 @@ func stripTags(s string) string {
 	return strings.TrimSpace(html.UnescapeString(reHTMLTags.ReplaceAllString(s, "")))
 }
 
-func searchDDGS(ctx context.Context, hc *http.Client, query string, maxResults int) ([]searchResult, error) {
+func searchDDGS(ctx context.Context, hc *http.Client, query string, maxResults int) ([]SearchResult, error) {
 	form := url.Values{"q": {query}}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://html.duckduckgo.com/html/", strings.NewReader(form.Encode()))
 	if err != nil {
@@ -137,7 +177,7 @@ func searchDDGS(ctx context.Context, hc *http.Client, query string, maxResults i
 	}
 	links := reDDGLink.FindAllStringSubmatch(string(body), maxResults)
 	snips := reDDGSnippet.FindAllStringSubmatch(string(body), maxResults)
-	out := make([]searchResult, 0, len(links))
+	out := make([]SearchResult, 0, len(links))
 	for i, m := range links {
 		href := html.UnescapeString(m[1])
 		if u, err := url.Parse(href); err == nil {
@@ -149,7 +189,7 @@ func searchDDGS(ctx context.Context, hc *http.Client, query string, maxResults i
 		if i < len(snips) {
 			snip = stripTags(snips[i][1] + snips[i][2])
 		}
-		out = append(out, searchResult{
+		out = append(out, SearchResult{
 			Title:   stripTags(m[2]),
 			URL:     href,
 			Snippet: snip,
@@ -158,7 +198,7 @@ func searchDDGS(ctx context.Context, hc *http.Client, query string, maxResults i
 	return out, nil
 }
 
-func searchBrave(ctx context.Context, hc *http.Client, apiKey, query string, maxResults int) ([]searchResult, error) {
+func searchBrave(ctx context.Context, hc *http.Client, apiKey, query string, maxResults int) ([]SearchResult, error) {
 	if strings.TrimSpace(apiKey) == "" {
 		return nil, fmt.Errorf("brave API key is required")
 	}
@@ -190,14 +230,14 @@ func searchBrave(ctx context.Context, hc *http.Client, apiKey, query string, max
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return nil, err
 	}
-	out := make([]searchResult, 0, len(parsed.Web.Results))
+	out := make([]SearchResult, 0, len(parsed.Web.Results))
 	for _, r := range parsed.Web.Results {
-		out = append(out, searchResult{Title: r.Title, URL: r.URL, Snippet: r.Description})
+		out = append(out, SearchResult{Title: r.Title, URL: r.URL, Snippet: r.Description})
 	}
 	return out, nil
 }
 
-func searchTavily(ctx context.Context, hc *http.Client, apiKey, query string, maxResults int) ([]searchResult, error) {
+func searchTavily(ctx context.Context, hc *http.Client, apiKey, query string, maxResults int) ([]SearchResult, error) {
 	if strings.TrimSpace(apiKey) == "" {
 		return nil, fmt.Errorf("tavily API key is required")
 	}
@@ -230,9 +270,9 @@ func searchTavily(ctx context.Context, hc *http.Client, apiKey, query string, ma
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return nil, err
 	}
-	out := make([]searchResult, 0, len(parsed.Results))
+	out := make([]SearchResult, 0, len(parsed.Results))
 	for _, r := range parsed.Results {
-		out = append(out, searchResult{Title: r.Title, URL: r.URL, Snippet: r.Content})
+		out = append(out, SearchResult{Title: r.Title, URL: r.URL, Snippet: r.Content})
 	}
 	return out, nil
 }

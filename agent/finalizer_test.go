@@ -1,11 +1,16 @@
 package agent
 
 import (
-	"encoding/json"
+	"context"
 	"fmt"
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/norma/llm"
+	"strings"
 	"testing"
+
+	"github.com/Autumn-27/artex/db"
+	"github.com/Autumn-27/artex/sidequestion"
+	"github.com/cloudwego/eino/adk"
+	einotool "github.com/cloudwego/eino/components/tool"
+	"github.com/cloudwego/eino/schema"
 )
 
 func TestGoalProofCoverageAndShellGates(t *testing.T) {
@@ -36,11 +41,11 @@ func TestGoalProofCoverageAndShellGates(t *testing.T) {
 		t.Fatal(err)
 	}
 	prove := func(g, e int64) bool {
-		r, err := tools.proveGoal().Call(t.Context(), json.RawMessage(fmt.Sprintf(`{"goal_id":%d,"evidence_id":%d}`, g, e)), nil)
+		r, err := tools.proveGoal().(einotool.InvokableTool).InvokableRun(t.Context(), fmt.Sprintf(`{"goal_id":%d,"evidence_id":%d}`, g, e))
 		if err != nil {
 			t.Fatal(err)
 		}
-		return !r.IsError
+		return !strings.HasPrefix(r, "Error:")
 	}
 	if prove(goal, fact) {
 		t.Fatal("zero coverage proved 100 percent goal")
@@ -81,34 +86,57 @@ func TestGoalProofCoverageAndShellGates(t *testing.T) {
 }
 
 func TestWorkerFinalizerBoundedWriteback(t *testing.T) {
-	f := &workerFinalizer{tools: NewToolSet(nil, "fixture")}
-	if p, b, _ := f.Stop(t.Context(), nil); p || len(b) > 0 {
+	ts := NewToolSet(nil, "fixture")
+	f := newWorkerFinalizer(ts, nil)
+	if nudge, failed := f.CheckBeforeExit(t.Context()); failed || nudge != "" {
 		t.Fatal("empty/non-probing worker blocked")
 	}
-	f.PostToolUse(t.Context(), "ExecuteExtraTool", []byte(`{"tool_name":"recipe__fixture"}`), nil, false)
+	ep, err := f.WrapInvokableToolCall(t.Context(), func(context.Context, string, ...einotool.Option) (string, error) {
+		return "ok", nil
+	}, &adk.ToolContext{Name: "recipe__fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ep(t.Context(), `{}`); err != nil {
+		t.Fatal(err)
+	}
 	for range 2 {
-		if p, b, _ := f.Stop(t.Context(), nil); p || len(b) == 0 {
-			t.Fatal("missing writeback not resumed")
+		if nudge, failed := f.CheckBeforeExit(t.Context()); failed || nudge == "" {
+			t.Fatal("missing writeback not nudged")
 		}
 	}
-	if p, _, _ := f.Stop(t.Context(), nil); !p || !f.failed {
+	if _, failed := f.CheckBeforeExit(t.Context()); !failed {
 		t.Fatal("unbounded continuation")
 	}
-	f = &workerFinalizer{tools: NewToolSet(nil, "fixture")}
-	f.probed.Store(true)
-	f.tools.writes.Facts = 1
-	if p, b, _ := f.Stop(t.Context(), nil); p || len(b) > 0 {
+	ts2 := NewToolSet(nil, "fixture")
+	ts2.writes.Facts = 1
+	f2 := newWorkerFinalizer(ts2, nil)
+	ep2, _ := f2.WrapInvokableToolCall(t.Context(), func(context.Context, string, ...einotool.Option) (string, error) {
+		return "ok", nil
+	}, &adk.ToolContext{Name: "Bash"})
+	_, _ = ep2(t.Context(), `{}`)
+	if nudge, failed := f2.CheckBeforeExit(t.Context()); failed || nudge != "" {
 		t.Fatal("written result blocked")
 	}
 }
 
-func TestSDKTranscriptRepairKeepsPairsAndDoesNotFabricateSuccess(t *testing.T) {
-	msgs := []llm.Message{{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ID: "done", Name: "fixture"}, {Type: llm.BlockToolUse, ID: "interrupted", Name: "fixture"}}}, {Role: llm.RoleUser, Content: []llm.ContentBlock{llm.ToolResultText("done", "actual output", false), llm.ToolResultText("orphan", "orphan output", false)}}}
-	out := llm.MessagesForAPI(msgs)
-	if len(out) != 2 || len(out[0].ToolUses()) != 1 || out[0].ToolUses()[0].ID != "done" || len(out[1].Content) != 1 {
+func TestTranscriptRepairKeepsPairsAndDoesNotFabricateSuccess(t *testing.T) {
+	msgs := []*schema.Message{
+		{
+			Role: schema.Assistant,
+			ToolCalls: []schema.ToolCall{
+				{ID: "done", Function: schema.FunctionCall{Name: "fixture"}},
+				{ID: "interrupted", Function: schema.FunctionCall{Name: "fixture"}},
+			},
+		},
+		schema.ToolMessage("actual output", "done", schema.WithToolName("fixture")),
+		schema.ToolMessage("orphan output", "orphan", schema.WithToolName("fixture")),
+	}
+	out := sidequestion.MessagesForAPI(msgs)
+	if len(out) != 2 || len(out[0].ToolCalls) != 1 || out[0].ToolCalls[0].ID != "done" || out[1].ToolCallID != "done" {
 		t.Fatalf("bad repaired transcript: %+v", out)
 	}
-	if len(msgs[0].ToolUses()) != 2 || len(msgs[1].Content) != 2 {
+	if len(msgs[0].ToolCalls) != 2 || len(msgs) != 3 {
 		t.Fatal("audit history was mutated")
 	}
 }

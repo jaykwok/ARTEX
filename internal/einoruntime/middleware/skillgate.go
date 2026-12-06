@@ -21,23 +21,56 @@ import (
 
 // SkillEntry holds a parsed SKILL.md including ARTEX's optional `mcps:` gating.
 type SkillEntry struct {
-	Dir         string
-	Name        string
-	Description string
-	MCPs        []string
-	Context     skill.ContextMode
-	Agent       string
-	Model       string
-	Body        string
+	Dir           string
+	Name          string
+	Description   string
+	License       string
+	Compatibility string
+	MCPs          []string
+	Context       skill.ContextMode
+	Agent         string
+	Model         string
+	Body          string
+}
+
+type yamlStringList []string
+
+func (l *yamlStringList) UnmarshalYAML(value *yaml.Node) error {
+	if value == nil {
+		return nil
+	}
+	if value.Kind == yaml.ScalarNode {
+		raw := strings.TrimSpace(value.Value)
+		if raw == "" {
+			*l = nil
+			return nil
+		}
+		var out []string
+		for _, part := range strings.Split(raw, ",") {
+			if s := strings.TrimSpace(part); s != "" {
+				out = append(out, s)
+			}
+		}
+		*l = out
+		return nil
+	}
+	var seq []string
+	if err := value.Decode(&seq); err != nil {
+		return err
+	}
+	*l = seq
+	return nil
 }
 
 type skillFrontmatter struct {
-	Name        string            `yaml:"name"`
-	Description string            `yaml:"description"`
-	MCPs        []string          `yaml:"mcps"`
-	Context     skill.ContextMode `yaml:"context"`
-	Agent       string            `yaml:"agent"`
-	Model       string            `yaml:"model"`
+	Name          string            `yaml:"name"`
+	Description   string            `yaml:"description"`
+	License       string            `yaml:"license"`
+	Compatibility string            `yaml:"compatibility"`
+	MCPs          yamlStringList    `yaml:"mcps"`
+	Context       skill.ContextMode `yaml:"context"`
+	Agent         string            `yaml:"agent"`
+	Model         string            `yaml:"model"`
 }
 
 // ScanSkillDir loads all valid <dir>/SKILL.md packages under baseDir.
@@ -94,14 +127,16 @@ func parseSkillMarkdown(dir, fallbackName, raw string) (SkillEntry, bool) {
 		name = fallbackName
 	}
 	return SkillEntry{
-		Dir:         dir,
-		Name:        name,
-		Description: strings.TrimSpace(fm.Description),
-		MCPs:        fm.MCPs,
-		Context:     fm.Context,
-		Agent:       fm.Agent,
-		Model:       fm.Model,
-		Body:        body,
+		Dir:           dir,
+		Name:          name,
+		Description:   strings.TrimSpace(fm.Description),
+		License:       strings.TrimSpace(fm.License),
+		Compatibility: strings.TrimSpace(fm.Compatibility),
+		MCPs:          []string(fm.MCPs),
+		Context:       fm.Context,
+		Agent:         fm.Agent,
+		Model:         fm.Model,
+		Body:          body,
 	}, true
 }
 
@@ -176,8 +211,12 @@ type SkillToolSearchConfig struct {
 	ServerTools map[string][]string
 	// SkillToolName defaults to "skill".
 	SkillToolName string
-	// OnSkillInvoke is an optional callback for usage metering.
+	// OnSkillInvoke is an optional callback for resolved skill loads.
 	OnSkillInvoke func(entry SkillEntry)
+	// OnSkillAttempt is an optional callback invoked for every skill tool call
+	// (both hits and misses), receiving the raw requested name, args length,
+	// whether it resolved in Catalog, and the resolved entry (if found).
+	OnSkillAttempt func(name string, argsLen int, found bool, entry SkillEntry)
 }
 
 // SkillGateController tracks unlocked skills and gates skill-scoped deferred
@@ -343,6 +382,14 @@ func BuildSkillAndToolSearchMiddlewares(ctx context.Context, cfg SkillToolSearch
 			return nil, nil, err
 		}
 		handlers = append(handlers, skillMW)
+		if cfg.OnSkillAttempt != nil {
+			handlers = append(handlers, &skillMeterMiddleware{
+				BaseChatModelAgentMiddleware: &adk.BaseChatModelAgentMiddleware{},
+				toolName:                     toolName,
+				catalog:                      cfg.Catalog,
+				onAttempt:                    cfg.OnSkillAttempt,
+			})
+		}
 	}
 
 	if len(cfg.DeferredTools) > 0 {
@@ -370,4 +417,43 @@ func BuildPlanTaskMiddleware(ctx context.Context, baseDir string) (adk.ChatModel
 		Backend: NewLocalFSBackend(baseDir),
 		BaseDir: "tasks",
 	})
+}
+
+type skillMeterMiddleware struct {
+	*adk.BaseChatModelAgentMiddleware
+	toolName  string
+	catalog   *SkillCatalog
+	onAttempt func(name string, argsLen int, found bool, entry SkillEntry)
+}
+
+func (m *skillMeterMiddleware) WrapInvokableToolCall(
+	_ context.Context,
+	endpoint adk.InvokableToolCallEndpoint,
+	tCtx *adk.ToolContext,
+) (adk.InvokableToolCallEndpoint, error) {
+	if m == nil || m.onAttempt == nil || tCtx == nil || !strings.EqualFold(tCtx.Name, m.toolName) {
+		return endpoint, nil
+	}
+	return func(ctx context.Context, args string, opts ...einotool.Option) (string, error) {
+		var in struct {
+			Skill string `json:"skill"`
+			Name  string `json:"name"`
+			Args  string `json:"args"`
+		}
+		if json.Unmarshal([]byte(args), &in) == nil {
+			name := strings.TrimSpace(in.Skill)
+			if name == "" {
+				name = strings.TrimSpace(in.Name)
+			}
+			if name != "" {
+				var entry SkillEntry
+				found := false
+				if m.catalog != nil {
+					entry, found = m.catalog.Entry(name)
+				}
+				m.onAttempt(name, len(in.Args), found, entry)
+			}
+		}
+		return endpoint(ctx, args, opts...)
+	}, nil
 }

@@ -3,25 +3,36 @@ package server
 import (
 	"context"
 	"encoding/json"
-	"iter"
 	"strings"
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
-	"github.com/Autumn-27/norma/llm"
+	"github.com/cloudwego/eino/components/model"
+	"github.com/cloudwego/eino/schema"
 )
 
-type reviewCaptureProvider struct{ request llm.CompletionRequest }
-
-func (p *reviewCaptureProvider) Stream(_ context.Context, request llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
-	p.request = request
-	return func(yield func(llm.StreamEvent, error) bool) {
-		yield(llm.StreamEvent{Type: llm.SETextDelta, Text: `{"decision":"ask","comment":"实际操作：删除文件；成功后的后果：文件会丢失，归属尚未确认；命中规则：ASK（归属不明）"}`}, nil)
-	}
+type reviewCaptureProvider struct {
+	messages []*schema.Message
+	opts     *model.Options
 }
-func (p *reviewCaptureProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
-	return accumulateStreamForTest(ctx, p.Stream, req)
+
+func (p *reviewCaptureProvider) WithTools([]*schema.ToolInfo) (model.ToolCallingChatModel, error) {
+	return p, nil
+}
+
+func (p *reviewCaptureProvider) Stream(_ context.Context, input []*schema.Message, opts ...model.Option) (*schema.StreamReader[*schema.Message], error) {
+	p.messages = input
+	p.opts = model.GetCommonOptions(nil, opts...)
+	return schema.StreamReaderFromArray([]*schema.Message{
+		schema.AssistantMessage(`{"decision":"ask","comment":"实际操作：删除文件；成功后的后果：文件会丢失，归属尚未确认；命中规则：ASK（归属不明）"}`, nil),
+	}), nil
+}
+
+func (p *reviewCaptureProvider) Generate(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.Message, error) {
+	p.messages = input
+	p.opts = model.GetCommonOptions(nil, opts...)
+	return schema.AssistantMessage(`{"decision":"ask","comment":"实际操作：删除文件；成功后的后果：文件会丢失，归属尚未确认；命中规则：ASK（归属不明）"}`, nil), nil
 }
 
 // Assert the actual model request, rather than merely the envelope helper.
@@ -44,13 +55,13 @@ func TestReviewCompletionSendsCurrentCallWithoutHistory(t *testing.T) {
 	if err != nil || intercept.ParseVerdict(reply).Action != "ask" {
 		t.Fatalf("%s %v", reply, err)
 	}
-	if len(p.request.System) != 1 || p.request.System[0] != prompt || len(p.request.Messages) != 1 {
+	if len(p.messages) != 2 || p.messages[0].Role != schema.System || p.messages[0].Content != prompt || p.messages[1].Role != schema.User {
 		t.Fatal("wrong review request roles")
 	}
-	if !strings.Contains(prompt, intercept.JudgeOutputContract) || p.request.MaxTokens < 1024 {
+	if !strings.Contains(prompt, intercept.JudgeOutputContract) || p.opts == nil || p.opts.MaxTokens == nil || *p.opts.MaxTokens < 1024 {
 		t.Fatal("review request cannot return a complete explanation")
 	}
-	body := p.request.Messages[0].Content[0].Text
+	body := p.messages[1].Content
 	var got intercept.ReviewInput
 	if err := json.Unmarshal([]byte(body), &got); err != nil {
 		t.Fatal(err)

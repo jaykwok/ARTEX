@@ -4,14 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"iter"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
 
-	"github.com/Autumn-27/norma/llm"
+	"github.com/cloudwego/eino/schema"
 )
 
 func replayFixture(history []Exchange, memory *Memory) Replay {
@@ -37,18 +36,18 @@ func TestSideTwentyExchangeBoundaryAndRestart(t *testing.T) {
 				history = append(history, Exchange{Ordinal: int64(i), Question: fmt.Sprintf("question-%d", i), Answer: "historical answer", Status: "completed", SnapshotAt: time.Unix(int64(i), 0)})
 			}
 			history[0].Answer = "EARLY-DECISION-ALPHA"
-			var requests []llm.CompletionRequest
+			var requests []Request
 			summaries := 0
-			p := fakeProvider{complete: func(_ context.Context, r llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+			p := fakeProvider{complete: func(_ context.Context, r Request) (*schema.Message, error) {
 				if len(r.Tools) == 0 && len(r.System) > 0 && r.System[0] == summaryInstruction {
 					summaries++
-					if !strings.Contains(r.Messages[0].Text(), "EARLY-DECISION-ALPHA") {
+					if !strings.Contains(r.Messages[0].Content, "EARLY-DECISION-ALPHA") {
 						t.Fatal("rolling update lost prior summary")
 					}
-					return assistant("EARLY-DECISION-ALPHA; historical discussion, not current evidence"), "end_turn", llm.Usage{InputTokens: 11}, nil
+					return assistant("EARLY-DECISION-ALPHA; historical discussion, not current evidence", "end_turn", Usage{InputTokens: 11}), nil
 				}
 				requests = append(requests, r)
-				return assistant("answer"), "end_turn", llm.Usage{InputTokens: 7}, nil
+				return assistant("answer", "end_turn", Usage{InputTokens: 7}), nil
 			}}
 			snap := Snapshot{Request: fixture(), Model: Model{WindowTokens: 200000}}
 			var memory Memory
@@ -77,7 +76,7 @@ func TestSideTwentyExchangeBoundaryAndRestart(t *testing.T) {
 func TestSideBudgetCountsContentNotJSONCharacters(t *testing.T) {
 	snap := Snapshot{Request: fixture(), Model: Model{WindowTokens: 200000}}
 	snap.Request.MaxTokens = 32768
-	snap.Request.Messages = append(snap.Request.Messages, llm.UserText(strings.Repeat("<script>const result = api.response;</script>\n", 5500)))
+	snap.Request.Messages = append(snap.Request.Messages, schema.UserMessage(strings.Repeat("<script>const result = api.response;</script>\n", 5500)))
 	before := mustJSON(t, snap)
 	if len(before) < 200000 {
 		t.Fatal("fixture too small to exercise regression")
@@ -92,8 +91,8 @@ func TestSideBudgetCountsContentNotJSONCharacters(t *testing.T) {
 	if string(before) != string(mustJSON(t, snap)) {
 		t.Fatal("snapshot mutated")
 	}
-	baseline := EstimateInputTokens(llm.CompletionRequest{Messages: []llm.Message{llm.UserText("x")}})
-	if EstimateInputTokens(llm.CompletionRequest{Messages: []llm.Message{llm.UserText("x")}, System: []string{strings.Repeat("中", 3000)}, Tools: fixture().Tools}) <= baseline+3000 {
+	baseline := EstimateInputTokens(Request{Messages: []*schema.Message{schema.UserMessage("x")}})
+	if EstimateInputTokens(Request{Messages: []*schema.Message{schema.UserMessage("x")}, System: []string{strings.Repeat("中", 3000)}, Tools: fixture().Tools}) <= baseline+3000 {
 		t.Fatal("system/schema/CJK omitted")
 	}
 }
@@ -106,22 +105,22 @@ func TestSideLongExchangeAndSnapshotCompactionAreBounded(t *testing.T) {
 			if hugeHistory {
 				history = []Exchange{{Ordinal: 1, Question: "earlier", Answer: strings.Repeat("历史依据ABC", 14000), Status: "completed"}}
 			} else {
-				snap.Request.Messages = append([]llm.Message{llm.UserText(strings.Repeat("old tool evidence 中文", 9000))}, snap.Request.Messages...)
+				snap.Request.Messages = append([]*schema.Message{schema.UserMessage(strings.Repeat("old tool evidence 中文", 9000))}, snap.Request.Messages...)
 			}
 			original := mustJSON(t, snap)
 			calls, answers := 0, 0
-			var final llm.CompletionRequest
-			p := fakeProvider{complete: func(_ context.Context, r llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+			var final Request
+			p := fakeProvider{complete: func(_ context.Context, r Request) (*schema.Message, error) {
 				if r.Thinking == "disabled" {
 					calls++
-					if len(r.Tools) != 0 || EstimateInputTokens(r)+r.MaxTokens > 32000 || !utf8.ValidString(r.Messages[0].Text()) {
+					if len(r.Tools) != 0 || EstimateInputTokens(r)+r.MaxTokens > 32000 || !utf8.ValidString(r.Messages[0].Content) {
 						t.Fatal("unsafe summary request")
 					}
-					return assistant("goal, evidence and unresolved questions"), "end_turn", llm.Usage{OutputTokens: 3}, nil
+					return assistant("goal, evidence and unresolved questions", "end_turn", Usage{OutputTokens: 3}), nil
 				}
 				answers++
 				final = r
-				return assistant("done"), "end_turn", llm.Usage{OutputTokens: 5}, nil
+				return assistant("done", "end_turn", Usage{OutputTokens: 5}), nil
 			}}
 			var memory Memory
 			out, info, err := (SideQuestionService{p}).Respond(t.Context(), snap, "progress?", replayFixture(history, &memory), ContextOptions{}, nil)
@@ -131,7 +130,7 @@ func TestSideLongExchangeAndSnapshotCompactionAreBounded(t *testing.T) {
 			if info.EstimatedInputTokens > info.InputBudget {
 				t.Fatal("oversized final request")
 			}
-			if !reflect.DeepEqual(final.Messages, llm.MessagesForAPI(final.Messages)) {
+			if !reflect.DeepEqual(final.Messages, MessagesForAPI(final.Messages)) {
 				t.Fatal("tool pairing broken")
 			}
 			if !strings.Contains(string(mustJSON(t, final)), "verified asset") {
@@ -160,19 +159,19 @@ func TestSideOverflowRecoveryOnceAndFailureUsage(t *testing.T) {
 	for _, twice := range []bool{false, true} {
 		t.Run(fmt.Sprint(twice), func(t *testing.T) {
 			answers, summaries := 0, 0
-			p := fakeProvider{complete: func(_ context.Context, r llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+			p := fakeProvider{complete: func(_ context.Context, r Request) (*schema.Message, error) {
 				if r.Thinking == "disabled" {
 					summaries++
-					return assistant("summary"), "end_turn", llm.Usage{InputTokens: 3}, nil
+					return assistant("summary", "end_turn", Usage{InputTokens: 3}), nil
 				}
 				answers++
 				if answers == 1 || twice {
-					return llm.Message{}, "", llm.Usage{InputTokens: 5}, errors.New("context_length_exceeded")
+					return assistant("", "", Usage{InputTokens: 5}), errors.New("context_length_exceeded")
 				}
-				return assistant("recovered"), "end_turn", llm.Usage{InputTokens: 7}, nil
+				return assistant("recovered", "end_turn", Usage{InputTokens: 7}), nil
 			}}
 			snap := Snapshot{Request: fixture(), Model: Model{WindowTokens: 32000}}
-			snap.Request.Messages = append([]llm.Message{llm.UserText(strings.Repeat("old context ", 2000))}, snap.Request.Messages...)
+			snap.Request.Messages = append([]*schema.Message{schema.UserMessage(strings.Repeat("old context ", 2000))}, snap.Request.Messages...)
 			out, info, err := (SideQuestionService{p}).Respond(t.Context(), snap, "question", Replay{}, ContextOptions{}, nil)
 			if answers != 2 || summaries != 1 || !info.OverflowRetried || (err != nil) != twice {
 				t.Fatalf("retry limit: %d %d %+v %v", answers, summaries, info, err)
@@ -186,14 +185,16 @@ func TestSideOverflowRecoveryOnceAndFailureUsage(t *testing.T) {
 			}
 		})
 	}
-	// A stream that already exposed text must never replay it as a fresh answer.
 	count := 0
-	p := fakeProvider{stream: func(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
-		return func(y func(llm.StreamEvent, error) bool) {
-			count++
-			y(llm.StreamEvent{Type: llm.SETextDelta, Text: "partial"}, nil)
-			y(llm.StreamEvent{}, errors.New("context_length_exceeded"))
-		}
+	p := fakeProvider{stream: func(context.Context, Request) (*schema.StreamReader[*schema.Message], error) {
+		count++
+		sr, sw := schema.Pipe[*schema.Message](4)
+		go func() {
+			defer sw.Close()
+			sw.Send(schema.AssistantMessage("partial", nil), nil)
+			sw.Send(nil, errors.New("context_length_exceeded"))
+		}()
+		return sr, nil
 	}}
 	out, _, err := (SideQuestionService{p}).Respond(t.Context(), Snapshot{Request: fixture(), Model: Model{Streaming: true}}, "q", Replay{}, ContextOptions{}, nil)
 	if err == nil || out.Text != "partial" || count != 1 {
@@ -207,28 +208,30 @@ func TestSideSummaryCancellationAndFailureDoNotAdvanceMemory(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			calls := 0
-			p := fakeProvider{complete: func(_ context.Context, r llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+			p := fakeProvider{complete: func(_ context.Context, r Request) (*schema.Message, error) {
 				calls++
-				usage := llm.Usage{InputTokens: 9}
+				usage := Usage{InputTokens: 9}
 				if r.Thinking != "disabled" {
 					t.Fatal("failed summary continued to answer")
 				}
 				switch mode {
 				case "cancel":
 					cancel()
-					return assistant("late"), "end_turn", usage, nil
+					return assistant("late", "end_turn", usage), nil
 				case "error":
-					return llm.Message{}, "", usage, errors.New("unavailable")
+					return assistant("", "", usage), errors.New("unavailable")
 				case "empty":
-					return assistant(""), "end_turn", usage, nil
+					return assistant("", "end_turn", usage), nil
 				case "truncated":
-					return assistant("partial"), "length", usage, nil
+					return assistant("partial", "length", usage), nil
 				case "too-large":
-					return assistant(strings.Repeat("中", 5000)), "end_turn", usage, nil
+					return assistant(strings.Repeat("中", 5000), "end_turn", usage), nil
 				case "tool":
-					return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{{Type: llm.BlockToolUse, ID: "forbidden", Name: "Bash"}}}, "tool_use", usage, nil
+					msg := assistant("", "tool_use", usage)
+					msg.ToolCalls = []schema.ToolCall{{ID: "forbidden", Function: schema.FunctionCall{Name: "Bash"}}}
+					return msg, nil
 				}
-				return assistant("summary"), "end_turn", usage, nil
+				return assistant("summary", "end_turn", usage), nil
 			}}
 			var history []Exchange
 			for i := 1; i <= 21; i++ {
@@ -249,15 +252,15 @@ func TestSideSummaryCancellationAndFailureDoNotAdvanceMemory(t *testing.T) {
 
 func TestSideSummaryCallCapAndStaticBudget(t *testing.T) {
 	calls := 0
-	p := fakeProvider{complete: func(_ context.Context, r llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	p := fakeProvider{complete: func(_ context.Context, r Request) (*schema.Message, error) {
 		calls++
 		if r.Thinking != "disabled" {
 			t.Fatal("oversized request answered")
 		}
-		return assistant("bounded summary"), "end_turn", llm.Usage{OutputTokens: 1}, nil
+		return assistant("bounded summary", "end_turn", Usage{OutputTokens: 1}), nil
 	}}
 	snap := Snapshot{Model: Model{WindowTokens: 32000}, Request: fixture()}
-	snap.Request.Messages = []llm.Message{llm.UserText(strings.Repeat("x", 1200000))}
+	snap.Request.Messages = []*schema.Message{schema.UserMessage(strings.Repeat("x", 1200000))}
 	out, _, err := (SideQuestionService{p}).Respond(t.Context(), snap, "q", Replay{}, ContextOptions{}, nil)
 	if err == nil || calls != 12 || out.Usage.OutputTokens != 12 {
 		t.Fatalf("summary cap calls=%d err=%v", calls, err)
@@ -276,15 +279,15 @@ func TestSideTwentyLongRepliesRespectSmallWindow(t *testing.T) {
 		history = append(history, Exchange{Ordinal: int64(i), Question: fmt.Sprintf("question-%d", i), Answer: strings.Repeat("evidence ", 3000), Status: "completed"})
 	}
 	calls := 0
-	p := fakeProvider{complete: func(_ context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	p := fakeProvider{complete: func(_ context.Context, req Request) (*schema.Message, error) {
 		if EstimateInputTokens(req)+req.MaxTokens > 32000 {
 			t.Fatal("request exceeds small model window")
 		}
 		if req.Thinking == "disabled" {
 			calls++
-			return assistant("historical objectives and evidence"), "end_turn", llm.Usage{}, nil
+			return assistant("historical objectives and evidence", "end_turn", Usage{}), nil
 		}
-		return assistant("answer"), "end_turn", llm.Usage{}, nil
+		return assistant("answer", "end_turn", Usage{}), nil
 	}}
 	var memory Memory
 	_, info, err := (SideQuestionService{p}).Respond(t.Context(), Snapshot{Request: fixture(), Model: Model{WindowTokens: 32000}}, "current status?", replayFixture(history, &memory), ContextOptions{}, nil)
@@ -295,15 +298,15 @@ func TestSideTwentyLongRepliesRespectSmallWindow(t *testing.T) {
 
 func TestSideOverflowWithoutReductionDoesNotRepeatAnswer(t *testing.T) {
 	answers, summaries := 0, 0
-	p := fakeProvider{complete: func(_ context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	p := fakeProvider{complete: func(_ context.Context, req Request) (*schema.Message, error) {
 		if req.Thinking == "disabled" {
 			summaries++
-			return assistant(strings.Repeat("longer summary ", 100)), "end_turn", llm.Usage{InputTokens: 3}, nil
+			return assistant(strings.Repeat("longer summary ", 100), "end_turn", Usage{InputTokens: 3}), nil
 		}
 		answers++
-		return llm.Message{}, "", llm.Usage{InputTokens: 5}, errors.New("context_length_exceeded")
+		return assistant("", "", Usage{InputTokens: 5}), errors.New("context_length_exceeded")
 	}}
-	snapshot := Snapshot{Request: llm.CompletionRequest{MaxTokens: 128, Messages: []llm.Message{llm.UserText("tiny")}}}
+	snapshot := Snapshot{Request: Request{MaxTokens: 128, Messages: []*schema.Message{schema.UserMessage("tiny")}}}
 	out, _, err := (SideQuestionService{p}).Respond(t.Context(), snapshot, "question", Replay{}, ContextOptions{}, nil)
 	if err == nil || !strings.Contains(err.Error(), "未能进一步缩减") || answers != 1 || summaries != 1 || out.Usage.InputTokens != 8 {
 		t.Fatalf("no-progress recovery: %d %d %+v %v", answers, summaries, out, err)

@@ -9,18 +9,18 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
-	actool "github.com/Autumn-27/norma/tool"
+	einotool "github.com/cloudwego/eino/components/tool"
 )
 
-func callReadJSON(t *testing.T, tool actool.CoreTool, input string) any {
+func callReadJSON(t *testing.T, tool einotool.BaseTool, input string) any {
 	t.Helper()
-	result, err := tool.Call(context.Background(), json.RawMessage(input), nil)
+	result, err := tool.(einotool.InvokableTool).InvokableRun(context.Background(), input)
 	if err != nil {
 		t.Fatalf("tool call: %v", err)
 	}
 	var out any
-	if err := json.Unmarshal([]byte(result.Flatten()), &out); err != nil {
-		t.Fatalf("decode tool result: %v; raw=%s", err, result.Flatten())
+	if err := json.Unmarshal([]byte(result), &out); err != nil {
+		t.Fatalf("decode tool result: %v; raw=%s", err, result)
 	}
 	return out
 }

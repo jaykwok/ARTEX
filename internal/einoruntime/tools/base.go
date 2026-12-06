@@ -28,6 +28,102 @@ type ReadOnlyTool interface {
 	ReadOnly() bool
 }
 
+// RunContext carries per-session workspace, output spill, environment, and
+// background task state across Eino InvokableRun calls via context.Context.
+type RunContext struct {
+	WorkingDir     string
+	OutputDir      string
+	MaxOutputChars int
+	Env            []string
+	Tasks          *TaskManager
+	Shells         *ShellManager
+}
+
+type runCtxKey struct{}
+
+// WithRunContext attaches rc to ctx.
+func WithRunContext(ctx context.Context, rc RunContext) context.Context {
+	return context.WithValue(ctx, runCtxKey{}, rc)
+}
+
+// RunContextFrom returns the RunContext stored in ctx (zero value if absent).
+func RunContextFrom(ctx context.Context) RunContext {
+	if ctx == nil {
+		return RunContext{}
+	}
+	rc, _ := ctx.Value(runCtxKey{}).(RunContext)
+	return rc
+}
+
+// ToolName returns the declared tool name of t, or "" on error.
+func ToolName(t einotool.BaseTool) string {
+	if t == nil {
+		return ""
+	}
+	info, err := t.Info(context.Background())
+	if err != nil || info == nil {
+		return ""
+	}
+	return info.Name
+}
+
+// DecoratedTool overrides the description and/or JSON schema of an Eino
+// InvokableTool while preserving its invocation behavior and optional metadata.
+type decoratedTool struct {
+	inner     einotool.InvokableTool
+	desc      string
+	rawSchema map[string]any
+}
+
+// DecorateTool wraps t with an optional custom description and/or input schema.
+// If t is not an InvokableTool or both overrides are empty, t is returned as-is.
+func DecorateTool(t einotool.BaseTool, desc string, rawSchema map[string]any) einotool.BaseTool {
+	if t == nil || (desc == "" && len(rawSchema) == 0) {
+		return t
+	}
+	inv, ok := t.(einotool.InvokableTool)
+	if !ok {
+		return t
+	}
+	return &decoratedTool{inner: inv, desc: desc, rawSchema: rawSchema}
+}
+
+func (d *decoratedTool) Info(ctx context.Context) (*schema.ToolInfo, error) {
+	info, err := d.inner.Info(ctx)
+	if err != nil || info == nil {
+		return info, err
+	}
+	cp := *info
+	if d.desc != "" {
+		cp.Desc = d.desc
+	}
+	if len(d.rawSchema) > 0 {
+		over, oErr := einomodel.ToolInfoFromMap(cp.Name, cp.Desc, d.rawSchema)
+		if oErr == nil && over != nil {
+			return over, nil
+		}
+	}
+	return &cp, nil
+}
+
+func (d *decoratedTool) InvokableRun(ctx context.Context, argumentsInJSON string, opts ...einotool.Option) (string, error) {
+	return d.inner.InvokableRun(ctx, argumentsInJSON, opts...)
+}
+
+func (d *decoratedTool) ReadOnly() bool {
+	if ro, ok := d.inner.(ReadOnlyTool); ok {
+		return ro.ReadOnly()
+	}
+	return false
+}
+
+func (d *decoratedTool) ConcurrencySafe() bool {
+	if cs, ok := d.inner.(ConcurrencySafeTool); ok {
+		return cs.ConcurrencySafe()
+	}
+	return false
+}
+
 // FuncTool adapts a plain Go function + raw JSON schema map into an Eino
 // tool.InvokableTool with optional concurrency/read-only metadata.
 type FuncTool struct {

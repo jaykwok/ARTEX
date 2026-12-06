@@ -189,6 +189,24 @@ func (i *Interceptor) bindResult(ctx context.Context, id int64, audit *db.Interc
 	})
 }
 
+// CompletePending finishes the execution audit for an approval-resumed tool call
+// directly by pendingID, working both in-process and after a process restart.
+func (i *Interceptor) CompletePending(pendingID int64, output string, isError bool) {
+	if i == nil || pendingID <= 0 {
+		return
+	}
+	detail, err := i.db.GetInterceptDetail(pendingID)
+	if err != nil || detail == nil || detail.Audit == nil {
+		return
+	}
+	status := "succeeded"
+	if isError {
+		status = "failed"
+	}
+	out, cut := bounded(output, outputLimit)
+	_ = i.db.CompleteIntercept(pendingID, detail.Audit.RunID, detail.Audit.ToolUseID, status, out, cut)
+}
+
 func digestInput(input []byte) string {
 	var value any
 	d := json.NewDecoder(bytes.NewReader(input))

@@ -2,13 +2,13 @@ package server
 
 import (
 	"context"
-	"encoding/json"
 	"log"
-
-	actool "github.com/Autumn-27/norma/tool"
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	einotools "github.com/Autumn-27/artex/internal/einoruntime/tools"
+	einotool "github.com/cloudwego/eino/components/tool"
+	"github.com/cloudwego/eino/schema"
 )
 
 type toolUsageRecorder interface {
@@ -16,24 +16,62 @@ type toolUsageRecorder interface {
 }
 
 // meteredTool records one row immediately before a catalog tool is invoked. It
-// embeds the resolved tool so schema overrides, defaults and permission behavior
-// remain unchanged.
+// delegates Info and metadata interfaces so schema overrides, defaults, and
+// read-only/concurrency behavior remain unchanged.
 type meteredTool struct {
-	actool.CoreTool
+	inner    einotool.InvokableTool
 	recorder toolUsageRecorder
 	toolKey  string
 	agentKey string
 	ri       agent.RunInfo
 }
 
-func meterTool(t actool.CoreTool, recorder toolUsageRecorder, toolKey, agentKey string, ri agent.RunInfo) actool.CoreTool {
-	if recorder == nil {
+var _ einotool.InvokableTool = (*meteredTool)(nil)
+
+func meterTool(t einotool.BaseTool, recorder toolUsageRecorder, toolKey, agentKey string, ri agent.RunInfo) einotool.BaseTool {
+	if recorder == nil || t == nil {
 		return t
 	}
-	return &meteredTool{CoreTool: t, recorder: recorder, toolKey: toolKey, agentKey: agentKey, ri: ri}
+	inv, ok := t.(einotool.InvokableTool)
+	if !ok {
+		return t
+	}
+	return &meteredTool{inner: inv, recorder: recorder, toolKey: toolKey, agentKey: agentKey, ri: ri}
 }
 
-func (m *meteredTool) Call(ctx context.Context, input json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+func (m *meteredTool) Info(ctx context.Context) (*schema.ToolInfo, error) {
+	return m.inner.Info(ctx)
+}
+
+func (m *meteredTool) ReadOnly() bool {
+	if ro, ok := m.inner.(einotools.ReadOnlyTool); ok {
+		return ro.ReadOnly()
+	}
+	return false
+}
+
+func (m *meteredTool) ConcurrencySafe() bool {
+	if cs, ok := m.inner.(einotools.ConcurrencySafeTool); ok {
+		return cs.ConcurrencySafe()
+	}
+	return false
+}
+
+func (m *meteredTool) ShortDescription() string {
+	if s, ok := m.inner.(interface{ ShortDescription() string }); ok {
+		return s.ShortDescription()
+	}
+	return ""
+}
+
+func (m *meteredTool) AllowedAgent(agentKey string) bool {
+	if a, ok := m.inner.(interface{ AllowedAgent(string) bool }); ok {
+		return a.AllowedAgent(agentKey)
+	}
+	return true
+}
+
+func (m *meteredTool) InvokableRun(ctx context.Context, input string, opts ...einotool.Option) (string, error) {
 	if err := m.recorder.InsertToolUsage(&db.ToolUsage{
 		ToolKey:       m.toolKey,
 		AgentKey:      m.agentKey,
@@ -44,5 +82,5 @@ func (m *meteredTool) Call(ctx context.Context, input json.RawMessage, tc *actoo
 	}); err != nil {
 		log.Printf("[toolusage] insert %s: %v", m.toolKey, err)
 	}
-	return m.CoreTool.Call(ctx, input, tc)
+	return m.inner.InvokableRun(ctx, input, opts...)
 }

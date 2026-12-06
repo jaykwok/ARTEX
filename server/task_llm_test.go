@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"iter"
+	"io"
 	"strings"
 	"sync"
 	"testing"
@@ -13,98 +13,140 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/norma/harness"
-	"github.com/Autumn-27/norma/llm"
+	"github.com/Autumn-27/artex/internal/einoruntime/middleware"
+	"github.com/cloudwego/eino/components/model"
+	"github.com/cloudwego/eino/schema"
 )
 
 type scriptedLLMProvider struct {
-	events []llm.StreamEvent
+	chunks []*schema.Message
 	err    error
 	calls  int
 }
 
-func (p *scriptedLLMProvider) Stream(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
-	return func(yield func(llm.StreamEvent, error) bool) {
-		p.calls++
-		for _, event := range p.events {
-			if !yield(event, nil) {
-				return
-			}
+func (p *scriptedLLMProvider) WithTools([]*schema.ToolInfo) (model.ToolCallingChatModel, error) {
+	return p, nil
+}
+
+func (p *scriptedLLMProvider) Stream(context.Context, []*schema.Message, ...model.Option) (*schema.StreamReader[*schema.Message], error) {
+	p.calls++
+	if len(p.chunks) == 0 && p.err != nil {
+		return nil, p.err
+	}
+	sr, sw := schema.Pipe[*schema.Message](len(p.chunks) + 1)
+	for _, ch := range p.chunks {
+		sw.Send(ch, nil)
+	}
+	if p.err != nil {
+		sw.Send(nil, p.err)
+	}
+	sw.Close()
+	return sr, nil
+}
+
+func (p *scriptedLLMProvider) Generate(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.Message, error) {
+	sr, err := p.Stream(ctx, input, opts...)
+	if err != nil {
+		return nil, err
+	}
+	defer sr.Close()
+	var parts []*schema.Message
+	for {
+		ch, rErr := sr.Recv()
+		if errors.Is(rErr, io.EOF) {
+			break
 		}
-		if p.err != nil {
-			yield(llm.StreamEvent{}, p.err)
+		if rErr != nil {
+			return nil, rErr
+		}
+		if ch != nil {
+			parts = append(parts, ch)
 		}
 	}
-}
-
-func (p *scriptedLLMProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
-	return accumulateStreamForTest(ctx, p.Stream, req)
-}
-
-// accumulateStreamForTest drains a mock's Stream to satisfy the non-streaming
-// Complete method.
-func accumulateStreamForTest(ctx context.Context, stream func(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error], req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
-	acc := llm.NewAccumulator()
-	for ev, err := range stream(ctx, req) {
-		if err != nil {
-			return llm.Message{}, "", llm.Usage{}, err
-		}
-		acc.Add(ev)
+	if len(parts) == 0 {
+		return &schema.Message{Role: schema.Assistant}, nil
 	}
-	return acc.Message(), acc.StopReason, acc.Usage, nil
+	return schema.ConcatMessages(parts)
 }
 
-// withZeroRetryBackoff sets the same-provider retry backoff to zero for the
-// duration of a (serial) test and returns a restore func for defer.
 func withZeroRetryBackoff() func() {
 	prev := sameProviderRetryBackoff
 	sameProviderRetryBackoff = func(int) time.Duration { return 0 }
 	return func() { sameProviderRetryBackoff = prev }
 }
 
-// flakyThenOKProvider fails its first failCount stream attempts pre-commit
-// (emitting only a non-committing SEMessageStart before the error, mirroring a
-// gateway that returns 200 then drops), then serves okEvents.
 type flakyThenOKProvider struct {
 	failCount int
 	failErr   error
-	okEvents  []llm.StreamEvent
+	okChunks  []*schema.Message
 	calls     int
 }
 
-func (p *flakyThenOKProvider) Stream(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
-	return func(yield func(llm.StreamEvent, error) bool) {
-		p.calls++
-		if p.calls <= p.failCount {
-			if !yield(llm.StreamEvent{Type: llm.SEMessageStart}, nil) {
-				return
-			}
-			yield(llm.StreamEvent{}, p.failErr)
-			return
-		}
-		for _, ev := range p.okEvents {
-			if !yield(ev, nil) {
-				return
-			}
-		}
+func (p *flakyThenOKProvider) WithTools([]*schema.ToolInfo) (model.ToolCallingChatModel, error) {
+	return p, nil
+}
+
+func (p *flakyThenOKProvider) Stream(context.Context, []*schema.Message, ...model.Option) (*schema.StreamReader[*schema.Message], error) {
+	p.calls++
+	if p.calls <= p.failCount {
+		sr, sw := schema.Pipe[*schema.Message](2)
+		sw.Send(&schema.Message{Role: schema.Assistant}, nil)
+		sw.Send(nil, p.failErr)
+		sw.Close()
+		return sr, nil
 	}
+	sr, sw := schema.Pipe[*schema.Message](len(p.okChunks) + 1)
+	for _, ch := range p.okChunks {
+		sw.Send(ch, nil)
+	}
+	sw.Close()
+	return sr, nil
 }
 
-func (p *flakyThenOKProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
-	return accumulateStreamForTest(ctx, p.Stream, req)
-}
-
-func collectTaskLLMStream(seq iter.Seq2[llm.StreamEvent, error]) ([]llm.StreamEvent, error) {
-	var events []llm.StreamEvent
-	var streamErr error
-	for event, err := range seq {
-		if err != nil {
-			streamErr = err
+func (p *flakyThenOKProvider) Generate(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.Message, error) {
+	sr, err := p.Stream(ctx, input, opts...)
+	if err != nil {
+		return nil, err
+	}
+	defer sr.Close()
+	var parts []*schema.Message
+	for {
+		ch, rErr := sr.Recv()
+		if errors.Is(rErr, io.EOF) {
 			break
 		}
-		events = append(events, event)
+		if rErr != nil {
+			return nil, rErr
+		}
+		if ch != nil {
+			parts = append(parts, ch)
+		}
 	}
-	return events, streamErr
+	if len(parts) == 0 {
+		return &schema.Message{Role: schema.Assistant}, nil
+	}
+	return schema.ConcatMessages(parts)
+}
+
+func collectTaskLLMStream(sr *schema.StreamReader[*schema.Message], openErr error) ([]*schema.Message, error) {
+	if openErr != nil {
+		return nil, openErr
+	}
+	if sr == nil {
+		return nil, nil
+	}
+	defer sr.Close()
+	var chunks []*schema.Message
+	for {
+		ch, err := sr.Recv()
+		if errors.Is(err, io.EOF) {
+			return chunks, nil
+		}
+		if err != nil {
+			return chunks, err
+		}
+		chunks = append(chunks, ch)
+	}
 }
 
 func TestIsQuotaExhaustedError(t *testing.T) {
@@ -242,7 +284,7 @@ func TestTaskLLMStreamRetriesPreStreamQuotaOnNextProfile(t *testing.T) {
 	t.Parallel()
 	quota := errors.New("openai: status 402: insufficient_quota")
 	first := &scriptedLLMProvider{err: quota}
-	second := &scriptedLLMProvider{events: []llm.StreamEvent{{Type: llm.SETextDelta, Text: "fallback"}}}
+	second := &scriptedLLMProvider{chunks: []*schema.Message{schema.AssistantMessage("fallback", nil)}}
 	active := int64(11)
 	transitions := 0
 	hooks := taskLLMStreamHooks{
@@ -263,11 +305,11 @@ func TestTaskLLMStreamRetriesPreStreamQuotaOnNextProfile(t *testing.T) {
 		transition: func(taskLLMSelection, db.TaskLLMTransition, error) { transitions++ },
 	}
 
-	events, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "7", llm.CompletionRequest{}, hooks))
+	events, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "7", nil, nil, nil, hooks))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(events) != 1 || events[0].Text != "fallback" {
+	if len(events) != 1 || events[0].Content != "fallback" {
 		t.Fatalf("unexpected fallback events: %+v", events)
 	}
 	if first.calls != 1 || second.calls != 1 || transitions != 1 {
@@ -279,12 +321,12 @@ func TestTaskLLMStreamRetriesAfterNonContentStartEvent(t *testing.T) {
 	t.Parallel()
 	quota := errors.New("anthropic: status 402: insufficient credit balance")
 	first := &scriptedLLMProvider{
-		events: []llm.StreamEvent{{Type: llm.SEMessageStart}},
+		chunks: []*schema.Message{{Role: schema.Assistant}},
 		err:    quota,
 	}
-	second := &scriptedLLMProvider{events: []llm.StreamEvent{
-		{Type: llm.SEMessageStart},
-		{Type: llm.SETextDelta, Text: "fallback"},
+	second := &scriptedLLMProvider{chunks: []*schema.Message{
+		{Role: schema.Assistant},
+		schema.AssistantMessage("fallback", nil),
 	}}
 	active := int64(11)
 	hooks := taskLLMStreamHooks{
@@ -301,11 +343,11 @@ func TestTaskLLMStreamRetriesAfterNonContentStartEvent(t *testing.T) {
 		},
 	}
 
-	events, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "7", llm.CompletionRequest{}, hooks))
+	events, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "7", nil, nil, nil, hooks))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(events) != 2 || events[0].Type != llm.SEMessageStart || events[1].Text != "fallback" {
+	if len(events) != 2 || events[0].Content != "" || events[1].Content != "fallback" {
 		t.Fatalf("non-content event from failed attempt leaked or fallback missing: %+v", events)
 	}
 	if first.calls != 1 || second.calls != 1 {
@@ -316,7 +358,7 @@ func TestTaskLLMStreamRetriesAfterNonContentStartEvent(t *testing.T) {
 func TestTaskLLMStreamRetriesStalePreStreamFailureAgainstReplacementChain(t *testing.T) {
 	t.Parallel()
 	first := &scriptedLLMProvider{err: errors.New("status 402: insufficient_quota")}
-	second := &scriptedLLMProvider{events: []llm.StreamEvent{{Type: llm.SETextDelta, Text: "replacement"}}}
+	second := &scriptedLLMProvider{chunks: []*schema.Message{schema.AssistantMessage("replacement", nil)}}
 	current := first
 	hooks := taskLLMStreamHooks{
 		current: func() (taskLLMSelection, error) {
@@ -332,15 +374,13 @@ func TestTaskLLMStreamRetriesStalePreStreamFailureAgainstReplacementChain(t *tes
 		},
 	}
 
-	events, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "7", llm.CompletionRequest{}, hooks))
-	if err != nil || len(events) != 1 || events[0].Text != "replacement" {
+	events, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "7", nil, nil, nil, hooks))
+	if err != nil || len(events) != 1 || events[0].Content != "replacement" {
 		t.Fatalf("stale call did not continue on replacement chain: events=%+v err=%v", events, err)
 	}
 }
 
 func TestTaskLLMStreamDoesNotSwitchForOrdinaryErrors(t *testing.T) {
-	// Not parallel: overrides the package-level backoff so the retryable cases
-	// don't sleep. Serial tests never overlap the parallel batch, so this is safe.
 	defer withZeroRetryBackoff()()
 	tests := []string{
 		"openai: status 429: rate limit exceeded",
@@ -361,7 +401,7 @@ func TestTaskLLMStreamDoesNotSwitchForOrdinaryErrors(t *testing.T) {
 					return db.TaskLLMTransition{}, nil
 				},
 			}
-			_, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "7", llm.CompletionRequest{}, hooks))
+			_, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "7", nil, nil, nil, hooks))
 			if err == nil || err.Error() != message {
 				t.Fatalf("error=%v, want %q", err, message)
 			}
@@ -376,10 +416,10 @@ func TestTaskLLMStreamAdvancesAfterMidStreamQuotaWithoutReplay(t *testing.T) {
 	t.Parallel()
 	quota := errors.New("anthropic: status 402: credit balance is too low")
 	first := &scriptedLLMProvider{
-		events: []llm.StreamEvent{{Type: llm.SETextDelta, Text: "partial"}},
+		chunks: []*schema.Message{schema.AssistantMessage("partial", nil)},
 		err:    quota,
 	}
-	second := &scriptedLLMProvider{events: []llm.StreamEvent{{Type: llm.SETextDelta, Text: "next-call"}}}
+	second := &scriptedLLMProvider{chunks: []*schema.Message{schema.AssistantMessage("next-call", nil)}}
 	active := int64(11)
 	hooks := taskLLMStreamHooks{
 		current: func() (taskLLMSelection, error) {
@@ -395,16 +435,16 @@ func TestTaskLLMStreamAdvancesAfterMidStreamQuotaWithoutReplay(t *testing.T) {
 		},
 	}
 
-	events, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "7", llm.CompletionRequest{}, hooks))
-	if len(events) != 1 || events[0].Text != "partial" || err == nil {
+	events, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "7", nil, nil, nil, hooks))
+	if len(events) != 1 || events[0].Content != "partial" || err == nil {
 		t.Fatalf("mid-stream result events=%+v err=%v", events, err)
 	}
 	if first.calls != 1 || second.calls != 0 {
 		t.Fatalf("mid-stream call was replayed: first=%d second=%d", first.calls, second.calls)
 	}
 
-	nextEvents, nextErr := collectTaskLLMStream(streamTaskLLM(context.Background(), "7", llm.CompletionRequest{}, hooks))
-	if nextErr != nil || len(nextEvents) != 1 || nextEvents[0].Text != "next-call" || second.calls != 1 {
+	nextEvents, nextErr := collectTaskLLMStream(streamTaskLLM(context.Background(), "7", nil, nil, nil, hooks))
+	if nextErr != nil || len(nextEvents) != 1 || nextEvents[0].Content != "next-call" || second.calls != 1 {
 		t.Fatalf("next call did not use fallback: events=%+v err=%v calls=%d", nextEvents, nextErr, second.calls)
 	}
 }
@@ -414,8 +454,11 @@ func TestTaskLLMStreamMarkFailureAfterToolStartSkipsWorkerReplay(t *testing.T) {
 	quota := errors.New("openai: status 402: insufficient_quota")
 	markFailure := errors.New("database temporarily unavailable")
 	provider := &scriptedLLMProvider{
-		events: []llm.StreamEvent{{Type: llm.SEToolUseStart}},
-		err:    quota,
+		chunks: []*schema.Message{{
+			Role:      schema.Assistant,
+			ToolCalls: []schema.ToolCall{{ID: "t1", Function: schema.FunctionCall{Name: "Bash"}}},
+		}},
+		err: quota,
 	}
 	hooks := taskLLMStreamHooks{
 		current: func() (taskLLMSelection, error) {
@@ -426,14 +469,14 @@ func TestTaskLLMStreamMarkFailureAfterToolStartSkipsWorkerReplay(t *testing.T) {
 		},
 	}
 
-	events, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "7", llm.CompletionRequest{}, hooks))
-	if len(events) != 1 || events[0].Type != llm.SEToolUseStart || err == nil {
+	events, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "7", nil, nil, nil, hooks))
+	if len(events) != 1 || len(events[0].ToolCalls) != 1 || err == nil {
 		t.Fatalf("committed tool stream events=%+v err=%v", events, err)
 	}
 	if !isTaskLLMRuntimeError(err) {
 		t.Fatalf("committed mark failure must be router-classified: %T %v", err, err)
 	}
-	if retryableWorkerModelError(harness.ReasonModelError, err) {
+	if retryableWorkerModelError(middleware.ReasonModelError, err) {
 		t.Fatal("worker must not replay after a committed tool stream when quota persistence fails")
 	}
 	if provider.calls != 1 {
@@ -447,23 +490,20 @@ func TestTaskLLMRuntimeErrorSkipsWorkerReplay(t *testing.T) {
 		chainExhausted: false,
 		cause:          errors.New("insufficient_quota after partial output"),
 	}
-	if retryableWorkerModelError(harness.ReasonModelError, partialStreamErr) {
+	if retryableWorkerModelError(middleware.ReasonModelError, partialStreamErr) {
 		t.Fatal("worker must not replay an intent after the task router handled a mid-stream quota error")
 	}
-	if !retryableWorkerModelError(harness.ReasonModelError, errors.New("temporary network error")) {
+	if !retryableWorkerModelError(middleware.ReasonModelError, errors.New("temporary network error")) {
 		t.Fatal("ordinary model errors should retain the existing worker retry behavior")
 	}
 }
 
-// A transient pre-commit stream failure (200-then-drop / overloaded / 5xx) is
-// retried on the SAME provider, without switching profiles, and succeeds once the
-// blip clears — instead of surfacing as a model_error.
 func TestTaskLLMStreamRetriesTransientPreCommitOnSameProvider(t *testing.T) {
 	defer withZeroRetryBackoff()()
 	provider := &flakyThenOKProvider{
-		failCount: 2, // fail twice, succeed on the 3rd attempt (initial + 2 retries)
+		failCount: 2,
 		failErr:   errors.New("anthropic: overloaded_error"),
-		okEvents:  []llm.StreamEvent{{Type: llm.SEMessageStart}, {Type: llm.SETextDelta, Text: "ok"}},
+		okChunks:  []*schema.Message{{Role: schema.Assistant}, schema.AssistantMessage("ok", nil)},
 	}
 	exhausted := 0
 	hooks := taskLLMStreamHooks{
@@ -475,7 +515,7 @@ func TestTaskLLMStreamRetriesTransientPreCommitOnSameProvider(t *testing.T) {
 			return db.TaskLLMTransition{}, nil
 		},
 	}
-	events, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "7", llm.CompletionRequest{}, hooks))
+	events, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "7", nil, nil, nil, hooks))
 	if err != nil {
 		t.Fatalf("transient pre-commit failure should have been retried to success, got %v", err)
 	}
@@ -485,17 +525,15 @@ func TestTaskLLMStreamRetriesTransientPreCommitOnSameProvider(t *testing.T) {
 	if exhausted != 0 {
 		t.Fatalf("same-provider retry must not change failover state (exhausted=%d)", exhausted)
 	}
-	if len(events) == 0 || events[len(events)-1].Text != "ok" {
+	if len(events) == 0 || events[len(events)-1].Content != "ok" {
 		t.Fatalf("recovered stream missing its committed output: %+v", events)
 	}
 }
 
-// Once retries are exhausted, the transient error is surfaced (becoming a
-// model_error upstream) after exactly sameProviderStreamRetries+1 attempts.
 func TestTaskLLMStreamSurfacesTransientAfterRetriesExhausted(t *testing.T) {
 	defer withZeroRetryBackoff()()
 	provider := &flakyThenOKProvider{
-		failCount: 99, // never recovers
+		failCount: 99,
 		failErr:   errors.New("dial tcp: connection reset by peer"),
 	}
 	hooks := taskLLMStreamHooks{
@@ -506,7 +544,7 @@ func TestTaskLLMStreamSurfacesTransientAfterRetriesExhausted(t *testing.T) {
 			return db.TaskLLMTransition{}, nil
 		},
 	}
-	_, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "7", llm.CompletionRequest{}, hooks))
+	_, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "7", nil, nil, nil, hooks))
 	if err == nil {
 		t.Fatal("persistent transient failure must still surface an error")
 	}
@@ -515,8 +553,6 @@ func TestTaskLLMStreamSurfacesTransientAfterRetriesExhausted(t *testing.T) {
 	}
 }
 
-// A deterministic 4xx rejection is NOT retried on the same provider — replaying
-// the identical request everywhere fails the same way.
 func TestTaskLLMStreamDoesNotRetryDeterministicRejection(t *testing.T) {
 	defer withZeroRetryBackoff()()
 	provider := &flakyThenOKProvider{
@@ -531,7 +567,7 @@ func TestTaskLLMStreamDoesNotRetryDeterministicRejection(t *testing.T) {
 			return db.TaskLLMTransition{}, nil
 		},
 	}
-	_, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "7", llm.CompletionRequest{}, hooks))
+	_, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "7", nil, nil, nil, hooks))
 	if err == nil {
 		t.Fatal("expected the deterministic rejection to surface")
 	}
@@ -629,7 +665,7 @@ func TestTaskLLMStreamStopsWhenChainExhausted(t *testing.T) {
 		transition: func(taskLLMSelection, db.TaskLLMTransition, error) { transitions++ },
 	}
 
-	_, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "7", llm.CompletionRequest{}, hooks))
+	_, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "7", nil, nil, nil, hooks))
 	if !isTaskLLMChainExhausted(err) {
 		t.Fatalf("expected chain-exhausted error, got %v", err)
 	}

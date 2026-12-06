@@ -51,9 +51,32 @@ func (m *ShellManager) Close() {
 // shell_send, shell_read, shell_list, shell_close) matching ARTEX's guard and
 // prompt contracts.
 func ShellSessionTools(cfg Config) []einotool.BaseTool {
-	mgr := cfg.Shells
-	if mgr == nil {
-		mgr = NewShellManager(context.Background())
+	fallbackMgr := cfg.Shells
+	resolveMgr := func(ctx context.Context) *ShellManager {
+		if rc := RunContextFrom(ctx); rc.Shells != nil {
+			return rc.Shells
+		}
+		if fallbackMgr == nil {
+			fallbackMgr = NewShellManager(context.Background())
+		}
+		return fallbackMgr
+	}
+	resolveCfg := func(ctx context.Context) Config {
+		c := cfg
+		rc := RunContextFrom(ctx)
+		if c.WorkingDir == "" {
+			c.WorkingDir = rc.WorkingDir
+		}
+		if c.OutputDir == "" {
+			c.OutputDir = rc.OutputDir
+		}
+		if c.MaxOutputChars <= 0 {
+			c.MaxOutputChars = rc.MaxOutputChars
+		}
+		if len(c.BashEnv) == 0 {
+			c.BashEnv = rc.Env
+		}
+		return c
 	}
 	return []einotool.BaseTool{
 		NewFuncTool("shell_open", "Open an interactive PTY shell session for REPLs, ssh, msfconsole, mysql/psql, or reverse shells.", map[string]any{
@@ -75,8 +98,10 @@ func ShellSessionTools(cfg Config) []einotool.BaseTool {
 			if err := json.Unmarshal([]byte(raw), &in); err != nil {
 				return "", err
 			}
+			mgr := resolveMgr(ctx)
+			c := resolveCfg(ctx)
 			id := "sh-" + uuid.NewString()[:8]
-			sess, err := startPTYSession(mgr.ctx, id, in.Command, cfg.WorkingDir, cfg.BashEnv, in.Cols, in.Rows)
+			sess, err := startPTYSession(mgr.ctx, id, in.Command, c.WorkingDir, c.BashEnv, in.Cols, in.Rows)
 			if err != nil {
 				return fmt.Sprintf("Error opening shell: %v", err), nil
 			}
@@ -89,7 +114,7 @@ func ShellSessionTools(cfg Config) []einotool.BaseTool {
 			}
 			waitBrief(ctx, waitMS)
 			screen, closed, _ := sess.snapshot()
-			return fmt.Sprintf("session_id=%s closed=%v\n%s", id, closed, CaptureOutput(cfg.OutputDir, cfg.WorkingDir, cfg.MaxOutputChars, strings.TrimRight(screen, "\n "))), nil
+			return fmt.Sprintf("session_id=%s closed=%v\n%s", id, closed, CaptureOutput(c.OutputDir, c.WorkingDir, c.MaxOutputChars, strings.TrimRight(screen, "\n "))), nil
 		}),
 
 		NewFuncTool("shell_send", "Send text/keystrokes to an open interactive PTY shell session and read the updated screen.", map[string]any{
@@ -111,6 +136,8 @@ func ShellSessionTools(cfg Config) []einotool.BaseTool {
 			if err := json.Unmarshal([]byte(raw), &in); err != nil {
 				return "", err
 			}
+			mgr := resolveMgr(ctx)
+			c := resolveCfg(ctx)
 			mgr.mu.Lock()
 			sess := mgr.sessions[in.SessionID]
 			mgr.mu.Unlock()
@@ -130,7 +157,7 @@ func ShellSessionTools(cfg Config) []einotool.BaseTool {
 			}
 			waitBrief(ctx, waitMS)
 			screen, closed, _ := sess.snapshot()
-			return fmt.Sprintf("session_id=%s closed=%v\n%s", in.SessionID, closed, CaptureOutput(cfg.OutputDir, cfg.WorkingDir, cfg.MaxOutputChars, strings.TrimRight(screen, "\n "))), nil
+			return fmt.Sprintf("session_id=%s closed=%v\n%s", in.SessionID, closed, CaptureOutput(c.OutputDir, c.WorkingDir, c.MaxOutputChars, strings.TrimRight(screen, "\n "))), nil
 		}),
 
 		NewFuncTool("shell_read", "Read the current terminal screen of an interactive PTY shell session.", map[string]any{
@@ -148,6 +175,8 @@ func ShellSessionTools(cfg Config) []einotool.BaseTool {
 			if err := json.Unmarshal([]byte(raw), &in); err != nil {
 				return "", err
 			}
+			mgr := resolveMgr(ctx)
+			c := resolveCfg(ctx)
 			mgr.mu.Lock()
 			sess := mgr.sessions[in.SessionID]
 			mgr.mu.Unlock()
@@ -158,11 +187,12 @@ func ShellSessionTools(cfg Config) []einotool.BaseTool {
 				waitBrief(ctx, in.WaitMS)
 			}
 			screen, closed, _ := sess.snapshot()
-			return fmt.Sprintf("session_id=%s closed=%v\n%s", in.SessionID, closed, CaptureOutput(cfg.OutputDir, cfg.WorkingDir, cfg.MaxOutputChars, strings.TrimRight(screen, "\n "))), nil
+			return fmt.Sprintf("session_id=%s closed=%v\n%s", in.SessionID, closed, CaptureOutput(c.OutputDir, c.WorkingDir, c.MaxOutputChars, strings.TrimRight(screen, "\n "))), nil
 		}),
 
 		NewFuncTool("shell_list", "List active interactive PTY shell sessions.", map[string]any{"type": "object", "properties": map[string]any{}}, true, true,
-			func(_ context.Context, _ string) (string, error) {
+			func(ctx context.Context, _ string) (string, error) {
+				mgr := resolveMgr(ctx)
 				mgr.mu.Lock()
 				type row struct {
 					SessionID string `json:"session_id"`
@@ -183,13 +213,14 @@ func ShellSessionTools(cfg Config) []einotool.BaseTool {
 			"type":       "object",
 			"properties": map[string]any{"session_id": map[string]any{"type": "string"}},
 			"required":   []any{"session_id"},
-		}, false, false, func(_ context.Context, raw string) (string, error) {
+		}, false, false, func(ctx context.Context, raw string) (string, error) {
 			var in struct {
 				SessionID string `json:"session_id"`
 			}
 			if err := json.Unmarshal([]byte(raw), &in); err != nil {
 				return "", err
 			}
+			mgr := resolveMgr(ctx)
 			mgr.mu.Lock()
 			sess := mgr.sessions[in.SessionID]
 			delete(mgr.sessions, in.SessionID)

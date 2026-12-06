@@ -588,6 +588,40 @@ func (i *Interceptor) Log(ctx context.Context, convID int64, dec Decision, toolN
 	}
 }
 
+// CreatePending persists an intercept_pending row, binds the audit trace, and
+// emits the inline intercept_request activity card without blocking the caller.
+// Used by Eino's native StatefulInterrupt approval path so worker goroutines
+// are released while awaiting human decisions (and survive process restarts).
+func (i *Interceptor) CreatePending(ctx context.Context, convID int64, dec Decision, toolName string, input []byte) (int64, error) {
+	ruleID := dec.RuleID
+	taskID, agentName := taskInfoFromCtx(ctx)
+	taskEmit := taskEmitFromCtx(ctx)
+
+	audit := auditFor(ctx, dec, input, "pending")
+	pendingID, err := i.db.CreateInterceptPending(ruleID, convID, taskID, agentName, toolName, input, dec.Message, audit)
+	if err != nil {
+		return 0, err
+	}
+	i.bindResult(ctx, pendingID, audit)
+
+	detail, _ := json.Marshal(map[string]any{
+		"pending_id": pendingID,
+		"tool":       toolName,
+		"input":      json.RawMessage(input),
+	})
+	activity := db.Activity{
+		Kind:    "intercept_request",
+		Summary: fmt.Sprintf("工具 %s 请求审批 (#%d)", toolName, pendingID),
+		Detail:  string(detail),
+	}
+	if convID != 0 {
+		_, _ = i.db.AppendConvActivity(convID, activity)
+	} else if taskEmit != nil {
+		taskEmit(activity)
+	}
+	return pendingID, nil
+}
+
 // HandleAsk creates a pending approval record and blocks until the user decides
 // (via /api/intercept/pending/{id}/decide) or the per-rule timeout elapses.
 // Returns true if the user approved.

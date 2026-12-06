@@ -3,7 +3,7 @@ package llmpool
 import (
 	"bytes"
 	"encoding/base64"
-	"github.com/Autumn-27/norma/transcript"
+	einomodel "github.com/Autumn-27/artex/internal/einoruntime/model"
 	"image"
 	"image/color"
 	"image/png"
@@ -64,7 +64,7 @@ func TestVisionProviderFormats(t *testing.T) {
 				}
 			}))
 			defer srv.Close()
-			res, err := AnalyzeImage(transcript.WithSessionID(t.Context(), "vision-fixture"), VisionConfig{Format: format, BaseURL: srv.URL, APIKey: "fixture", Model: "vision", SessionHeaderKey: "X-Fixture-Session", MaxTokensField: "max_completion_tokens"}, []byte("image"), "fixture question")
+			res, err := AnalyzeImage(einomodel.WithSessionID(t.Context(), "vision-fixture"), VisionConfig{Format: format, BaseURL: srv.URL, APIKey: "fixture", Model: "vision", SessionHeaderKey: "X-Fixture-Session", MaxTokensField: "max_completion_tokens"}, []byte("image"), "fixture question")
 			if err != nil || res.Text != "screen summary" || res.InputTokens != 11 || res.OutputTokens != 3 {
 				t.Fatal(res, err)
 			}

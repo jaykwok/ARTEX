@@ -9,7 +9,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/Autumn-27/norma/llm"
+	"github.com/cloudwego/eino/schema"
 )
 
 type roundTripperFunc func(*http.Request) (*http.Response, error)
@@ -110,18 +110,11 @@ func TestProviderDoesNotRetryExplicitQuota429(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	provider, err := ConfigFrom("openai", "test-model", upstream.URL, "test-key", "").NewProvider()
+	cm, err := ConfigFrom("openai", "test-model", upstream.URL, "test-key", "").NewChatModel()
 	if err != nil {
 		t.Fatal(err)
 	}
-	var streamErr error
-	for _, err := range provider.Stream(context.Background(), llm.CompletionRequest{
-		Messages: []llm.Message{llm.UserText("ping")},
-	}) {
-		if err != nil {
-			streamErr = err
-		}
-	}
+	_, streamErr := cm.Stream(context.Background(), []*schema.Message{schema.UserMessage("ping")})
 	if streamErr == nil || !IsQuotaExhaustedMessage(streamErr.Error()) {
 		t.Fatalf("expected explicit quota error, got %v", streamErr)
 	}

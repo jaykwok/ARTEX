@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	actool "github.com/Autumn-27/norma/tool"
+	einotools "github.com/Autumn-27/artex/internal/einoruntime/tools"
 )
 
 type outputWriter struct {
@@ -36,40 +36,40 @@ func (w *outputWriter) Write(p []byte) (int, error) {
 }
 
 // RunCommand always uses an argv vector. No shell, interpolation or eval.
-func RunCommand(ctx context.Context, command string, args []string, tc *actool.ToolContext, idle time.Duration) (actool.Result, error) {
-	if tc == nil || tc.WorkingDir == "" {
-		return actool.Errorf("recipe requires a session working directory"), nil
+func RunCommand(ctx context.Context, command string, args []string, rc einotools.RunContext, idle time.Duration) (CommandResult, error) {
+	if rc.WorkingDir == "" {
+		return CommandResult{Text: "Error: recipe requires a session working directory", IsError: true}, nil
 	}
-	dir := tc.OutputDir
+	dir := rc.OutputDir
 	if dir == "" {
-		dir = filepath.Join(tc.WorkingDir, "cmd-output")
+		dir = filepath.Join(rc.WorkingDir, "cmd-output")
 	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
-		return actool.Errorf(err.Error()), nil
+		return CommandResult{Text: "Error: " + err.Error(), IsError: true}, nil
 	}
 	f, err := os.CreateTemp(dir, "recipe-*.log")
 	if err != nil {
-		return actool.Errorf(err.Error()), nil
+		return CommandResult{Text: "Error: " + err.Error(), IsError: true}, nil
 	}
 	defer f.Close()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	w := &outputWriter{file: f, last: time.Now(), cancel: cancel}
 	cmd := exec.CommandContext(ctx, command, args...)
-	cmd.Dir = tc.WorkingDir
-	cmd.Env = append(os.Environ(), tc.Env...)
+	cmd.Dir = rc.WorkingDir
+	cmd.Env = append(os.Environ(), rc.Env...)
 	cmd.Stdout = w
 	cmd.Stderr = w
 	cmd.WaitDelay = 2 * time.Second
 	prepareProcess(cmd)
 	if err := cmd.Start(); err != nil {
-		return actool.Errorf(err.Error()), nil
+		return CommandResult{Text: "Error: " + err.Error(), IsError: true}, nil
 	}
 	cleanup, err := containProcess(cmd)
 	if err != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
-		return actool.Errorf("process isolation: " + err.Error()), nil
+		return CommandResult{Text: "Error: process isolation: " + err.Error(), IsError: true}, nil
 	}
 	defer cleanup()
 	stop := context.AfterFunc(ctx, func() { killProcess(cmd) })
@@ -100,21 +100,19 @@ func RunCommand(ctx context.Context, command string, args []string, tc *actool.T
 	err = cmd.Wait()
 	close(finished)
 	if _, e := f.Seek(0, io.SeekStart); e != nil {
-		return actool.Errorf(e.Error()), nil
+		return CommandResult{Text: "Error: " + e.Error(), IsError: true}, nil
 	}
 	// Full output stays in the private file. Only a bounded preview reaches memory.
 	preview, e := io.ReadAll(io.LimitReader(f, 30000))
 	if e != nil {
-		return actool.Errorf(e.Error()), nil
+		return CommandResult{Text: "Error: " + e.Error(), IsError: true}, nil
 	}
-	text := strings.ToValidUTF8(string(preview), "�")
+	text := strings.ToValidUTF8(string(preview), "")
 	if w.size > len(preview) {
 		text += fmt.Sprintf("\n<persisted-output>Full output: %s (%d bytes)</persisted-output>", f.Name(), w.size)
 	}
 	if err != nil {
 		text += "\nExecution failed: " + err.Error() + "\nOutput file: " + f.Name()
 	}
-	r := actool.Text(text)
-	r.IsError = err != nil
-	return r, nil
+	return CommandResult{Text: text, IsError: err != nil}, nil
 }

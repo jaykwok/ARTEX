@@ -17,9 +17,10 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/config"
+	einotools "github.com/Autumn-27/artex/internal/einoruntime/tools"
 	"github.com/Autumn-27/artex/internal/toolrun"
-	"github.com/Autumn-27/norma/permission"
-	actool "github.com/Autumn-27/norma/tool"
+	einotool "github.com/cloudwego/eino/components/tool"
+	"github.com/cloudwego/eino/schema"
 	"gopkg.in/yaml.v3"
 )
 
@@ -227,8 +228,16 @@ func (r Recipe) Argv(in json.RawMessage) ([]string, error) {
 }
 
 type recipeTool struct {
-	actool.CoreTool
-	r Recipe
+	inner einotool.InvokableTool
+	r     Recipe
+}
+
+var _ einotool.InvokableTool = (*recipeTool)(nil)
+
+func (t *recipeTool) Info(ctx context.Context) (*schema.ToolInfo, error) { return t.inner.Info(ctx) }
+
+func (t *recipeTool) InvokableRun(ctx context.Context, args string, opts ...einotool.Option) (string, error) {
+	return t.inner.InvokableRun(ctx, args, opts...)
 }
 
 func (t *recipeTool) ShortDescription() string { return t.r.ShortDescription }
@@ -241,7 +250,8 @@ func (t *recipeTool) AllowedAgent(agent string) bool {
 	}
 	return len(t.r.Agents) == 0 && (agent == "worker" || agent == "retester")
 }
-func (r Recipe) Tool() actool.CoreTool {
+
+func (r Recipe) Tool() einotool.InvokableTool {
 	props := map[string]any{}
 	required := []string{}
 	for _, p := range r.Parameters {
@@ -269,14 +279,24 @@ func (r Recipe) Tool() actool.CoreTool {
 			required = append(required, p.Name)
 		}
 	}
-	t := actool.Build(actool.Spec{Name: "recipe__" + r.Name, Description: r.ShortDescription + "\n" + r.Description, Schema: map[string]any{"type": "object", "properties": props, "required": required, "additionalProperties": false}, Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
-		return permission.AskUser("execute local recipe " + r.Name + "?")
-	}, Run: func(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
-		args, err := r.Argv(in)
-		if err != nil {
-			return actool.Errorf(err.Error()), nil
-		}
-		return toolrun.RunCommand(ctx, r.Command, args, tc, time.Duration(config.RuntimeOptions().NoOutputSeconds)*time.Second)
-	}})
-	return &recipeTool{CoreTool: t, r: r}
+	t := einotools.NewFuncTool(
+		"recipe__"+r.Name,
+		r.ShortDescription+"\n"+r.Description,
+		map[string]any{"type": "object", "properties": props, "required": required, "additionalProperties": false},
+		false,
+		false,
+		func(ctx context.Context, in string) (string, error) {
+			args, err := r.Argv(json.RawMessage(in))
+			if err != nil {
+				return "Error: " + err.Error(), nil
+			}
+			rc := einotools.RunContextFrom(ctx)
+			res, err := toolrun.RunCommand(ctx, r.Command, args, rc, time.Duration(config.RuntimeOptions().NoOutputSeconds)*time.Second)
+			if err != nil {
+				return "Error: " + err.Error(), nil
+			}
+			return res.Text, nil
+		},
+	)
+	return &recipeTool{inner: t, r: r}
 }

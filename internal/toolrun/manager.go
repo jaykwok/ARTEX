@@ -11,14 +11,22 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/config"
-	"github.com/Autumn-27/norma/permission"
-	actool "github.com/Autumn-27/norma/tool"
+	einotools "github.com/Autumn-27/artex/internal/einoruntime/tools"
+	einotool "github.com/cloudwego/eino/components/tool"
+	"github.com/cloudwego/eino/schema"
 	"github.com/google/uuid"
 )
 
+// CommandResult captures the bounded text output and failure flag of a local recipe command.
+type CommandResult struct {
+	Text    string
+	IsError bool
+}
+
 type execution struct {
 	id, tool, status string
-	result           actool.Result
+	output           string
+	isErr            bool
 	cancel           context.CancelFunc
 	done             chan struct{}
 }
@@ -28,7 +36,7 @@ type Manager struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	runs   map[string]*execution
-	shell  *actool.Manager
+	shell  *einotools.TaskManager
 	opts   config.Runtime
 	wg     sync.WaitGroup
 	sem    chan struct{}
@@ -37,6 +45,21 @@ type Manager struct {
 func New(ctx context.Context) *Manager {
 	ctx, cancel := context.WithCancel(ctx)
 	return &Manager{ctx: ctx, cancel: cancel, runs: map[string]*execution{}, opts: config.RuntimeOptions(), sem: make(chan struct{}, 5)}
+}
+
+func (m *Manager) BindTasks(tasks *einotools.TaskManager) {
+	if tasks == nil {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.shell != nil {
+		return
+	}
+	m.shell = tasks
+	if m.opts.NoOutputSeconds > 0 {
+		go m.watchShell(tasks)
+	}
 }
 
 func (m *Manager) Close() {
@@ -61,31 +84,12 @@ func (m *Manager) Pending() int {
 		}
 	}
 	if m.shell != nil {
-		for _, t := range m.shell.List() {
-			if t.Kind == actool.KindBash && !t.Status.Terminal() {
-				n++
-			}
-		}
+		n += m.shell.Pending()
 	}
 	return n
 }
 
-func (m *Manager) bindShell(tc *actool.ToolContext) {
-	if tc == nil || tc.Tasks == nil {
-		return
-	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.shell != nil {
-		return
-	}
-	m.shell = tc.Tasks
-	if m.opts.NoOutputSeconds > 0 {
-		go m.watchShell(tc.Tasks)
-	}
-}
-
-func (m *Manager) watchShell(shell *actool.Manager) {
+func (m *Manager) watchShell(shell *einotools.TaskManager) {
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 	for {
@@ -94,7 +98,7 @@ func (m *Manager) watchShell(shell *actool.Manager) {
 			return
 		case now := <-ticker.C:
 			for _, task := range shell.List() {
-				if task.Status.Terminal() || task.Kind != actool.KindBash {
+				if task.Status.Terminal() {
 					continue
 				}
 				last := task.StartTime
@@ -110,71 +114,120 @@ func (m *Manager) watchShell(shell *actool.Manager) {
 }
 
 type wrapped struct {
-	actool.CoreTool
+	inner   einotool.InvokableTool
+	name    string
 	manager *Manager
 	async   bool
 }
 
-func (m *Manager) Wrap(t actool.CoreTool) actool.CoreTool {
-	return &wrapped{CoreTool: t, manager: m, async: strings.HasPrefix(t.Name(), "mcp__") || strings.HasPrefix(t.Name(), "recipe__")}
+var _ einotool.InvokableTool = (*wrapped)(nil)
+
+func (m *Manager) Wrap(t einotool.BaseTool) einotool.BaseTool {
+	inv, ok := t.(einotool.InvokableTool)
+	if !ok {
+		return t
+	}
+	name := einotools.ToolName(t)
+	return &wrapped{
+		inner:   inv,
+		name:    name,
+		manager: m,
+		async:   strings.HasPrefix(name, "mcp__") || strings.HasPrefix(name, "recipe__"),
+	}
 }
 
-func (t *wrapped) Call(ctx context.Context, input json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+func (t *wrapped) Info(ctx context.Context) (*schema.ToolInfo, error) {
+	return t.inner.Info(ctx)
+}
+
+func (t *wrapped) ShortDescription() string {
+	if s, ok := t.inner.(interface{ ShortDescription() string }); ok {
+		return s.ShortDescription()
+	}
+	return ""
+}
+
+func (t *wrapped) AllowedAgent(agent string) bool {
+	if a, ok := t.inner.(interface{ AllowedAgent(string) bool }); ok {
+		return a.AllowedAgent(agent)
+	}
+	return true
+}
+
+func (t *wrapped) ReadOnly() bool {
+	if ro, ok := t.inner.(einotools.ReadOnlyTool); ok {
+		return ro.ReadOnly()
+	}
+	return false
+}
+
+func (t *wrapped) ConcurrencySafe() bool {
+	if cs, ok := t.inner.(einotools.ConcurrencySafeTool); ok {
+		return cs.ConcurrencySafe()
+	}
+	return false
+}
+
+func (t *wrapped) InvokableRun(ctx context.Context, input string, opts ...einotool.Option) (string, error) {
 	m := t.manager
-	m.bindShell(tc)
+	if rc := einotools.RunContextFrom(ctx); rc.Tasks != nil {
+		m.BindTasks(rc.Tasks)
+	}
 	if !t.async {
-		return t.CoreTool.Call(ctx, input, tc)
+		return t.inner.InvokableRun(ctx, input, opts...)
 	}
 	if err := ctx.Err(); err != nil {
-		return actool.Errorf(err.Error()), nil
+		return "Error: " + err.Error(), nil
 	}
 	m.mu.Lock()
 	if m.ctx.Err() != nil {
 		m.mu.Unlock()
-		return actool.Errorf("tool session closed"), nil
+		return "Error: tool session closed", nil
 	}
 	// Bound retained executions, including completed results. IDs remain readable
 	// for the session, so completion never races eviction.
 	if len(m.runs) >= 128 {
 		m.mu.Unlock()
-		return actool.Errorf("session execution limit reached (128)"), nil
+		return "Error: session execution limit reached (128)", nil
 	}
 	runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Duration(m.opts.ToolTimeoutSeconds)*time.Second)
 	stop := context.AfterFunc(m.ctx, cancel)
-	r := &execution{id: uuid.NewString(), tool: t.Name(), status: "running", cancel: cancel, done: make(chan struct{})}
+	r := &execution{id: uuid.NewString(), tool: t.name, status: "running", cancel: cancel, done: make(chan struct{})}
 	m.runs[r.id] = r
 	m.wg.Add(1)
 	m.mu.Unlock()
-	input = append(json.RawMessage(nil), input...)
-	if tc != nil {
-		copyTC := *tc
-		tc = &copyTC
-	}
+
 	go func() {
 		defer m.wg.Done()
 		defer cancel()
 		defer stop()
-		res, err := actool.Result{}, runCtx.Err()
+		var (
+			out string
+			err error
+		)
 		select {
 		case m.sem <- struct{}{}:
-			res, err = t.CoreTool.Call(runCtx, input, tc)
+			out, err = t.inner.InvokableRun(runCtx, input, opts...)
 			<-m.sem
 		case <-runCtx.Done():
 			err = runCtx.Err()
 		}
+		isErr := err != nil || strings.HasPrefix(out, "Error:")
 		if err != nil {
-			res = actool.Errorf(err.Error())
+			out = "Error: " + err.Error()
 		}
 		m.mu.Lock()
 		r.status = "completed"
-		if res.IsError {
+		if isErr {
 			r.status = "failed"
 		}
 		if runCtx.Err() != nil {
 			r.status = "cancelled"
-			res = actool.Errorf(res.Flatten() + "\n" + runCtx.Err().Error())
+			isErr = true
+			out = strings.TrimSpace(out + "\n" + runCtx.Err().Error())
 		}
-		r.result = res
+		r.output = out
+		r.isErr = isErr
 		close(r.done)
 		m.mu.Unlock()
 	}()
@@ -185,48 +238,62 @@ func (t *wrapped) Call(ctx context.Context, input json.RawMessage, tc *actool.To
 		return m.result(r), nil
 	case <-ctx.Done():
 		cancel()
-		return actool.Errorf(ctx.Err().Error()), nil
+		return "Error: " + ctx.Err().Error(), nil
 	case <-timer.C:
 		return m.result(r), nil
 	}
 }
 
-func (m *Manager) result(r *execution) actool.Result {
+func (m *Manager) result(r *execution) string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if r.status != "running" {
-		return r.result
+		return r.output
 	}
-	b, _ := json.Marshal(map[string]any{"status": r.status, "execution_id": r.id, "tool": r.tool, "note": "Use wait_tool_execution or cancel_tool_execution. Remote cancellation is best effort; do not repeat a side-effecting call."})
-	return actool.Text(string(b))
+	b, _ := json.Marshal(map[string]any{
+		"status":       r.status,
+		"execution_id": r.id,
+		"tool":         r.tool,
+		"note":         "Use wait_tool_execution or cancel_tool_execution. Remote cancellation is best effort; do not repeat a side-effecting call.",
+	})
+	return string(b)
 }
 
-func (m *Manager) Tools() []actool.CoreTool {
-	var out []actool.CoreTool
-	for _, name := range []string{"get_tool_execution", "wait_tool_execution", "cancel_tool_execution"} {
-		out = append(out, actool.Build(actool.Spec{
-			Name: name, Description: "Inspect, wait (up to 60 seconds), or cancel a background MCP/recipe call in this session. Cancellation of remote work is best effort.",
-			Schema: map[string]any{"type": "object", "properties": map[string]any{"execution_id": map[string]any{"type": "string"}, "wait_seconds": map[string]any{"type": "integer", "minimum": 0, "maximum": 60}}, "required": []string{"execution_id"}},
-			Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
-				return permission.Allowed()
+func (m *Manager) Tools() []einotool.BaseTool {
+	var out []einotool.BaseTool
+	for _, toolName := range []string{"get_tool_execution", "wait_tool_execution", "cancel_tool_execution"} {
+		name := toolName
+		ro := name != "cancel_tool_execution"
+		out = append(out, einotools.NewFuncTool(
+			name,
+			"Inspect, wait (up to 60 seconds), or cancel a background MCP/recipe call in this session. Cancellation of remote work is best effort.",
+			map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"execution_id": map[string]any{"type": "string"},
+					"wait_seconds": map[string]any{"type": "integer", "minimum": 0, "maximum": 60},
+				},
+				"required": []string{"execution_id"},
 			},
-			Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+			ro,
+			true,
+			func(ctx context.Context, in string) (string, error) {
 				var a struct {
 					ID   string `json:"execution_id"`
 					Wait int    `json:"wait_seconds"`
 				}
-				if err := json.Unmarshal(in, &a); err != nil {
-					return actool.Errorf(err.Error()), nil
+				if err := json.Unmarshal([]byte(in), &a); err != nil {
+					return "Error: " + err.Error(), nil
 				}
 				m.mu.Lock()
 				r := m.runs[a.ID]
 				m.mu.Unlock()
 				if r == nil {
-					return actool.Errorf("execution_id not found in this session"), nil
+					return "Error: execution_id not found in this session", nil
 				}
 				if name == "cancel_tool_execution" {
 					r.cancel()
-					return actool.Text("Cancellation requested; remote server work may still be running."), nil
+					return "Cancellation requested; remote server work may still be running.", nil
 				}
 				if name == "wait_tool_execution" {
 					if a.Wait <= 0 {
@@ -240,13 +307,13 @@ func (m *Manager) Tools() []actool.CoreTool {
 					select {
 					case <-r.done:
 					case <-ctx.Done():
-						return actool.Errorf(ctx.Err().Error()), nil
+						return "Error: " + ctx.Err().Error(), nil
 					case <-timer.C:
 					}
 				}
 				return m.result(r), nil
 			},
-		}))
+		))
 	}
 	return out
 }

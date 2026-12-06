@@ -18,8 +18,8 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/norma/permission"
-	actool "github.com/Autumn-27/norma/tool"
+	einotools "github.com/Autumn-27/artex/internal/einoruntime/tools"
+	einotool "github.com/cloudwego/eino/components/tool"
 )
 
 // 本文件实现自定义工具执行器(docs/自定义工具设计.md)。system=false 的 tools 行按
@@ -159,15 +159,16 @@ func (s *Server) pgTestCustomTool(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 	defer cancel()
-	tc := &actool.ToolContext{WorkingDir: s.m.dir} // run in the project dir, like a real call
-	var res actool.Result
+	ctx = einotools.WithRunContext(ctx, einotools.RunContext{WorkingDir: s.m.dir}) // run in the project dir, like a real call
+	var out string
+	var isErr bool
 	switch req.Kind {
 	case "command":
-		res, _ = s.runCommandTool(ctx, req.Exec, params, tc)
+		out, isErr = s.runCommandTool(ctx, req.Exec, params)
 	case "script":
-		res, _ = s.runScriptTool(ctx, "test", req.Exec, params, tc)
+		out, isErr = s.runScriptTool(ctx, "test", req.Exec, params)
 	case "http":
-		res, _ = s.runHTTPTool(ctx, req.Exec, params, tc)
+		out, isErr = s.runHTTPTool(ctx, req.Exec, params)
 	case "shell":
 		writeErr(w, 400, "shell 类型工具是 bash 环境声明，无可执行内容")
 		return
@@ -175,7 +176,7 @@ func (s *Server) pgTestCustomTool(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "未知工具类型: "+req.Kind)
 		return
 	}
-	writeJSON(w, 200, map[string]any{"output": res.Flatten(), "is_error": res.IsError})
+	writeJSON(w, 200, map[string]any{"output": out, "is_error": isErr})
 }
 
 // ---------- Python 解释器(检测 + 入库 + 覆盖) ----------
@@ -242,15 +243,15 @@ func timeoutOr(ms, def int) time.Duration {
 
 // ---------- 通用工具构造 ----------
 
-// customTools builds CoreTools for every user-defined (system=false) tool row.
+// customTools builds Eino BaseTools for every user-defined (system=false) tool row.
 // shell-kind tools are environment hints only — they surface in the Bash tool
 // description via ToolResolve and do NOT create callable tool entries here.
-func (s *Server) customTools() ([]actool.CoreTool, error) {
+func (s *Server) customTools() ([]einotool.BaseTool, error) {
 	rows, err := s.m.pg.ListCustomTools()
 	if err != nil {
 		return nil, err
 	}
-	out := make([]actool.CoreTool, 0, len(rows))
+	out := make([]einotool.BaseTool, 0, len(rows))
 	for _, t := range rows {
 		if t.Kind == "shell" {
 			continue // shell hints are handled by ToolResolve → Bash description
@@ -260,37 +261,37 @@ func (s *Server) customTools() ([]actool.CoreTool, error) {
 	return out, nil
 }
 
-// buildCustomTool turns one custom-tool row into a CoreTool. Empty schema → a thin
+// buildCustomTool turns one custom-tool row into an Eino InvokableTool. Empty schema -> a thin
 // {args:string} (薄壳工具), so command/http templates can use {args}.
-func (s *Server) buildCustomTool(t *db.Tool) actool.CoreTool {
+func (s *Server) buildCustomTool(t *db.Tool) einotool.BaseTool {
 	schema := ensureSchema(t.Schema)
 	key, kind, execRaw := t.Key, t.Kind, t.Exec
-	run := func(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
-		var params map[string]any
-		if len(in) > 0 {
-			_ = json.Unmarshal(in, &params)
-		}
-		if params == nil {
-			params = map[string]any{}
-		}
-		switch kind {
-		case "command":
-			return s.runCommandTool(ctx, execRaw, params, tc)
-		case "script":
-			return s.runScriptTool(ctx, key, execRaw, params, tc)
-		case "http":
-			return s.runHTTPTool(ctx, execRaw, params, tc)
-		default:
-			return actool.Errorf("未知自定义工具类型: " + kind), nil
-		}
-	}
-	return actool.Build(actool.Spec{
-		Name: key, Description: t.Description, Schema: schema,
-		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
-			return permission.Allowed()
-		},
-		Run: run,
-	})
+	return einotools.NewFuncTool(key, t.Description, schema, false, false,
+		func(ctx context.Context, raw string) (string, error) {
+			var params map[string]any
+			if len(raw) > 0 {
+				_ = json.Unmarshal([]byte(raw), &params)
+			}
+			if params == nil {
+				params = map[string]any{}
+			}
+			var out string
+			var isErr bool
+			switch kind {
+			case "command":
+				out, isErr = s.runCommandTool(ctx, execRaw, params)
+			case "script":
+				out, isErr = s.runScriptTool(ctx, key, execRaw, params)
+			case "http":
+				out, isErr = s.runHTTPTool(ctx, execRaw, params)
+			default:
+				return "Error: 未知自定义工具类型: " + kind, nil
+			}
+			if isErr && !strings.HasPrefix(out, "Error:") {
+				return "Error: " + out, nil
+			}
+			return out, nil
+		})
 }
 
 // hasSchemaProps reports whether raw is a JSON-Schema object with ≥1 property.
@@ -328,49 +329,48 @@ func ensureSchema(raw json.RawMessage) map[string]any {
 
 // ---------- command:渲染命令 → 复用 Bash 底层 run ----------
 
-func (s *Server) runCommandTool(ctx context.Context, execRaw json.RawMessage, params map[string]any, tc *actool.ToolContext) (actool.Result, error) {
+func (s *Server) runCommandTool(ctx context.Context, execRaw json.RawMessage, params map[string]any) (string, bool) {
 	var spec commandExec
 	_ = json.Unmarshal(execRaw, &spec)
 	if strings.TrimSpace(spec.Command) == "" {
-		return actool.Errorf("command 为空"), nil
+		return "command 为空", true
 	}
 	cmd := renderTemplate(spec.Command, params, shellQuote)
-	// 复用 Bash 也在用的底层 run(经 Bash CoreTool.Call):自动继承安全 floor/超时/
-	// 代理 env/输出溢出。工具与 Bash 平级、共用底层,不经过 Bash 这个工具让模型调。
 	bashIn, _ := json.Marshal(map[string]any{"command": cmd})
 	if spec.TimeoutMs > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, timeoutOr(spec.TimeoutMs, 120000))
 		defer cancel()
 	}
-	return actool.NewBash().Call(ctx, bashIn, tc)
+	out, err := einotools.NewBashTool(einotools.Config{}).InvokableRun(ctx, string(bashIn))
+	if err != nil {
+		return err.Error(), true
+	}
+	return out, strings.HasPrefix(out, "Error")
 }
 
 // ---------- script(仅 Python):临时文件 + stdin JSON + env ----------
 
-func (s *Server) runScriptTool(ctx context.Context, key string, execRaw json.RawMessage, params map[string]any, tc *actool.ToolContext) (actool.Result, error) {
+func (s *Server) runScriptTool(ctx context.Context, key string, execRaw json.RawMessage, params map[string]any) (string, bool) {
 	var spec scriptExec
 	_ = json.Unmarshal(execRaw, &spec)
 	if strings.TrimSpace(spec.Code) == "" {
-		return actool.Errorf("script code 为空"), nil
+		return "script code 为空", true
 	}
 	interp := s.pythonInterpreter()
 	if interp == "" {
-		return actool.Errorf("未配置且未检测到 python 解释器(在系统配置里设置)"), nil
+		return "未配置且未检测到 python 解释器(在系统配置里设置)", true
 	}
+	rc := einotools.RunContextFrom(ctx)
 	workDir := s.m.dir
-	var sessionEnv []string
-	if tc != nil {
-		if tc.WorkingDir != "" {
-			workDir = tc.WorkingDir
-		}
-		sessionEnv = tc.Env
+	if rc.WorkingDir != "" {
+		workDir = rc.WorkingDir
 	}
-	body, err := execPython(ctx, interp, key, spec.Code, params, workDir, sessionEnv, timeoutOr(spec.TimeoutMs, 120000))
+	body, err := execPython(ctx, interp, key, spec.Code, params, workDir, rc.Env, timeoutOr(spec.TimeoutMs, 120000))
 	if err != nil {
-		return actool.Errorf(err.Error()), nil
+		return err.Error(), true
 	}
-	return actool.Text(actool.Capture(tc, body)), nil
+	return einotools.CaptureOutput(rc.OutputDir, workDir, rc.MaxOutputChars, body), false
 }
 
 // execPython writes the code to a temp .py under workDir/.tools, runs it via interp
@@ -417,7 +417,7 @@ func execPython(ctx context.Context, interp, key, code string, params map[string
 
 // ---------- http:原生请求 + 代理 ----------
 
-func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, params map[string]any, tc *actool.ToolContext) (actool.Result, error) {
+func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, params map[string]any) (string, bool) {
 	var spec httpExec
 	_ = json.Unmarshal(execRaw, &spec)
 	method := strings.ToUpper(strings.TrimSpace(spec.Method))
@@ -426,7 +426,7 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	}
 	rawURL := renderTemplate(spec.URL, params, identity)
 	if strings.TrimSpace(rawURL) == "" {
-		return actool.Errorf("http url 为空"), nil
+		return "http url 为空", true
 	}
 	var bodyReader io.Reader
 	if spec.Body != "" {
@@ -436,7 +436,7 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	defer cancel()
 	req, err := http.NewRequestWithContext(runCtx, method, rawURL, bodyReader)
 	if err != nil {
-		return actool.Errorf(err.Error()), nil
+		return err.Error(), true
 	}
 	for k, v := range spec.Headers {
 		req.Header.Set(k, renderTemplate(v, params, identity))
@@ -447,13 +447,14 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return actool.Errorf("请求失败: " + err.Error()), nil
+		return "请求失败: " + err.Error(), true
 	}
 	defer resp.Body.Close()
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	out := map[string]any{"status": resp.StatusCode, "body": string(respBody)}
 	b, _ := json.Marshal(out)
-	return actool.Text(actool.Capture(tc, string(b))), nil
+	rc := einotools.RunContextFrom(ctx)
+	return einotools.CaptureOutput(rc.OutputDir, rc.WorkingDir, rc.MaxOutputChars, string(b)), false
 }
 
 // httpProxyTransport builds a Transport for the http tool's proxy config, or nil

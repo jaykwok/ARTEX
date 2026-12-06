@@ -76,9 +76,9 @@ func TestStdioClientHandshakeListAndCall(t *testing.T) {
 	}
 	defer cl.Close()
 
-	ts, err := cl.EinoTools(ctx)
+	ts, err := cl.Tools(ctx)
 	if err != nil {
-		t.Fatalf("EinoTools: %v", err)
+		t.Fatalf("Tools: %v", err)
 	}
 	if len(ts) != 1 {
 		t.Fatalf("expected 1 tool, got %d", len(ts))

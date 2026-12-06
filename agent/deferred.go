@@ -2,23 +2,51 @@ package agent
 
 import (
 	"encoding/json"
+	"sort"
 	"strings"
 
-	"github.com/Autumn-27/norma/llm"
-	actool "github.com/Autumn-27/norma/tool"
+	"github.com/cloudwego/eino/schema"
 )
 
+// renderDeferredToolsBlock renders the <available-deferred-tools> prompt block
+// listing globally available deferred MCP/recipe tool names (non-skill-gated).
+func renderDeferredToolsBlock(names []string) string {
+	if len(names) == 0 {
+		return ""
+	}
+	seen := make(map[string]bool, len(names))
+	clean := make([]string, 0, len(names))
+	for _, n := range names {
+		n = strings.TrimSpace(n)
+		if n != "" && !seen[n] {
+			seen[n] = true
+			clean = append(clean, n)
+		}
+	}
+	if len(clean) == 0 {
+		return ""
+	}
+	sort.Strings(clean)
+	var b strings.Builder
+	b.WriteString("<available-deferred-tools>\n")
+	b.WriteString("Prefer core built-in tools when sufficient. If you need one of the deferred tools below, call tool_search first to load its full schema before invoking it:\n")
+	for _, n := range clean {
+		b.WriteString("- ")
+		b.WriteString(n)
+		b.WriteByte('\n')
+	}
+	b.WriteString("</available-deferred-tools>")
+	return b.String()
+}
+
 // deferredSystem builds an agent's system-prompt segments and cache boundary from
-// its DeferredInfo. When globally-available MCP tools are present, their names + a
-// "prefer core tools" instruction render into a <available-deferred-tools> block
-// placed as the LAST system-prompt segment, with DynamicBoundary set so the whole
-// (session-fixed) system prompt — including the block — is cached (design doc
-// §2.1 / C1). Skill-gated MCP names are NOT in this block; they surface when their
-// skill loads. Returns a single plain segment + boundary 0 when there is no global
-// block to add.
+// its DeferredInfo. When globally-available MCP/recipe tools are present, their
+// names render into a <available-deferred-tools> block placed as the LAST
+// system-prompt segment, with DynamicBoundary set so the whole session-fixed
+// system prompt — including the block — is cached.
 func deferredSystem(sysText string, def DeferredInfo) (system []string, boundary int) {
 	sysText += def.FindingGuidance
-	block := actool.RenderDeferredToolsBlock(def.GlobalNames)
+	block := renderDeferredToolsBlock(def.GlobalNames)
 	if block == "" {
 		return []string{sysText}, 0
 	}
@@ -28,29 +56,35 @@ func deferredSystem(sysText string, def DeferredInfo) (system []string, boundary
 		}
 	}
 	system = []string{sysText, block}
-	boundary = len(system) // b >= len → whole system prompt cached (SDK guard)
+	boundary = len(system) // b >= len → whole system prompt cached
 	return system, boundary
 }
 
-// seedUnlockFromHistory replays prior Skill() invocations in the conversation so
-// their skill-gated MCPs are re-unlocked on a resumed session (design doc C2). The
-// main agent builds a fresh session each turn; its in-memory unlock set would
-// otherwise reset, leaving the model able to see a skill-revealed tool name yet
-// unable to call it. No-op when unlockSkill is nil (no deferred tools).
-func seedUnlockFromHistory(msgs []llm.Message, unlockSkill func(string)) {
+// seedUnlockFromHistory replays prior skill invocations in Eino message history.
+func seedUnlockFromHistory(msgs []*schema.Message, unlockSkill func(string)) {
 	if unlockSkill == nil {
 		return
 	}
 	for _, m := range msgs {
-		for _, b := range m.ToolUses() {
-			if b.Name != "Skill" {
+		if m == nil || m.Role != schema.Assistant {
+			continue
+		}
+		for _, tc := range m.ToolCalls {
+			if tc.Function.Name != "Skill" && tc.Function.Name != "skill" {
 				continue
 			}
 			var in struct {
-				Name string `json:"name"`
+				Name  string `json:"name"`
+				Skill string `json:"skill"`
 			}
-			if json.Unmarshal(b.Input, &in) == nil && in.Name != "" {
-				unlockSkill(in.Name)
+			if json.Unmarshal([]byte(tc.Function.Arguments), &in) == nil {
+				name := strings.TrimSpace(in.Name)
+				if name == "" {
+					name = strings.TrimSpace(in.Skill)
+				}
+				if name != "" {
+					unlockSkill(name)
+				}
 			}
 		}
 	}

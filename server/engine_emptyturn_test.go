@@ -2,47 +2,46 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"sync/atomic"
 	"testing"
 
-	"github.com/Autumn-27/norma/llm"
+	"github.com/Autumn-27/artex/internal/einoruntime/middleware"
+	"github.com/cloudwego/eino/schema"
 )
 
-// 空转回合(仅思考、无正文无工具)的识别与续跑，见 steerHooks.Stop。
+// 空转回合(仅思考、无正文无工具)的识别与续跑，见 steerHooks.CheckStop。
 
-func assistantThinking(text string) llm.Message {
-	return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
-		{Type: llm.BlockThinking, Thinking: text, Signature: "sig"},
-	}}
+func assistantThinking(text string) *schema.Message {
+	return &schema.Message{Role: schema.Assistant, ReasoningContent: text}
 }
 
 func TestIsThinkingOnlyTurn(t *testing.T) {
-	toolUse := llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
-		{Type: llm.BlockThinking, Thinking: "先扫端口"},
-		{Type: llm.BlockToolUse, ID: "t1", Name: "run_nuclei"},
-	}}
+	toolUse := &schema.Message{
+		Role:             schema.Assistant,
+		ReasoningContent: "先扫端口",
+		ToolCalls:        []schema.ToolCall{{ID: "t1", Function: schema.FunctionCall{Name: "run_nuclei"}}},
+	}
 	cases := []struct {
 		name string
-		msgs []llm.Message
+		msgs []*schema.Message
 		want bool
 	}{
-		{"仅思考", []llm.Message{llm.UserText("开始"), assistantThinking("想想")}, true},
-		{"思考+工具", []llm.Message{llm.UserText("开始"), toolUse}, false},
-		{"思考+正文", []llm.Message{assistantThinking("想想"), {
-			Role:    llm.RoleAssistant,
-			Content: []llm.ContentBlock{{Type: llm.BlockThinking, Thinking: "x"}, llm.TextBlock("结论")},
+		{"仅思考", []*schema.Message{schema.UserMessage("开始"), assistantThinking("想想")}, true},
+		{"思考+工具", []*schema.Message{schema.UserMessage("开始"), toolUse}, false},
+		{"思考+正文", []*schema.Message{assistantThinking("想想"), {
+			Role:             schema.Assistant,
+			ReasoningContent: "x",
+			Content:          "结论",
 		}}, false},
-		{"正文只有空白字符", []llm.Message{{
-			Role:    llm.RoleAssistant,
-			Content: []llm.ContentBlock{{Type: llm.BlockThinking, Thinking: "x"}, llm.TextBlock("  \n ")},
+		{"正文只有空白字符", []*schema.Message{{
+			Role:             schema.Assistant,
+			ReasoningContent: "x",
+			Content:          "  \n ",
 		}}, true},
-		{"完全空的 assistant 回合", []llm.Message{{Role: llm.RoleAssistant}}, true},
-		// 工具结果是 user 角色，判定必须回溯到它前面那条 assistant，而不是就近误判。
-		{"最后一条是工具结果", []llm.Message{toolUse, {
-			Role:    llm.RoleUser,
-			Content: []llm.ContentBlock{{Type: llm.BlockToolResult, ToolUseID: "t1"}},
-		}}, false},
-		{"没有 assistant 消息", []llm.Message{llm.UserText("开始")}, false},
+		{"完全空的 assistant 回合", []*schema.Message{{Role: schema.Assistant}}, true},
+		{"最后一条是工具结果", []*schema.Message{toolUse, schema.ToolMessage("ok", "t1")}, false},
+		{"没有 assistant 消息", []*schema.Message{schema.UserMessage("开始")}, false},
 		{"空历史", nil, false},
 	}
 	for _, c := range cases {
@@ -54,27 +53,31 @@ func TestIsThinkingOnlyTurn(t *testing.T) {
 	}
 }
 
-// fakeHooks 是一个可编程的 inner HookRunner，用来验证 steerHooks 对 inner 决定的尊重。
+// fakeHooks 是一个可编程的 inner GuardEvaluator + StopEvaluator，用来验证 steerHooks 对 inner 决定的尊重。
 type fakeHooks struct {
 	prevent  bool
 	blocking []string
 	msg      string
 }
 
-func (f fakeHooks) PreToolUse(context.Context, string, []byte) (bool, string, []byte) {
-	return false, "", nil
+func (f fakeHooks) DrainSteer(context.Context) (string, bool) { return "", false }
+func (f fakeHooks) PreToolUse(context.Context, string, json.RawMessage) middleware.GuardVerdict {
+	return middleware.GuardVerdict{Action: "allow"}
 }
-func (f fakeHooks) PostToolUse(context.Context, string, []byte, []byte, bool) {}
-func (f fakeHooks) Stop(context.Context, []llm.Message) (bool, []string, string) {
+func (f fakeHooks) CreatePendingApproval(context.Context, string, json.RawMessage, middleware.GuardVerdict) (int64, error) {
+	return 0, nil
+}
+func (f fakeHooks) PostToolUse(context.Context, string, json.RawMessage, string, bool) {}
+func (f fakeHooks) CheckStop(context.Context, []*schema.Message) (bool, []string, string) {
 	return f.prevent, f.blocking, f.msg
 }
 
 func TestSteerHooksStopNudgesEmptyTurn(t *testing.T) {
-	empty := []llm.Message{assistantThinking("我应该先枚举子域名")}
+	empty := []*schema.Message{assistantThinking("我应该先枚举子域名")}
 
 	t.Run("空转回合注入续跑指令", func(t *testing.T) {
 		h := steerHooks{nudges: &atomic.Int64{}, limit: defaultEmptyTurnNudges, label: "worker-1 · #1"}
-		prevent, blocking, _ := h.Stop(context.Background(), empty)
+		prevent, blocking, _ := h.CheckStop(context.Background(), empty)
 		if prevent {
 			t.Fatal("空转回合不应硬停")
 		}
@@ -85,11 +88,8 @@ func TestSteerHooksStopNudgesEmptyTurn(t *testing.T) {
 
 	t.Run("有正文或工具时不介入", func(t *testing.T) {
 		h := steerHooks{nudges: &atomic.Int64{}, limit: defaultEmptyTurnNudges}
-		normal := []llm.Message{{
-			Role:    llm.RoleAssistant,
-			Content: []llm.ContentBlock{llm.TextBlock("已完成扫描，未发现开放端口")},
-		}}
-		if _, blocking, _ := h.Stop(context.Background(), normal); blocking != nil {
+		normal := []*schema.Message{schema.AssistantMessage("已完成扫描，未发现开放端口", nil)}
+		if _, blocking, _ := h.CheckStop(context.Background(), normal); blocking != nil {
 			t.Fatalf("正常收场被误判为空转: %v", blocking)
 		}
 		if n := h.nudges.Load(); n != 0 {
@@ -98,29 +98,28 @@ func TestSteerHooksStopNudgesEmptyTurn(t *testing.T) {
 	})
 
 	t.Run("达到上限后放行收场", func(t *testing.T) {
-		const limit = 5 // 用户把「空响应重试次数」配成 5
+		const limit = 5
 		h := steerHooks{nudges: &atomic.Int64{}, limit: limit}
 		for i := 1; i <= limit; i++ {
-			if _, blocking, _ := h.Stop(context.Background(), empty); len(blocking) != 1 {
+			if _, blocking, _ := h.CheckStop(context.Background(), empty); len(blocking) != 1 {
 				t.Fatalf("第 %d 次应仍在配额内, blocking = %v", i, blocking)
 			}
 		}
-		if _, blocking, _ := h.Stop(context.Background(), empty); blocking != nil {
+		if _, blocking, _ := h.CheckStop(context.Background(), empty); blocking != nil {
 			t.Fatalf("超出上限仍在注入: %v", blocking)
 		}
 	})
 
-	// 「空响应重试次数」配 -1 = 关掉这层，emptyTurnNudgeLimit 解析成 0。
 	t.Run("配置关闭时不介入", func(t *testing.T) {
 		h := steerHooks{nudges: &atomic.Int64{}, limit: 0}
-		if _, blocking, _ := h.Stop(context.Background(), empty); blocking != nil {
+		if _, blocking, _ := h.CheckStop(context.Background(), empty); blocking != nil {
 			t.Fatalf("已关闭仍在注入: %v", blocking)
 		}
 	})
 
 	t.Run("inner 决定硬停时不叠加", func(t *testing.T) {
 		h := steerHooks{inner: fakeHooks{prevent: true, msg: "guard 拒绝收场"}, nudges: &atomic.Int64{}, limit: defaultEmptyTurnNudges}
-		prevent, blocking, msg := h.Stop(context.Background(), empty)
+		prevent, blocking, msg := h.CheckStop(context.Background(), empty)
 		if !prevent || msg != "guard 拒绝收场" || blocking != nil {
 			t.Fatalf("inner 的硬停被改写: prevent=%v blocking=%v msg=%q", prevent, blocking, msg)
 		}
@@ -131,15 +130,15 @@ func TestSteerHooksStopNudgesEmptyTurn(t *testing.T) {
 
 	t.Run("inner 已要续跑时不叠加", func(t *testing.T) {
 		h := steerHooks{inner: fakeHooks{blocking: []string{"guard 的续跑理由"}}, nudges: &atomic.Int64{}, limit: defaultEmptyTurnNudges}
-		_, blocking, _ := h.Stop(context.Background(), empty)
+		_, blocking, _ := h.CheckStop(context.Background(), empty)
 		if len(blocking) != 1 || blocking[0] != "guard 的续跑理由" {
 			t.Fatalf("inner 的续跑消息被改写: %v", blocking)
 		}
 	})
 
 	t.Run("未装计数器时行为不变", func(t *testing.T) {
-		h := steerHooks{limit: defaultEmptyTurnNudges} // 例如未来其他调用点忘了传 nudges
-		if _, blocking, _ := h.Stop(context.Background(), empty); blocking != nil {
+		h := steerHooks{limit: defaultEmptyTurnNudges}
+		if _, blocking, _ := h.CheckStop(context.Background(), empty); blocking != nil {
 			t.Fatalf("无计数器时不应注入: %v", blocking)
 		}
 	})

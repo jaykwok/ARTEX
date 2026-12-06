@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -10,14 +11,15 @@ import (
 	"testing"
 
 	"github.com/Autumn-27/artex/agent"
+	einomodel "github.com/Autumn-27/artex/internal/einoruntime/model"
 	"github.com/Autumn-27/artex/llmrec"
-	"github.com/Autumn-27/norma/llm"
-	"github.com/Autumn-27/norma/transcript"
+	"github.com/cloudwego/eino/components/model"
+	"github.com/cloudwego/eino/schema"
 )
 
-// Full chain against a real PG: Recorder → norma provider → capturing transport
-// → llm_records. The unit tests cover each hop; this proves the raw bodies
-// actually survive all the way into the row an operator opens when debugging.
+// Full chain against SQLite: ChatModelRecorder -> pure-Go Eino ChatModel ->
+// capturing transport -> llm_records. Proves the raw wire bodies survive all
+// the way into the row an operator opens when debugging.
 func TestRecorderPersistsRawWireBodies(t *testing.T) {
 	m, err := NewManager(t.TempDir(), "")
 	if err != nil {
@@ -36,8 +38,6 @@ func TestRecorderPersistsRawWireBodies(t *testing.T) {
 		`event: content_block_delta`,
 		`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"probing"}}`,
 		``,
-		// A tool_use block: the normalized response body drops these entirely, so
-		// its presence in raw_response is the whole point of the feature.
 		`event: content_block_start`,
 		`data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_raw","name":"bash"}}`,
 		``,
@@ -58,38 +58,47 @@ func TestRecorderPersistsRawWireBodies(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	cfg := agent.Config{Format: llm.FormatAnthropic, BaseURL: srv.URL, APIKey: "k", Model: "claude-raw-test"}
-	inner, err := cfg.NewProvider()
+	cfg := agent.Config{Format: einomodel.FormatAnthropic, BaseURL: srv.URL, APIKey: "k", Model: "claude-raw-test", Stream: true}
+	inner, err := cfg.NewChatModel()
 	if err != nil {
-		t.Fatalf("NewProvider: %v", err)
+		t.Fatalf("NewChatModel: %v", err)
 	}
 	const session = "exp999999-rawtest"
 	rec := llmrec.Wrap(inner, pg, cfg.Model, "raw-test-profile", "", "", func() bool { return true })
+	toolInfo, err := einomodel.ToolInfoFromMap("bash", "run a shell command", map[string]any{"type": "object"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bound, err := rec.WithTools([]*schema.ToolInfo{toolInfo})
+	if err != nil {
+		t.Fatal(err)
+	}
 
-	// Clean up whatever this test writes, whether or not it passes. Must be a
-	// defer registered after `t.Cleanup(func() { m.Close() })` (LIFO puts it first) — a
-	// t.Cleanup would run after the manager already closed the pool.
 	defer func() {
 		if _, err := pg.Exec(`DELETE FROM llm_records WHERE session_id = $1`, session); err != nil {
 			t.Logf("cleanup: %v", err)
 		}
 	}()
 
-	ctx := transcript.WithSessionID(context.Background(), session)
-	for _, err := range rec.Stream(ctx, llm.CompletionRequest{
-		System:   []string{"system prompt"},
-		Messages: []llm.Message{{Role: "user", Content: []llm.ContentBlock{{Type: "text", Text: "go"}}}},
-		Tools: []llm.ToolSchema{{
-			Name:        "bash",
-			Description: "run a shell command",
-			InputSchema: map[string]any{"type": "object"},
-		}},
-		MaxTokens: 512,
-	}) {
-		if err != nil {
-			t.Fatalf("stream: %v", err)
+	ctx := einomodel.WithSessionID(context.Background(), session)
+	sr, err := bound.Stream(ctx, []*schema.Message{
+		schema.SystemMessage("system prompt"),
+		schema.UserMessage("go"),
+	}, model.WithMaxTokens(512))
+	if err != nil {
+		t.Fatalf("stream open: %v", err)
+	}
+	for {
+		_, rErr := sr.Recv()
+		if errors.Is(rErr, io.EOF) {
+			break
+		}
+		if rErr != nil {
+			sr.Close()
+			t.Fatalf("stream recv: %v", rErr)
 		}
 	}
+	sr.Close()
 
 	var id int64
 	if err := pg.QueryRow(`SELECT id FROM llm_records WHERE session_id=$1 ORDER BY id DESC LIMIT 1`, session).Scan(&id); err != nil {
@@ -103,8 +112,6 @@ func TestRecorderPersistsRawWireBodies(t *testing.T) {
 	if got.RawResponse != sse {
 		t.Errorf("raw_response is not the wire bytes:\n got: %q\nwant: %q", got.RawResponse, sse)
 	}
-	// The tool call is absent from the normalized body but present in the raw one
-	// — the specific gap this feature closes.
 	if strings.Contains(got.ResponseBody, "toolu_raw") {
 		t.Error("normalized body unexpectedly contains the tool_use block; test no longer proves the gap")
 	}
@@ -126,7 +133,6 @@ func TestRecorderPersistsRawWireBodies(t *testing.T) {
 	if tool, _ := tools[0].(map[string]any); tool["input_schema"] == nil {
 		t.Errorf("raw_request lost the tool schema: %v", tool)
 	}
-	// The normalized request keeps tool names only, so the schema is unique to raw.
 	if strings.Contains(got.RequestBody, "input_schema") {
 		t.Error("normalized request unexpectedly carries schemas; test no longer proves the gap")
 	}

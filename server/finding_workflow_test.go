@@ -10,26 +10,32 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
-	actool "github.com/Autumn-27/norma/tool"
+	einotools "github.com/Autumn-27/artex/internal/einoruntime/tools"
+	einotool "github.com/cloudwego/eino/components/tool"
 )
 
-func workflowCall(t *testing.T, ctx context.Context, tool actool.CoreTool, input any, wantError bool) string {
+func workflowCall(t *testing.T, ctx context.Context, tool einotool.BaseTool, input any, wantError bool) string {
 	t.Helper()
 	raw, err := json.Marshal(input)
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := tool.Call(ctx, raw, nil)
-	if err != nil || r.IsError != wantError {
-		t.Fatalf("%s: error=%v result=%s", tool.Name(), err, r.Flatten())
+	inv, ok := tool.(einotool.InvokableTool)
+	if !ok {
+		t.Fatalf("%s is not InvokableTool", einotools.ToolName(tool))
 	}
-	return r.Flatten()
+	out, err := inv.InvokableRun(ctx, string(raw))
+	isErr := strings.HasPrefix(out, "Error:")
+	if err != nil || isErr != wantError {
+		t.Fatalf("%s: error=%v isErr=%v wantError=%v result=%s", einotools.ToolName(tool), err, isErr, wantError, out)
+	}
+	return out
 }
 
-func workflowTool(t *testing.T, tools []actool.CoreTool, name string) actool.CoreTool {
+func workflowTool(t *testing.T, tools []einotool.BaseTool, name string) einotool.BaseTool {
 	t.Helper()
 	for _, tool := range tools {
-		if tool.Name() == name {
+		if einotools.ToolName(tool) == name {
 			return tool
 		}
 	}
@@ -189,7 +195,7 @@ func TestFindingWorkflowAutoHintToPlannerAndSetting(t *testing.T) {
 		t.Fatal("disabled feature still injects guidance")
 	}
 	for _, tool := range tools {
-		if tool.Name() == "bind_finding_traffic" {
+		if einotools.ToolName(tool) == "bind_finding_traffic" {
 			t.Fatal("disabled binding tool exposed")
 		}
 	}
@@ -319,8 +325,9 @@ func TestFindingWorkflowReporterBindsBeforeWritingReport(t *testing.T) {
 		t.Fatal("off reporter still receives auto-binding guidance")
 	}
 	for _, tool := range off {
-		if tool.Name() == "traffic_search" || tool.Name() == "traffic_get" || tool.Name() == "traffic_blob" || tool.Name() == "bind_finding_traffic" {
-			t.Fatal("auto-binding tool exposed while off", tool.Name())
+		n := einotools.ToolName(tool)
+		if n == "traffic_search" || n == "traffic_get" || n == "traffic_blob" || n == "bind_finding_traffic" {
+			t.Fatal("auto-binding tool exposed while off", n)
 		}
 	}
 	workflowCall(t, ctx, workflowTool(t, off, "get_finding_traffic"), map[string]any{"finding_id": f.FindingID}, false)

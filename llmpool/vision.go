@@ -16,7 +16,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Autumn-27/norma/transcript"
+	einomodel "github.com/Autumn-27/artex/internal/einoruntime/model"
 )
 
 // PrepareImage bounds compressed input, decoded pixels, dimensions and API bytes.
@@ -144,7 +144,7 @@ func AnalyzeImage(ctx context.Context, c VisionConfig, jpegData []byte, question
 		req.Header.Set("Authorization", "Bearer "+c.APIKey)
 	}
 	if c.SessionHeaderKey != "" {
-		if id := transcript.SessionIDFrom(ctx); id != "" {
+		if id := einomodel.SessionIDFrom(ctx); id != "" {
 			req.Header.Set(c.SessionHeaderKey, id)
 		}
 	}

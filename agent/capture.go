@@ -8,45 +8,61 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/internal/einoruntime/middleware"
+	"github.com/Autumn-27/artex/internal/einoruntime/runner"
 	"github.com/Autumn-27/artex/sidequestion"
-	"github.com/Autumn-27/norma/agentcore"
-	"github.com/Autumn-27/norma/harness"
-	"github.com/Autumn-27/norma/llm"
+	"github.com/cloudwego/eino/adk"
+	einotool "github.com/cloudwego/eino/components/tool"
+	"github.com/cloudwego/eino/schema"
 )
 
-// captureRun drives one agent turn-to-completion over Session.Prompt and emits a
-// coalesced ActivityRecord per execution step (tool_use / tool_result / text /
-// thinking / result). It is shared by every LLM agent in the system (worker,
-// planner, …) so their execution is visible instead of a black box — the old
-// agentcore.Run discarded every event. The emitted records carry only
-// Kind/Tool/ToolUseID/IsError/Summary/Detail; the caller's emit fills in
-// IntentID/Worker. Returns the final assistant text + terminal error.
-//
-// KindText/KindThinking arrive as streaming deltas (one event per fragment); a
-// contiguous run is coalesced into a single record so the trace shows whole
-// messages, not dozens of fragments.
-func captureRun(ctx context.Context, opts agentcore.Options, input string, emit func(db.Activity)) (string, harness.TerminalReason, error) {
-	s := agentcore.NewSession(opts)
-	defer s.Close() // release the session's background-task manager (temp dir + processes)
-	return captureRunSession(ctx, s, input, emit)
+type interruptHandlerKey struct{}
+
+// InterruptHandler is invoked when an Eino agent run pauses on a human approval
+// StatefulInterrupt, carrying the persisted checkpoint ID and interrupt records.
+type InterruptHandler func(checkpointID string, records []runner.InterruptRecord)
+
+// WithInterruptHandler attaches an InterruptHandler to ctx.
+func WithInterruptHandler(ctx context.Context, fn InterruptHandler) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, interruptHandlerKey{}, fn)
 }
 
-// captureRunSession is captureRun over an existing session, so a caller can run
-// multiple prompts on the SAME conversation (e.g. a settlement round that reuses
-// the worker's accumulated context after the main run hit max_turns).
-func captureRunSession(ctx context.Context, s *agentcore.Session, input string, emit func(db.Activity)) (string, harness.TerminalReason, error) {
-	ctx, auditTrace := intercept.WithTrace(ctx, input, approvalHistory(s.Messages()))
-	defer auditTrace.Finish()
-	var reason harness.TerminalReason
-	rec := func(r db.Activity) {
-		if r.Kind == "text" || r.Kind == "tool_result" {
-			auditTrace.Append(db.InterceptContextEntry{Kind: r.Kind, Tool: r.Tool, ToolUseID: r.ToolUseID, Text: r.Detail, IsError: r.IsError})
+func interruptHandlerFrom(ctx context.Context) InterruptHandler {
+	if ctx == nil {
+		return nil
+	}
+	fn, _ := ctx.Value(interruptHandlerKey{}).(InterruptHandler)
+	return fn
+}
+
+// captureRun drives one Eino ChatModelAgent run (or checkpoint resume) to
+// completion and emits coalesced Activity records per execution step
+// (tool_use / tool_result / text / thinking / usage / result).
+func captureRun(ctx context.Context, opts runner.Options, input string, emit func(db.Activity)) (string, middleware.TerminalReason, error) {
+	var prior []*schema.Message
+	if opts.SessionStore != nil && opts.SessionID != "" {
+		if loaded, err := opts.SessionStore.Load(ctx, opts.SessionID); err == nil {
+			prior = loaded
 		}
+	}
+	ctx, auditTrace := intercept.WithTrace(ctx, input, approvalHistory(prior))
+	// Register an Eino middleware that updates auditTrace synchronously in
+	// AfterModelRewriteState and WrapInvokableToolCall so PreToolUse never races
+	// with the asynchronous event stream.
+	opts.ExtraMiddlewares = append(opts.ExtraMiddlewares, &auditTraceMiddleware{
+		BaseChatModelAgentMiddleware: &adk.BaseChatModelAgentMiddleware{},
+		trace:                        auditTrace,
+	})
+
+	rec := func(r db.Activity) {
 		if emit != nil {
 			emit(r)
 		}
 	}
-	toolNames := map[string]string{} // tool_use id -> name, to label results
+	toolNames := map[string]string{}
 
 	var tbuf strings.Builder
 	var tkind string
@@ -72,94 +88,138 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 		tkind = kind
 		tbuf.WriteString(text)
 	}
-	lastTool := &runTrace{startedAt: time.Now()}
-	var lastUsage *llm.Usage
 
-	var finalText string
-	var rerr error
-	for ev, err := range s.Prompt(ctx, input) {
-		if err != nil {
-			flush()
-			if ctx.Err() != nil { // engine/user cancellation, not a provider failure
-				sum, detail := terminalText(ctx, &harness.Terminal{Reason: reason, Err: ctx.Err()}, lastTool)
-				rec(activityWithUsage(db.Activity{Kind: "result", Summary: firstLine(sum, 400), Detail: detail}, lastUsage))
-				return finalText, reason, ctx.Err()
-			}
-			rec(activityWithUsage(db.Activity{Kind: "result", IsError: true, Summary: "执行出错: " + err.Error(), Detail: err.Error()}, lastUsage))
-			return finalText, reason, err
-		}
+	lastTool := &runTrace{startedAt: time.Now()}
+	var lastUsage *runner.Usage
+	var resultEmitted bool
+
+	opts.OnEvent = func(ev runner.Event) {
 		switch ev.Kind {
-		case harness.KindToolUse:
-			if ev.ToolUse == nil {
-				continue
-			}
+		case runner.EventToolUse:
 			flush()
-			toolNames[ev.ToolUse.ID] = ev.ToolUse.Name
-			in := string(ev.ToolUse.Input)
-			lastTool.start(ev.ToolUse.ID, ev.ToolUse.Name, in)
-			auditTrace.Start(ev.ToolUse.ID, ev.ToolUse.Name, ev.ToolUse.Input)
-			rec(db.Activity{Kind: "tool_use", Tool: ev.ToolUse.Name, ToolUseID: ev.ToolUse.ID,
-				Summary: ev.ToolUse.Name + " " + firstLine(in, 200), Detail: in})
-		case harness.KindToolResult:
-			if ev.ToolResult == nil {
-				continue
-			}
+			toolNames[ev.ToolUseID] = ev.ToolName
+			lastTool.start(ev.ToolUseID, ev.ToolName, ev.ToolInput)
+			rec(db.Activity{
+				Kind:      "tool_use",
+				Tool:      ev.ToolName,
+				ToolUseID: ev.ToolUseID,
+				Summary:   ev.ToolName + " " + firstLine(ev.ToolInput, 200),
+				Detail:    ev.ToolInput,
+			})
+		case runner.EventToolResult:
 			flush()
-			out := blocksText(ev.ToolResult.Content)
-			lastTool.done(ev.ToolResult.ToolUseID)
-			auditTrace.Complete(ev.ToolResult.ToolUseID, out, ev.ToolResult.IsError)
-			rec(db.Activity{Kind: "tool_result", Tool: toolNames[ev.ToolResult.ToolUseID], ToolUseID: ev.ToolResult.ToolUseID,
-				IsError: ev.ToolResult.IsError, Summary: firstLine(out, 200), Detail: out})
-		case harness.KindText:
+			isErr := ev.IsError || strings.HasPrefix(ev.Text, "Error:") || strings.HasPrefix(ev.Text, "【ARTEX 平台管控")
+			lastTool.done(ev.ToolUseID)
+			tName := ev.ToolName
+			if tName == "" {
+				tName = toolNames[ev.ToolUseID]
+			}
+			rec(db.Activity{
+				Kind:      "tool_result",
+				Tool:      tName,
+				ToolUseID: ev.ToolUseID,
+				IsError:   isErr,
+				Summary:   firstLine(ev.Text, 200),
+				Detail:    ev.Text,
+			})
+		case runner.EventText:
 			addDelta("text", ev.Text)
-		case harness.KindThinking:
+		case runner.EventThinking:
 			addDelta("thinking", ev.Text)
-		case harness.KindUsage:
-			// live cumulative token usage (per model turn). Emitted as a non-rendered
-			// "usage" activity carrying only the token fields; the UI uses the latest
-			// one for a running session's live token count. Don't flush() here — the
-			// buffered final-answer text must stay for the KindResult de-dup.
+		case runner.EventUsage:
 			if ev.Usage != nil {
 				u := *ev.Usage
 				lastUsage = &u
-				rec(db.Activity{Kind: "usage",
-					InputTokens: &u.InputTokens, OutputTokens: &u.OutputTokens,
-					CacheReadTokens: &u.CacheReadTokens, CacheWriteTokens: &u.CacheWriteTokens})
+				rec(db.Activity{
+					Kind:             "usage",
+					InputTokens:      &u.InputTokens,
+					OutputTokens:     &u.OutputTokens,
+					CacheReadTokens:  &u.CacheReadTokens,
+					CacheWriteTokens: &u.CacheWriteTokens,
+				})
 			}
-		case harness.KindResult:
-			if ev.Terminal != nil {
-				if ev.Terminal.Reason != harness.ReasonAbortedStreaming {
-					sidequestion.Finish(ctx, ev.Terminal.Messages)
-				}
-				finalText = ev.Terminal.Text
-				reason = ev.Terminal.Reason
-				// the buffered tail text usually equals Terminal.Text (final answer);
-				// drop it to avoid a duplicate record, the result row carries it.
-				if tkind == "text" && strings.TrimSpace(tbuf.String()) == strings.TrimSpace(ev.Terminal.Text) {
-					tbuf.Reset()
-					tkind = ""
-				}
-				flush() // flush any trailing thinking / non-final text
-				sum, detail := ev.Terminal.Text, ev.Terminal.Text
-				if sum == "" || ev.Terminal.Reason == harness.ReasonAbortedTools || ev.Terminal.Reason == harness.ReasonAbortedStreaming {
-					sum, detail = terminalText(ctx, ev.Terminal, lastTool)
-				}
-				u := ev.Terminal.Usage // cumulative token usage for this session
-				rec(db.Activity{Kind: "result", IsError: ev.Terminal.Err != nil,
-					Summary: firstLine(sum, 400), Detail: detail,
-					InputTokens: &u.InputTokens, OutputTokens: &u.OutputTokens,
-					CacheReadTokens: &u.CacheReadTokens, CacheWriteTokens: &u.CacheWriteTokens})
-				if ev.Terminal.Err != nil {
-					rerr = ev.Terminal.Err
-				}
+		case runner.EventResult:
+			resultEmitted = true
+			if ev.Reason == middleware.ReasonInterrupted {
+				flush()
+				return
 			}
+			if ev.Reason != middleware.ReasonAbortedStreaming {
+				sidequestion.Finish(ctx, ev.Messages)
+			}
+			if tkind == "text" && strings.TrimSpace(tbuf.String()) == strings.TrimSpace(ev.FinalText) {
+				tbuf.Reset()
+				tkind = ""
+			}
+			flush()
+			var u runner.Usage
+			if ev.Usage != nil {
+				u = *ev.Usage
+			} else if lastUsage != nil {
+				u = *lastUsage
+			}
+			sum, detail := ev.FinalText, ev.FinalText
+			if sum == "" || ev.Reason == middleware.ReasonAbortedTools || ev.Reason == middleware.ReasonAbortedStreaming {
+				sum, detail = terminalText(ctx, &TerminalSummary{
+					Reason: ev.Reason,
+					Text:   ev.FinalText,
+					Turns:  ev.Turns,
+					Usage:  u,
+					Err:    ev.Err,
+				}, lastTool)
+			}
+			rec(db.Activity{
+				Kind:             "result",
+				IsError:          ev.Err != nil,
+				Summary:          firstLine(sum, 400),
+				Detail:           detail,
+				InputTokens:      &u.InputTokens,
+				OutputTokens:     &u.OutputTokens,
+				CacheReadTokens:  &u.CacheReadTokens,
+				CacheWriteTokens: &u.CacheWriteTokens,
+			})
 		}
 	}
-	flush() // safety: any unflushed text if the stream ended without KindResult
-	return finalText, reason, rerr
+
+	res := runner.Run(ctx, opts, input)
+	flush()
+
+	if res.Reason == middleware.ReasonInterrupted {
+		if h := interruptHandlerFrom(ctx); h != nil {
+			h(opts.CheckPointID, res.Interrupts)
+		}
+		return res.Text, res.Reason, nil
+	}
+
+	auditTrace.Finish()
+
+	if !resultEmitted {
+		u := res.Usage
+		if u == (runner.Usage{}) && lastUsage != nil {
+			u = *lastUsage
+		}
+		sum, detail := res.Text, res.Text
+		if sum == "" || res.Err != nil {
+			sum, detail = terminalText(ctx, &TerminalSummary{
+				Reason: res.Reason,
+				Text:   res.Text,
+				Turns:  res.Turns,
+				Usage:  u,
+				Err:    res.Err,
+			}, lastTool)
+		}
+		rec(activityWithUsage(db.Activity{
+			Kind:    "result",
+			IsError: res.Err != nil,
+			Summary: firstLine(sum, 400),
+			Detail:  detail,
+		}, &u))
+	}
+
+	return res.Text, res.Reason, res.Err
 }
 
-func activityWithUsage(activity db.Activity, usage *llm.Usage) db.Activity {
+func activityWithUsage(activity db.Activity, usage *runner.Usage) db.Activity {
 	if usage == nil {
 		return activity
 	}
@@ -169,20 +229,6 @@ func activityWithUsage(activity db.Activity, usage *llm.Usage) db.Activity {
 	activity.CacheReadTokens = &u.CacheReadTokens
 	activity.CacheWriteTokens = &u.CacheWriteTokens
 	return activity
-}
-
-// blocksText concatenates the text of a tool-result's content blocks.
-func blocksText(blocks []llm.ContentBlock) string {
-	var b strings.Builder
-	for _, bl := range blocks {
-		if bl.Type == llm.BlockText && bl.Text != "" {
-			if b.Len() > 0 {
-				b.WriteByte('\n')
-			}
-			b.WriteString(bl.Text)
-		}
-	}
-	return b.String()
 }
 
 // firstLine returns a single-line, rune-capped preview for the summary column.
@@ -197,26 +243,89 @@ func firstLine(s string, max int) string {
 	return s
 }
 
-// Preserve the recorded session's visible messages, excluding thinking blocks.
-// This is audit context; the judge receives only bounded, paired execution
-// evidence selected from it, never assistant prose or thinking blocks.
-func approvalHistory(messages []llm.Message) []db.InterceptContextEntry {
+// approvalHistory preserves the recorded session's visible messages, excluding
+// thinking blocks, as audit context for the intercept judge.
+func approvalHistory(messages []*schema.Message) []db.InterceptContextEntry {
 	var entries []db.InterceptContextEntry
-	for _, message := range messages {
-		for _, block := range message.Content {
-			entry := db.InterceptContextEntry{Kind: string(message.Role)}
-			switch block.Type {
-			case llm.BlockText:
-				entry.Text = block.Text
-			case llm.BlockToolUse:
-				entry.Kind, entry.Tool, entry.ToolUseID, entry.Text = "tool_use", block.Name, block.ID, string(block.Input)
-			case llm.BlockToolResult:
-				entry.Kind, entry.ToolUseID, entry.Text, entry.IsError = "tool_result", block.ToolUseID, blocksText(block.Content), block.IsError
-			default:
-				continue
+	for _, m := range messages {
+		if m == nil {
+			continue
+		}
+		switch m.Role {
+		case schema.User:
+			if m.Content != "" {
+				entries = append(entries, db.InterceptContextEntry{Kind: "user", Text: m.Content})
 			}
-			entries = append(entries, entry)
+		case schema.Assistant:
+			if m.Content != "" {
+				entries = append(entries, db.InterceptContextEntry{Kind: "assistant", Text: m.Content})
+			}
+			for _, tc := range m.ToolCalls {
+				entries = append(entries, db.InterceptContextEntry{
+					Kind:      "tool_use",
+					Tool:      tc.Function.Name,
+					ToolUseID: tc.ID,
+					Text:      tc.Function.Arguments,
+				})
+			}
+		case schema.Tool:
+			entries = append(entries, db.InterceptContextEntry{
+				Kind:      "tool_result",
+				Tool:      m.ToolName,
+				ToolUseID: m.ToolCallID,
+				Text:      m.Content,
+				IsError:   strings.HasPrefix(m.Content, "Error:") || strings.HasPrefix(m.Content, "【ARTEX 平台管控"),
+			})
 		}
 	}
 	return entries
+}
+
+// auditTraceMiddleware keeps intercept.Trace strictly synchronized with Eino's
+// model->tool execution loop so GuardInterruptMiddleware always sees exact
+// tool_use correlation and completed prior tool results.
+type auditTraceMiddleware struct {
+	*adk.BaseChatModelAgentMiddleware
+	trace *intercept.Trace
+}
+
+func (m *auditTraceMiddleware) AfterModelRewriteState(ctx context.Context, state *adk.ChatModelAgentState, _ *adk.ModelContext) (context.Context, *adk.ChatModelAgentState, error) {
+	if m == nil || m.trace == nil || state == nil || len(state.Messages) == 0 {
+		return ctx, state, nil
+	}
+	last := state.Messages[len(state.Messages)-1]
+	if last != nil && last.Role == schema.Assistant {
+		if text := strings.TrimSpace(last.Content); text != "" {
+			m.trace.Append(db.InterceptContextEntry{Kind: "text", Text: text})
+		}
+		for _, tc := range last.ToolCalls {
+			m.trace.Start(tc.ID, tc.Function.Name, []byte(tc.Function.Arguments))
+		}
+	}
+	return ctx, state, nil
+}
+
+func (m *auditTraceMiddleware) WrapInvokableToolCall(_ context.Context, endpoint adk.InvokableToolCallEndpoint, tCtx *adk.ToolContext) (adk.InvokableToolCallEndpoint, error) {
+	if m == nil || m.trace == nil {
+		return endpoint, nil
+	}
+	callID, toolName := "", ""
+	if tCtx != nil {
+		callID, toolName = tCtx.CallID, tCtx.Name
+	}
+	return func(ctx context.Context, args string, opts ...einotool.Option) (string, error) {
+		out, err := endpoint(ctx, args, opts...)
+		if err == nil {
+			isErr := strings.HasPrefix(out, "Error:") || strings.HasPrefix(out, "【ARTEX 平台管控")
+			m.trace.Complete(callID, out, isErr)
+			m.trace.Append(db.InterceptContextEntry{
+				Kind:      "tool_result",
+				Tool:      toolName,
+				ToolUseID: callID,
+				Text:      out,
+				IsError:   isErr,
+			})
+		}
+		return out, err
+	}, nil
 }

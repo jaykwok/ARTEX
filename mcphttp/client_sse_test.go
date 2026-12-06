@@ -97,8 +97,12 @@ func TestLegacySSEClientDiscoverAndCall(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(tools) != 1 || !strings.Contains(tools[0].Name(), "echo") {
+	if len(tools) != 1 {
 		t.Fatalf("unexpected tools: %#v", tools)
+	}
+	info, err := tools[0].Info(ctx)
+	if err != nil || !strings.Contains(info.Name, "echo") {
+		t.Fatalf("unexpected tool info: %#v %v", info, err)
 	}
 	got, err := c.Call(ctx, "echo", map[string]any{"value": "x"})
 	if err != nil || got != "ok" {

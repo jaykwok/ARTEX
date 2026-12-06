@@ -27,13 +27,14 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/norma/llm"
-	"github.com/Autumn-27/norma/transcript"
+	einomodel "github.com/Autumn-27/artex/internal/einoruntime/model"
+	"github.com/cloudwego/eino/components/model"
+	"github.com/cloudwego/eino/schema"
 )
 
 // Compactor performs background cold-node compaction for many explorations.
 type Compactor struct {
-	prov     llm.Provider
+	prov     model.ToolCallingChatModel
 	model    string
 	params   coldParams
 	n, m     int           // minor / major thresholds (§7 N=20, M=8)
@@ -47,10 +48,10 @@ type Compactor struct {
 
 // NewCompactor builds a compactor. prov/model are used for the §4 body LLM call
 // (same model the agent runs on, per §4). A nil Compactor is a safe no-op.
-func NewCompactor(prov llm.Provider, model string) *Compactor {
+func NewCompactor(prov model.ToolCallingChatModel, modelName string) *Compactor {
 	return &Compactor{
 		prov:     prov,
-		model:    model,
+		model:    modelName,
 		params:   defaultColdParams(),
 		n:        20,
 		m:        8,
@@ -91,7 +92,7 @@ func (c *Compactor) OnPlannerRound(ctx context.Context, ts *db.ExplorationStore)
 		// 路由的网关（opencode zen 缺 x-opencode-session 直接 400）就收不到该头。
 		// 这里补一个按探索稳定的 id：同一探索的所有压缩请求共享它，既能带上头，
 		// 也让 llmrec 能把这次调用的 token 归因回该探索（此前记不到）。
-		bg = transcript.WithSessionID(bg, fmt.Sprintf("exp%d-compactor", ts.ID()))
+		bg = einomodel.WithSessionID(bg, fmt.Sprintf("exp%d-compactor", ts.ID()))
 		if needMajor {
 			c.major(bg, ts)
 		} else {
@@ -512,17 +513,18 @@ func buildCompressionInput(g *coldGraph, b block, nodeByID map[int64]*db.Node) s
 // compress runs the §4 body LLM call on one block. Uses the same model the agent
 // runs on; thinking disabled (a pure summarization step).
 func (c *Compactor) compress(ctx context.Context, g *coldGraph, b block, nodeByID map[int64]*db.Node) (string, error) {
-	req := llm.CompletionRequest{
-		System:    []string{compressionSystemPrompt},
-		Messages:  []llm.Message{llm.UserText(buildCompressionInput(g, b, nodeByID))},
-		MaxTokens: 1500,
-		Thinking:  "disabled",
+	msgs := []*schema.Message{
+		schema.SystemMessage(compressionSystemPrompt),
+		schema.UserMessage(buildCompressionInput(g, b, nodeByID)),
 	}
-	msg, _, _, err := c.prov.Complete(ctx, req)
+	msg, err := c.prov.Generate(ctx, msgs, model.WithMaxTokens(1500), einomodel.WithThinking("disabled"))
 	if err != nil {
 		return "", err
 	}
-	body := strings.TrimSpace(msg.Text())
+	body := ""
+	if msg != nil {
+		body = strings.TrimSpace(msg.Content)
+	}
 	if body == "" {
 		return "", fmt.Errorf("empty body from model")
 	}

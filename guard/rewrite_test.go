@@ -11,7 +11,7 @@ import (
 	"github.com/Autumn-27/artex/intercept"
 )
 
-func TestDeferredReviewEditEnforcesActualArguments(t *testing.T) {
+func TestReviewEditEnforcesActualArguments(t *testing.T) {
 	for _, tc := range []struct {
 		name, edited           string
 		enabled, deny, blocked bool
@@ -50,12 +50,13 @@ func TestDeferredReviewEditEnforcesActualArguments(t *testing.T) {
 			if tc.blocked {
 				cancel()
 			}
-			blocked, _, updated := g.Hooks().PreToolUse(ctx, "ExecuteExtraTool", []byte(`{"tool_name":"recipe__fixture","params":{"target":"fixture","threads":10}}`))
+			v := g.PreToolUse(ctx, "recipe__fixture", []byte(`{"target":"fixture","threads":10}`))
+			blocked := v.Action == "deny"
 			if blocked != tc.blocked {
-				t.Fatalf("blocked=%v updated=%s", blocked, updated)
+				t.Fatalf("verdict=%+v want blocked=%v", v, tc.blocked)
 			}
-			if !blocked && (!strings.Contains(string(updated), `"threads":2`) || !strings.Contains(string(updated), `"tool_name":"recipe__fixture"`)) {
-				t.Fatalf("edit was not passed to dispatcher: %s", updated)
+			if !blocked && !strings.Contains(string(v.EditedInput), `"threads":2`) {
+				t.Fatalf("edit was not passed through: %s", v.EditedInput)
 			}
 		})
 	}

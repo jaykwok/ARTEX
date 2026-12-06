@@ -3,55 +3,77 @@ package sidequestion
 import (
 	"context"
 	"errors"
+	"io"
 	"strings"
 
-	"github.com/Autumn-27/norma/llm"
+	"github.com/cloudwego/eino/components/model"
 )
 
 // SideQuestionService has no harness, tool executor, transcript writer or model
 // failover chain. Answer is one completion; Respond adds bounded preparation
 // and at most one context-overflow recovery around that completion.
-type SideQuestionService struct{ Provider llm.Provider }
+type SideQuestionService struct {
+	Provider model.ToolCallingChatModel
+}
 
 type Answer struct {
 	Text    string
-	Usage   llm.Usage
+	Usage   Usage
 	ToolUse bool
 }
 
-func (s SideQuestionService) Answer(ctx context.Context, req llm.CompletionRequest, streaming bool, update func(Answer)) (out Answer, err error) {
+func (s SideQuestionService) Answer(ctx context.Context, req Request, streaming bool, update func(Answer)) (out Answer, err error) {
+	msgs, opts := requestToEino(req)
 	if streaming {
-		complete := false
-		for ev, streamErr := range s.Provider.Stream(ctx, req) {
-			if streamErr != nil {
-				err = streamErr
-				break
+		sr, sErr := s.Provider.Stream(ctx, msgs, opts...)
+		if sErr != nil {
+			err = sErr
+		} else {
+			defer sr.Close()
+			complete := false
+			for {
+				chunk, rErr := sr.Recv()
+				if errors.Is(rErr, io.EOF) {
+					complete = true
+					break
+				}
+				if rErr != nil {
+					err = rErr
+					break
+				}
+				if chunk != nil {
+					if chunk.Content != "" {
+						out.Text += chunk.Content
+					}
+					if len(chunk.ToolCalls) > 0 {
+						out.ToolUse = true
+					}
+					if chunk.ResponseMeta != nil && chunk.ResponseMeta.Usage != nil {
+						mergeMaxUsage(&out.Usage, chunk.ResponseMeta.Usage)
+					}
+				}
+				if update != nil {
+					update(out)
+				}
+				if ctx.Err() != nil {
+					err = ctx.Err()
+					break
+				}
 			}
-			switch ev.Type {
-			case llm.SETextDelta:
-				out.Text += ev.Text
-			case llm.SEToolUseStart:
-				out.ToolUse = true
-			case llm.SEMessageStart, llm.SEMessageDelta:
-				out.Usage.Add(ev.Usage)
-			case llm.SEMessageStop:
-				complete = true
+			if err == nil && !complete {
+				err = errors.New("模型响应中断，请重新提问")
 			}
-			if update != nil {
-				update(out)
-			}
-			if ctx.Err() != nil {
-				err = ctx.Err()
-				break
-			}
-		}
-		if err == nil && !complete {
-			err = errors.New("模型响应中断，请重新提问")
 		}
 	} else {
-		var msg llm.Message
-		msg, _, out.Usage, err = s.Provider.Complete(ctx, req)
-		out.Text, out.ToolUse = msg.Text(), len(msg.ToolUses()) > 0
+		msg, gErr := s.Provider.Generate(ctx, msgs, opts...)
+		err = gErr
+		if msg != nil {
+			out.Text = msg.Content
+			out.ToolUse = len(msg.ToolCalls) > 0
+			if msg.ResponseMeta != nil && msg.ResponseMeta.Usage != nil {
+				out.Usage = usageFromTokenUsage(msg.ResponseMeta.Usage)
+			}
+		}
 	}
 	if ctx.Err() != nil {
 		err = ctx.Err()

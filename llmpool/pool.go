@@ -2,26 +2,31 @@ package llmpool
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"iter"
+	"io"
 	"log"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync/atomic"
 
-	"github.com/Autumn-27/norma/llm"
+	"github.com/cloudwego/eino/components/model"
+	"github.com/cloudwego/eino/schema"
 )
 
-// Member is one LLM profile in the chain, already built into a provider (wrapped
+// Compile-time check that *Pool implements Eino's ToolCallingChatModel.
+var _ model.ToolCallingChatModel = (*Pool)(nil)
+
+// Member is one LLM profile in the chain, already built into a ChatModel (wrapped
 // with the recorder by the caller, so a failed attempt is still recorded under
 // its own profile name).
 type Member struct {
 	ID       int64  // llm_profiles.id
 	Name     string // profile name, for logs / UI
 	Model    string
-	Format   string // "anthropic" | "openai"
+	Format   string // "anthropic" | "openai" | "openai-responses"
 	Priority int    // the profile's configured priority (display only)
 	Active   bool   // is_default (display only)
 	// Rank is the ordering key the caller assigned: higher goes first, and members
@@ -32,7 +37,7 @@ type Member struct {
 	// WindowTokens is the profile's context window in tokens. A member whose
 	// window can't hold the request is skipped rather than made to fail on it.
 	WindowTokens int
-	Prov         llm.Provider
+	Prov         model.ToolCallingChatModel
 }
 
 // RankActive is the Rank the caller gives the chain head (the active profile, or
@@ -42,18 +47,18 @@ const RankActive = int(^uint(0)>>1) - 1
 // ErrExhausted is returned when every member of the chain failed.
 var ErrExhausted = errors.New("LLM 轮询：所有配置均不可用")
 
-// Pool is an llm.Provider that fails over across an ordered chain of members.
-// It is safe for concurrent use: members are immutable after construction and
-// all mutable state lives in the shared Registry.
+// Pool is an Eino model.ToolCallingChatModel that fails over across an ordered
+// chain of members. Safe for concurrent use.
 type Pool struct {
 	members []*Member // in chain order (active first, then priority DESC)
 	health  *Registry
-	rr      atomic.Uint64 // rotates the starting point within an equal-priority group
+	rr      *atomic.Uint64 // shared across WithTools clones so rotation persists
+	tools   []*schema.ToolInfo
 }
 
 // New builds a Pool over members (already in chain order). Returns nil when the
 // chain is empty. A single-member chain is still a valid Pool — it just behaves
-// exactly like the bare provider.
+// like the bare ChatModel.
 func New(members []*Member, health *Registry) *Pool {
 	if len(members) == 0 {
 		return nil
@@ -61,7 +66,7 @@ func New(members []*Member, health *Registry) *Pool {
 	if health == nil {
 		health = NewRegistry(nil, nil)
 	}
-	return &Pool{members: members, health: health}
+	return &Pool{members: members, health: health, rr: &atomic.Uint64{}}
 }
 
 // Members returns the chain in order (read-only).
@@ -70,103 +75,147 @@ func (p *Pool) Members() []*Member { return p.members }
 // Head returns the first member of the chain.
 func (p *Pool) Head() *Member { return p.members[0] }
 
-// Stream implements llm.Provider with failover.
-//
-// The one hard rule: a member may only be abandoned BEFORE it has yielded any
-// event. Once text or a tool_use has reached the caller, re-sending the same
-// request to another model would duplicate output and corrupt the conversation
-// history — so a mid-stream failure is surfaced as-is and left to the agent
-// harness's resume logic. Fortunately the failures this exists for (402 no
-// credit, 401 bad key, 429, 5xx) all surface during request establishment,
-// before the body is read, so they always land in the safe window.
-func (p *Pool) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
-	order := p.order(req)
-	return func(yield func(llm.StreamEvent, error) bool) {
-		var lastErr error
-		for i, m := range order {
-			emitted := false
-			var failed error
-			for ev, err := range m.Prov.Stream(ctx, req) {
-				if err != nil && !emitted && shouldFailover(ctx, err) {
-					failed = err
-					break // safe window: nothing reached the caller yet
-				}
-				emitted = true
-				if !yield(ev, err) {
-					return // caller stopped consuming (cancel / early exit)
-				}
-				if err != nil {
-					return // terminal error already handed to the caller
-				}
-			}
-			if failed == nil {
-				p.health.Pass(m.ID) // completed (or failed in a non-failover way)
-				return
-			}
-			lastErr = failed
-			hard := isHardFailure(failed)
-			if p.health.Trip(m.ID, trimErr(failed), hard) {
-				log.Printf("[llmpool] 配置 %q(%s) 已熔断：%s", m.Name, m.Model, trimErr(failed))
-			}
-			if i+1 < len(order) {
-				n := order[i+1]
-				log.Printf("[llmpool] LLM 故障转移：%q(%s) → %q(%s)，原因：%s",
-					m.Name, m.Model, n.Name, n.Model, trimErr(failed))
-			}
+// WithTools returns a Pool clone whose members have tools bound while sharing
+// the same health registry and round-robin counter.
+func (p *Pool) WithTools(tools []*schema.ToolInfo) (model.ToolCallingChatModel, error) {
+	nextMembers := make([]*Member, len(p.members))
+	for i, m := range p.members {
+		bound, err := m.Prov.WithTools(tools)
+		if err != nil {
+			return nil, err
 		}
-		if lastErr == nil {
-			lastErr = ErrExhausted
-		}
-		log.Printf("[llmpool] 轮询链已耗尽(%d 个配置全部失败)，最后错误：%s", len(order), trimErr(lastErr))
-		yield(llm.StreamEvent{}, fmt.Errorf("%w：%v", ErrExhausted, lastErr))
+		cp := *m
+		cp.Prov = bound
+		nextMembers[i] = &cp
 	}
+	toolsCopy := make([]*schema.ToolInfo, len(tools))
+	copy(toolsCopy, tools)
+	return &Pool{
+		members: nextMembers,
+		health:  p.health,
+		rr:      p.rr,
+		tools:   toolsCopy,
+	}, nil
 }
 
-// Complete implements llm.Provider with failover for non-streaming calls. A
-// non-streaming request is atomic — it never delivers partial output — so every
-// failover-eligible failure lands in the safe window and the next member can be
-// tried without risk of duplicated output. Mirrors Stream's health-tripping and
-// chain-exhaustion behavior.
-func (p *Pool) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
-	order := p.order(req)
+// Stream implements model.ToolCallingChatModel with safe-window failover.
+//
+// The one hard rule: a member may only be abandoned BEFORE it has yielded any
+// chunk. Once text or a tool_call has reached the caller, re-sending the same
+// request to another model would duplicate output and corrupt the conversation
+// history — so a mid-stream failure is surfaced as-is.
+func (p *Pool) Stream(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.StreamReader[*schema.Message], error) {
+	order := p.order(input, opts)
 	var lastErr error
 	for i, m := range order {
-		msg, sr, usage, err := m.Prov.Complete(ctx, req)
-		if err == nil {
+		innerSR, err := m.Prov.Stream(ctx, input, opts...)
+		if err != nil {
+			if !shouldFailover(ctx, err) {
+				p.health.Pass(m.ID)
+				return nil, err
+			}
+			lastErr = err
+			p.tripMember(m, i, order, err)
+			continue
+		}
+
+		// Peek the very first chunk in the safe window (nothing reached caller yet).
+		first, rErr := innerSR.Recv()
+		if errors.Is(rErr, io.EOF) {
+			innerSR.Close()
 			p.health.Pass(m.ID)
-			return msg, sr, usage, nil
+			return schema.StreamReaderFromArray([]*schema.Message{}), nil
 		}
-		if !shouldFailover(ctx, err) {
-			// Non-failover error (e.g. ctx cancel, deterministic 4xx): surface as-is
-			// without tripping health, matching Stream's non-failover path.
-			p.health.Pass(m.ID)
-			return llm.Message{}, "", llm.Usage{}, err
+		if rErr != nil {
+			innerSR.Close()
+			if !shouldFailover(ctx, rErr) {
+				p.health.Pass(m.ID)
+				return nil, rErr
+			}
+			lastErr = rErr
+			p.tripMember(m, i, order, rErr)
+			continue
 		}
-		lastErr = err
-		hard := isHardFailure(err)
-		if p.health.Trip(m.ID, trimErr(err), hard) {
-			log.Printf("[llmpool] 配置 %q(%s) 已熔断：%s", m.Name, m.Model, trimErr(err))
-		}
-		if i+1 < len(order) {
-			n := order[i+1]
-			log.Printf("[llmpool] LLM 故障转移：%q(%s) → %q(%s)，原因：%s",
-				m.Name, m.Model, n.Name, n.Model, trimErr(err))
-		}
+
+		// Past the safe window: commit to this member and forward lazily.
+		memberID := m.ID
+		sr, sw := schema.Pipe[*schema.Message](0)
+		go func() {
+			defer innerSR.Close()
+			defer sw.Close()
+			if sw.Send(first, nil) {
+				return
+			}
+			for {
+				chunk, err := innerSR.Recv()
+				if errors.Is(err, io.EOF) {
+					p.health.Pass(memberID)
+					return
+				}
+				if err != nil {
+					sw.Send(nil, err)
+					return
+				}
+				if sw.Send(chunk, nil) {
+					return
+				}
+			}
+		}()
+		return sr, nil
 	}
 	if lastErr == nil {
 		lastErr = ErrExhausted
 	}
 	log.Printf("[llmpool] 轮询链已耗尽(%d 个配置全部失败)，最后错误：%s", len(order), trimErr(lastErr))
-	return llm.Message{}, "", llm.Usage{}, fmt.Errorf("%w：%v", ErrExhausted, lastErr)
+	return nil, fmt.Errorf("%w：%v", ErrExhausted, lastErr)
+}
+
+// Generate implements model.ToolCallingChatModel with failover for atomic calls.
+func (p *Pool) Generate(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.Message, error) {
+	order := p.order(input, opts)
+	var lastErr error
+	for i, m := range order {
+		msg, err := m.Prov.Generate(ctx, input, opts...)
+		if err == nil {
+			p.health.Pass(m.ID)
+			return msg, nil
+		}
+		if !shouldFailover(ctx, err) {
+			p.health.Pass(m.ID)
+			return nil, err
+		}
+		lastErr = err
+		p.tripMember(m, i, order, err)
+	}
+	if lastErr == nil {
+		lastErr = ErrExhausted
+	}
+	log.Printf("[llmpool] 轮询链已耗尽(%d 个配置全部失败)，最后错误：%s", len(order), trimErr(lastErr))
+	return nil, fmt.Errorf("%w：%v", ErrExhausted, lastErr)
+}
+
+func (p *Pool) tripMember(m *Member, idx int, order []*Member, err error) {
+	hard := isHardFailure(err)
+	if p.health.Trip(m.ID, trimErr(err), hard) {
+		log.Printf("[llmpool] 配置 %q(%s) 已熔断：%s", m.Name, m.Model, trimErr(err))
+	}
+	if idx+1 < len(order) {
+		n := order[idx+1]
+		log.Printf("[llmpool] LLM 故障转移：%q(%s) → %q(%s)，原因：%s",
+			m.Name, m.Model, n.Name, n.Model, trimErr(err))
+	}
 }
 
 // order picks the members to try, in order: skip those in a cooling-off window
 // and those whose context window can't hold this request, then rotate within each
-// equal-priority group so same-priority profiles share the load. Never returns an
-// empty slice — if everything is filtered out, the head of the chain is tried
-// anyway, since stalling the engine is worse than one more failed request.
-func (p *Pool) order(req llm.CompletionRequest) []*Member {
-	est := estimateTokens(req)
+// equal-priority group so same-priority profiles share the load.
+func (p *Pool) order(input []*schema.Message, opts []model.Option) []*Member {
+	common := model.GetCommonOptions(&model.Options{Tools: p.tools}, opts...)
+	tools := common.Tools
+	if len(tools) == 0 {
+		tools = p.tools
+	}
+	est := estimateTokens(input, tools)
 	var open []*Member
 	for _, m := range p.members {
 		if p.health.IsOpen(m.ID) {
@@ -207,9 +256,7 @@ func rotateGroups(in []*Member, n uint64) []*Member {
 	return out
 }
 
-// statusRe pulls the HTTP status out of the SDK's error text, which is formatted
-// as "<prefix>: status <code>: <body>" (norma/llm/retry.go). The SDK exposes no
-// typed error, so the string is what we have.
+// statusRe pulls the HTTP status out of error text formatted as "...status <code>...".
 var statusRe = regexp.MustCompile(`status (\d{3})`)
 
 // statusOf returns the HTTP status carried by err, or 0 if it isn't one.
@@ -223,11 +270,6 @@ func statusOf(err error) int {
 }
 
 // shouldFailover reports whether err justifies trying the next profile.
-//
-// Never fails over on context cancellation — that's the user stopping a task or a
-// task-level timeout, and burning a backup key on it would both waste credit and
-// pollute the run's termination diagnosis. Never on 400 either: a malformed or
-// over-long request fails identically everywhere.
 func shouldFailover(ctx context.Context, err error) bool {
 	if err == nil {
 		return false
@@ -248,9 +290,7 @@ func shouldFailover(ctx context.Context, err error) bool {
 	return false
 }
 
-// isHardFailure reports whether the failure is deterministic (the profile will
-// keep failing until a human fixes it) rather than transient. Hard failures open
-// the breaker on the first occurrence.
+// isHardFailure reports whether the failure is deterministic rather than transient.
 func isHardFailure(err error) bool {
 	switch statusOf(err) {
 	case 401, 402, 403, 404:
@@ -268,32 +308,31 @@ func trimErr(err error) string {
 	return s
 }
 
-// estimateTokens roughly sizes a request so members whose context window clearly
-// can't hold it are skipped. Deliberately crude (~3.5 chars/token) and biased to
-// over-estimate slightly; it only needs to tell "fits" from "nowhere near".
-func estimateTokens(req llm.CompletionRequest) int {
+// estimateTokens roughly sizes a request (~3.5 chars/token) so members whose
+// context window clearly can't hold it are skipped.
+func estimateTokens(input []*schema.Message, tools []*schema.ToolInfo) int {
 	n := 0
-	for _, s := range req.System {
-		n += len(s)
-	}
-	for _, m := range req.Messages {
-		n += blocksLen(m.Content)
-	}
-	for _, t := range req.Tools {
-		// InputSchema is a decoded map, so its serialized size isn't available
-		// cheaply — charge a flat ~120 chars per top-level property instead.
-		n += len(t.Name) + len(t.Description) + len(t.InputSchema)*120
-	}
-	return n * 2 / 7 // ≈ len/3.5
-}
-
-func blocksLen(bs []llm.ContentBlock) int {
-	n := 0
-	for _, b := range bs {
-		n += len(b.Text) + len(b.Thinking) + len(b.Input) + len(b.Name)
-		if len(b.Content) > 0 {
-			n += blocksLen(b.Content)
+	for _, m := range input {
+		if m == nil {
+			continue
+		}
+		n += len(m.Content) + len(m.ReasoningContent) + len(m.ToolName)
+		for _, tc := range m.ToolCalls {
+			n += len(tc.Function.Name) + len(tc.Function.Arguments)
 		}
 	}
-	return n
+	for _, t := range tools {
+		if t == nil {
+			continue
+		}
+		n += len(t.Name) + len(t.Desc)
+		if t.ParamsOneOf != nil {
+			if js, err := t.ParamsOneOf.ToJSONSchema(); err == nil && js != nil {
+				if b, mErr := json.Marshal(js); mErr == nil {
+					n += len(b)
+				}
+			}
+		}
+	}
+	return n * 2 / 7 // ≈ len/3.5
 }

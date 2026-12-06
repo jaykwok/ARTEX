@@ -10,6 +10,7 @@ import (
 	"github.com/Autumn-27/artex/internal/einoruntime/checkpoint"
 	"github.com/cloudwego/eino/adk"
 	einotool "github.com/cloudwego/eino/components/tool"
+	"github.com/cloudwego/eino/schema"
 )
 
 // GuardVerdict is the policy decision returned by GuardEvaluator.PreToolUse.
@@ -21,6 +22,9 @@ type GuardVerdict struct {
 	TimeoutEnabled bool
 	TimeoutSeconds int
 	TimeoutAction  string // "deny" | "allow"
+	// Decision carries opaque evaluator-specific policy metadata (e.g.
+	// intercept.Decision + audit trace context) into CreatePendingApproval.
+	Decision any
 }
 
 // GuardEvaluator decouples Eino tool-call interception from ARTEX's concrete
@@ -35,6 +39,12 @@ type GuardEvaluator interface {
 	CreatePendingApproval(ctx context.Context, toolName string, input json.RawMessage, verdict GuardVerdict) (int64, error)
 	// PostToolUse records failure attribution / audit updates after execution.
 	PostToolUse(ctx context.Context, toolName string, input json.RawMessage, output string, isErr bool)
+}
+
+// StopEvaluator is an optional interface that a GuardEvaluator may implement to
+// inspect assistant history on natural stop (e.g., empty thinking-only turn nudges).
+type StopEvaluator interface {
+	CheckStop(ctx context.Context, messages []*schema.Message) (prevent bool, blocking []string, msg string)
 }
 
 // SystemBlockMessage frames an intercept block as an ARTEX platform-governance
@@ -72,13 +82,25 @@ func (m *GuardInterruptMiddleware) WrapInvokableToolCall(
 	}
 	return func(ctx context.Context, args string, opts ...einotool.Option) (string, error) {
 		// 1. Check whether this tool call is being resumed from an Eino checkpoint.
-		wasInterrupted, _, saved := einotool.GetInterruptState[checkpoint.GuardInterruptState](ctx)
+		wasInterrupted, hasPtr, savedPtr := einotool.GetInterruptState[*checkpoint.GuardInterruptState](ctx)
+		var saved checkpoint.GuardInterruptState
+		if hasPtr && savedPtr != nil {
+			saved = *savedPtr
+		} else if wasInterrupted {
+			_, _, saved = einotool.GetInterruptState[checkpoint.GuardInterruptState](ctx)
+		}
 		if wasInterrupted {
 			isTarget, hasData, dec := einotool.GetResumeContext[checkpoint.GuardResumeDecision](ctx)
+			if isTarget && !hasData {
+				if _, okPtr, decPtr := einotool.GetResumeContext[*checkpoint.GuardResumeDecision](ctx); okPtr && decPtr != nil {
+					hasData = true
+					dec = *decPtr
+				}
+			}
 			if !isTarget {
 				// Another sibling tool in the same turn was targeted; re-interrupt
 				// cleanly with our saved state so we do not execute prematurely.
-				return "", einotool.StatefulInterrupt(ctx, nil, saved)
+				return "", einotool.StatefulInterrupt(ctx, nil, &saved)
 			}
 			if !hasData || !dec.Approved {
 				reason := dec.Reason
@@ -95,7 +117,13 @@ func (m *GuardInterruptMiddleware) WrapInvokableToolCall(
 				execArgs = dec.EditedInput
 			}
 			out, err := endpoint(ctx, execArgs, opts...)
-			m.eval.PostToolUse(ctx, toolName, json.RawMessage(execArgs), out, err != nil)
+			isErr := err != nil || strings.HasPrefix(out, "Error:")
+			if comp, ok := m.eval.(interface {
+				CompletePending(pendingID int64, output string, isErr bool)
+			}); ok {
+				comp.CompletePending(saved.PendingID, out, isErr)
+			}
+			m.eval.PostToolUse(ctx, toolName, json.RawMessage(execArgs), out, isErr)
 			return out, err
 		}
 
@@ -142,7 +170,7 @@ func (m *GuardInterruptMiddleware) WrapInvokableToolCall(
 				TimeoutAction: ta,
 				ExpiresAt:     expiresAt,
 			}
-			state := checkpoint.GuardInterruptState{
+			state := &checkpoint.GuardInterruptState{
 				PendingID:     pendingID,
 				ToolName:      toolName,
 				OriginalInput: string(rawIn),
@@ -156,7 +184,8 @@ func (m *GuardInterruptMiddleware) WrapInvokableToolCall(
 				execArgs = string(verdict.EditedInput)
 			}
 			out, err := endpoint(ctx, execArgs, opts...)
-			m.eval.PostToolUse(ctx, toolName, json.RawMessage(execArgs), out, err != nil)
+			isErr := err != nil || strings.HasPrefix(out, "Error:")
+			m.eval.PostToolUse(ctx, toolName, json.RawMessage(execArgs), out, isErr)
 			return out, err
 		}
 	}, nil

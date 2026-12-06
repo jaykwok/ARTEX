@@ -5,17 +5,26 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
+	"github.com/Autumn-27/artex/internal/einoruntime/checkpoint"
+	einomodel "github.com/Autumn-27/artex/internal/einoruntime/model"
+	"github.com/Autumn-27/artex/internal/einoruntime/runner"
 	"github.com/Autumn-27/artex/llmrec"
-	"github.com/Autumn-27/norma/llm"
+	"github.com/cloudwego/eino/adk"
+	"github.com/cloudwego/eino/components/model"
+	"github.com/cloudwego/eino/schema"
 )
 
 // judgeWorkerLane is the usage-ledger "worker" label for intercept fallback-judge
@@ -61,7 +70,7 @@ func (s *Server) wireInterceptReviewer() {
 	})
 }
 
-func reviewCompletion(ctx context.Context, prov llm.Provider, prompt string, input intercept.ReviewInput) (string, error) {
+func reviewCompletion(ctx context.Context, prov model.ToolCallingChatModel, prompt string, input intercept.ReviewInput) (string, error) {
 	user, err := json.Marshal(input)
 	if err != nil {
 		return "", err
@@ -69,25 +78,33 @@ func reviewCompletion(ctx context.Context, prov llm.Provider, prompt string, inp
 	return streamCollectText(ctx, prov, prompt, string(user))
 }
 
-// streamCollectText runs a single non-streaming-style completion (thinking off,
-// low temperature, bounded output) and returns the concatenated text. The
-// budget includes the explanation and complete closing JSON delimiters.
-func streamCollectText(ctx context.Context, prov llm.Provider, system, user string) (string, error) {
-	temp := 0.0
-	req := llm.CompletionRequest{
-		System:      []string{system},
-		Messages:    []llm.Message{llm.UserText(user)},
-		MaxTokens:   1024,
-		Temperature: &temp,
-		Thinking:    "disabled",
+// streamCollectText runs a single completion (thinking off, low temperature,
+// bounded output) and returns the concatenated text.
+func streamCollectText(ctx context.Context, prov model.ToolCallingChatModel, system, user string) (string, error) {
+	msgs := []*schema.Message{
+		schema.SystemMessage(system),
+		schema.UserMessage(user),
 	}
+	sr, err := prov.Stream(ctx, msgs,
+		model.WithMaxTokens(1024),
+		model.WithTemperature(0),
+		einomodel.WithThinking("disabled"),
+	)
+	if err != nil {
+		return "", err
+	}
+	defer sr.Close()
 	var sb strings.Builder
-	for ev, err := range prov.Stream(ctx, req) {
-		if err != nil {
-			return "", err
+	for {
+		chunk, rErr := sr.Recv()
+		if errors.Is(rErr, io.EOF) {
+			break
 		}
-		if ev.Type == llm.SETextDelta {
-			sb.WriteString(ev.Text)
+		if rErr != nil {
+			return "", rErr
+		}
+		if chunk != nil && chunk.Content != "" {
+			sb.WriteString(chunk.Content)
 		}
 	}
 	return sb.String(), nil
@@ -357,7 +374,9 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Decision string `json:"decision"` // "allowed" | "denied"
+		Decision    string `json:"decision"`     // "allowed" | "denied"
+		EditedInput string `json:"edited_input"` // optional JSON override when allowed
+		Reason      string `json:"reason"`       // optional human note
 	}
 	if err := decode(r, &req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -366,6 +385,24 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 	if req.Decision != "allowed" && req.Decision != "denied" {
 		writeErr(w, 400, "decision 必须是 allowed 或 denied")
 		return
+	}
+	// Checkpoint-backed Eino interrupt approval: atomically claim via CAS and
+	// resume the interrupted agent from SQLite checkpoint.
+	if s.m != nil && s.m.pg != nil {
+		if meta, err := s.m.pg.GetInterceptCheckpointMeta(id); err == nil && meta != nil && meta.CheckpointID != "" && meta.InterruptID != "" {
+			claimed, claimErr := s.m.pg.ClaimInterceptDecision(id, req.Decision)
+			if claimErr != nil {
+				writeErr(w, 500, claimErr.Error())
+				return
+			}
+			if !claimed {
+				writeErr(w, 409, intercept.ErrAlreadyDecided.Error())
+				return
+			}
+			go s.resumeInterceptCheckpoint(meta, req.Decision == "allowed", req.EditedInput, req.Reason)
+			writeJSON(w, 200, map[string]any{"ok": true})
+			return
+		}
 	}
 	if err := s.m.interceptor.Decide(id, req.Decision == "allowed"); err != nil {
 		if errors.Is(err, intercept.ErrAlreadyDecided) {
@@ -376,6 +413,208 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// attachInterruptHandler installs the server's Eino checkpoint recorder onto ctx.
+func (s *Server) attachInterruptHandler(ctx context.Context) context.Context {
+	return agent.WithInterruptHandler(ctx, s.recordInterruptCheckpoints)
+}
+
+func parseCheckpointKindRef(cpID string) (kind, ref string) {
+	prefix, rest, ok := strings.Cut(cpID, ":")
+	if !ok {
+		return "", cpID
+	}
+	switch prefix {
+	case "worker":
+		return "worker", rest
+	case "main":
+		return "mainagent", rest
+	case "chat":
+		return "chat", rest
+	default:
+		return prefix, rest
+	}
+}
+
+func (s *Server) recordInterruptCheckpoints(cpID string, recs []runner.InterruptRecord) {
+	if s == nil || s.m == nil || s.m.pg == nil || cpID == "" {
+		return
+	}
+	kind, ref := parseCheckpointKindRef(cpID)
+	for _, rec := range recs {
+		if rec.Info == nil || rec.Info.PendingID <= 0 {
+			continue
+		}
+		if err := s.m.pg.AttachInterceptCheckpoint(
+			rec.Info.PendingID, cpID, rec.InterruptID, kind, ref,
+			rec.Info.TimeoutAction, rec.Info.ExpiresAt,
+		); err != nil {
+			log.Printf("[intercept] attach checkpoint pending=%d cp=%s: %v", rec.Info.PendingID, cpID, err)
+		}
+	}
+}
+
+// runInterceptTimeoutSweeper polls expired checkpoint-backed pending approvals
+// every 5 seconds and atomically claims & resumes them using their TimeoutAction.
+func (s *Server) runInterceptTimeoutSweeper() {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-ticker.C:
+			expired, err := s.m.pg.ListExpiredPendingIntercepts(time.Now().UTC())
+			if err != nil {
+				log.Printf("[intercept] sweep expired: %v", err)
+				continue
+			}
+			for i := range expired {
+				meta := expired[i]
+				claimed, cErr := s.m.pg.ClaimInterceptDecision(meta.PendingID, "timeout")
+				if cErr != nil || !claimed {
+					continue
+				}
+				approved := meta.TimeoutAction == "allow"
+				reason := "审批超时自动拒绝"
+				if approved {
+					reason = "审批超时自动放行"
+				}
+				go s.resumeInterceptCheckpoint(&meta, approved, "", reason)
+			}
+		}
+	}
+}
+
+func (s *Server) resumeInterceptCheckpoint(meta *db.InterceptCheckpointMeta, approved bool, editedInput, reason string) {
+	if meta == nil || s == nil || s.ctx.Err() != nil {
+		return
+	}
+	resumeParams := &adk.ResumeParams{
+		Targets: map[string]any{
+			meta.InterruptID: &checkpoint.GuardResumeDecision{
+				Approved:    approved,
+				EditedInput: editedInput,
+				Reason:      reason,
+			},
+		},
+	}
+	switch meta.RunnerKind {
+	case "worker":
+		var expID, intentID int64
+		if _, err := fmt.Sscanf(meta.RunnerRef, "exp%d-worker-i%d", &expID, &intentID); err != nil || expID <= 0 || intentID <= 0 {
+			log.Printf("[intercept] resume worker: invalid ref %q", meta.RunnerRef)
+			return
+		}
+		var task *Task
+		for _, t := range s.m.List() {
+			if t.ExpID == expID {
+				task = t
+				break
+			}
+		}
+		if task == nil {
+			log.Printf("[intercept] resume worker: task for exp=%d not found", expID)
+			return
+		}
+		if err := s.engine.resumeInterruptedIntent(s.ctx, task, intentID, meta.CheckpointID, resumeParams); err != nil {
+			log.Printf("[intercept] resume worker exp=%d intent=%d: %v", expID, intentID, err)
+		}
+	case "mainagent":
+		var expID int64
+		var mainSeg int
+		if _, err := fmt.Sscanf(meta.RunnerRef, "exp%d-main-s%d", &expID, &mainSeg); err != nil {
+			if _, err2 := fmt.Sscanf(meta.RunnerRef, "exp%d-main", &expID); err2 != nil || expID <= 0 {
+				log.Printf("[intercept] resume mainagent: invalid ref %q", meta.RunnerRef)
+				return
+			}
+		}
+		var task *Task
+		for _, t := range s.m.List() {
+			if t.ExpID == expID {
+				task = t
+				break
+			}
+		}
+		if task == nil || !s.taskRuntimeAvailable(task, "mainagent") {
+			return
+		}
+		ma := s.agentsForTask(task).main
+		if ma == nil {
+			return
+		}
+		seg := mainSeg
+		segPtr := &seg
+		ctx, cancel := context.WithCancelCause(s.ctx)
+		ctx = s.attachInterruptHandler(ctx)
+		s.chatMu.Lock()
+		s.chatBusy[task.ID] = true
+		s.chatCancel[task.ID] = cancel
+		s.chatMu.Unlock()
+		defer s.finishTaskChat(task.ID, cancel)
+		emit := func(rec db.Activity) {
+			rec.MainSeg = segPtr
+			s.engine.emitActivity(task, rec)
+		}
+		maTaskID, _ := strconv.ParseInt(task.ID, 10, 64)
+		s.engine.BeginLLMCall(task.ID)
+		_, err := ma.Resume(ctx, maTaskID, mainSeg, s.m.Assets(), task.Store, task.Goal, meta.CheckpointID, resumeParams, emit, task.Notify, func() { s.reviveTask(task) }, task.NotifyGoal, task.NotifyHint)
+		s.engine.EndLLMCall(task.ID)
+		if err != nil && ctx.Err() == nil {
+			s.engine.emitActivity(task, db.Activity{Worker: "mainagent", Kind: "text", IsError: true, Summary: "（主 Agent 审批恢复出错：" + err.Error() + "）", MainSeg: segPtr})
+		}
+	case "chat":
+		var convID int64
+		if _, err := fmt.Sscanf(meta.RunnerRef, "conv-%d", &convID); err != nil || convID <= 0 {
+			log.Printf("[intercept] resume chat: invalid ref %q", meta.RunnerRef)
+			return
+		}
+		pg := s.m.pg
+		c, err := pg.GetConversation(convID)
+		if err != nil || c == nil {
+			return
+		}
+		ca := s.resolveChatAgent(c)
+		if ca == nil {
+			return
+		}
+		busyKey := s.convBusyKey(c.ID)
+		ctx, cancel := context.WithCancelCause(s.ctx)
+		ctx = s.attachInterruptHandler(ctx)
+		s.chatMu.Lock()
+		s.chatBusy[busyKey] = true
+		s.chatCancel[busyKey] = cancel
+		s.chatMu.Unlock()
+		defer func() {
+			cancel(agent.AbortChatTurnFinished)
+			s.chatMu.Lock()
+			delete(s.chatBusy, busyKey)
+			delete(s.chatCancel, busyKey)
+			s.chatMu.Unlock()
+		}()
+		maxTurns := s.agentMaxTurns(c.AgentKey)
+		maxDuration := time.Duration(s.agentRunSeconds(c.AgentKey)) * time.Second
+		webSearch := false
+		if a, err := pg.GetAgentByKey(c.AgentKey); err == nil && a != nil {
+			webSearch = a.WebSearch
+		}
+		emit := func(rec db.Activity) {
+			if _, err := pg.AppendConvActivity(c.ID, rec); err != nil {
+				log.Printf("[conv %d] append activity failed: %v", c.ID, err)
+			}
+		}
+		ctx = intercept.WithConvID(ctx, c.ID)
+		ctx = intercept.WithTaskContext(ctx, "", c.AgentKey, emit)
+		if _, err := ca.Resume(ctx, c.AgentKey, busyKey, meta.CheckpointID, resumeParams, maxTurns, maxDuration, webSearch, emit); err != nil && ctx.Err() == nil {
+			_, _ = pg.AppendConvActivity(c.ID, db.Activity{Worker: c.AgentKey, Kind: "text", IsError: true,
+				Summary: "（审批恢复出错：" + err.Error() + "）", Detail: err.Error()})
+		}
+		_ = pg.TouchConversation(c.ID)
+	}
 }
 
 // --- tool-config (全局工具拦截范围) ---

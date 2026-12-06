@@ -24,11 +24,9 @@ import (
 	"time"
 
 	"github.com/Autumn-27/artex/config"
+	einotools "github.com/Autumn-27/artex/internal/einoruntime/tools"
 	"github.com/Autumn-27/artex/internal/tooloutput"
-
-	"github.com/Autumn-27/norma/llm"
-	"github.com/Autumn-27/norma/permission"
-	actool "github.com/Autumn-27/norma/tool"
+	einotool "github.com/cloudwego/eino/components/tool"
 )
 
 const protocolVersion = "2025-06-18"
@@ -280,8 +278,8 @@ func (c *Client) initialize(ctx context.Context) error {
 	return c.notify(ctx, "notifications/initialized", map[string]any{})
 }
 
-// Tools lists the server's tools and adapts them to CoreTools.
-func (c *Client) Tools(ctx context.Context) ([]actool.CoreTool, error) {
+// Tools lists the server's tools and adapts them to native Eino InvokableTools.
+func (c *Client) Tools(ctx context.Context) ([]einotool.InvokableTool, error) {
 	raw, err := c.call(ctx, "tools/list", map[string]any{})
 	if err != nil {
 		return nil, err
@@ -292,7 +290,7 @@ func (c *Client) Tools(ctx context.Context) ([]actool.CoreTool, error) {
 	if err := json.Unmarshal(raw, &res); err != nil {
 		return nil, err
 	}
-	out := make([]actool.CoreTool, 0, len(res.Tools))
+	out := make([]einotool.InvokableTool, 0, len(res.Tools))
 	for _, rt := range res.Tools {
 		out = append(out, c.wrap(rt))
 	}
@@ -305,27 +303,26 @@ type remoteTool struct {
 	InputSchema map[string]any `json:"inputSchema"`
 }
 
-func (c *Client) wrap(rt remoteTool) actool.CoreTool {
-	schema := rt.InputSchema
-	if schema == nil {
-		schema = map[string]any{"type": "object"}
+func (c *Client) wrap(rt remoteTool) einotool.InvokableTool {
+	sc := rt.InputSchema
+	if sc == nil {
+		sc = map[string]any{"type": "object"}
 	}
 	full := ToolName(c.server, rt.Name)
-	return actool.Build(actool.Spec{
-		Name:        full,
-		Description: rt.Description,
-		Schema:      schema,
-		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
-			return permission.AskUser("call MCP tool " + full + "?")
-		},
-		Run: func(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+	return einotools.NewFuncTool(
+		full,
+		rt.Description,
+		sc,
+		false,
+		false,
+		func(ctx context.Context, in string) (string, error) {
 			var args any
-			if len(in) > 0 {
-				_ = json.Unmarshal(in, &args)
+			if strings.TrimSpace(in) != "" {
+				_ = json.Unmarshal([]byte(in), &args)
 			}
 			raw, err := c.call(ctx, "tools/call", map[string]any{"name": rt.Name, "arguments": args})
 			if err != nil {
-				return actool.Errorf(tooloutput.Capture(tc, "Error: "+err.Error())), nil
+				return tooloutput.Capture(ctx, "Error: "+err.Error()), nil
 			}
 			var res struct {
 				Content []struct {
@@ -335,18 +332,22 @@ func (c *Client) wrap(rt remoteTool) actool.CoreTool {
 				IsError bool `json:"isError"`
 			}
 			if err := json.Unmarshal(raw, &res); err != nil {
-				return actool.Errorf("Error: bad MCP response: " + err.Error()), nil
+				return "Error: bad MCP response: " + err.Error(), nil
 			}
 			var text strings.Builder
 			for _, blk := range res.Content {
 				text.WriteString(blk.Text)
 			}
+			out := text.String()
+			if res.IsError && !strings.HasPrefix(out, "Error:") {
+				out = "Error: " + out
+			}
 			// 与内置/自定义工具一致：超长输出走 Capture——按会话 MaxOutputChars（默认
-			// 30000）截断，配了 ToolOutputDir 时全量溢写到磁盘只留 head + 指针，避免大
+			// 30000）截断，配了 OutputDir 时全量溢写到磁盘只留 head + 指针，避免大
 			// MCP 结果整段灌爆上下文。
-			return actool.Result{Content: []llm.ContentBlock{llm.TextBlock(tooloutput.Capture(tc, text.String()))}, IsError: res.IsError}, nil
+			return tooloutput.Capture(ctx, out), nil
 		},
-	})
+	)
 }
 
 // Call invokes one tool and returns the concatenated text of its content blocks

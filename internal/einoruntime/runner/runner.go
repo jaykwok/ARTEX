@@ -7,6 +7,7 @@ package runner
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 
@@ -14,6 +15,7 @@ import (
 	"github.com/Autumn-27/artex/internal/einoruntime/checkpoint"
 	"github.com/Autumn-27/artex/internal/einoruntime/middleware"
 	einomodel "github.com/Autumn-27/artex/internal/einoruntime/model"
+	einotools "github.com/Autumn-27/artex/internal/einoruntime/tools"
 	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/components/model"
 	einotool "github.com/cloudwego/eino/components/tool"
@@ -84,6 +86,7 @@ type Options struct {
 	SkillGatedTools map[string][]string
 	ServerTools     map[string][]string
 	OnSkillInvoke   func(middleware.SkillEntry)
+	OnSkillAttempt  func(name string, argsLen int, found bool, entry middleware.SkillEntry)
 
 	// PlanTaskDir enables Eino plantask persisted under this directory when non-empty.
 	PlanTaskDir string
@@ -98,6 +101,8 @@ type Options struct {
 	Finalizer *middleware.WorkerFinalizerMiddleware
 	// SideQuestion publishes live immutable snapshots of main model calls.
 	SideQuestion func(middleware.SideQuestionSnapshot)
+	// ExtraMiddlewares appends caller-supplied Eino ADK middlewares (e.g. sidequestion main-attempt marker).
+	ExtraMiddlewares []adk.ChatModelAgentMiddleware
 
 	// CheckPointStore persists interrupt state into SQLite.
 	CheckPointStore adk.CheckPointStore
@@ -108,6 +113,9 @@ type Options struct {
 	SessionStore *checkpoint.SessionStore
 	SessionID    string
 	SessionOwner db.EinoOwner
+
+	// RunContext carries per-session paths/env/tasks for tools that read from ctx.
+	RunContext *einotools.RunContext
 
 	MaxTokens     int
 	NonStreaming  bool
@@ -144,6 +152,9 @@ func Run(ctx context.Context, opts Options, userInput string) Result {
 	if opts.CheckPointMeta != nil {
 		ctx = checkpoint.WithMeta(ctx, *opts.CheckPointMeta)
 	}
+	if opts.RunContext != nil {
+		ctx = einotools.WithRunContext(ctx, *opts.RunContext)
+	}
 
 	name := opts.Name
 	if name == "" {
@@ -161,6 +172,9 @@ func Run(ctx context.Context, opts Options, userInput string) Result {
 	}
 	if opts.SideQuestion != nil {
 		handlers = append(handlers, middleware.NewSideQuestionMiddleware(opts.SideQuestion))
+	}
+	if len(opts.ExtraMiddlewares) > 0 {
+		handlers = append(handlers, opts.ExtraMiddlewares...)
 	}
 
 	var settleMW *middleware.SettlementMiddleware
@@ -184,6 +198,7 @@ func Run(ctx context.Context, opts Options, userInput string) Result {
 			SkillGatedTools: opts.SkillGatedTools,
 			ServerTools:     opts.ServerTools,
 			OnSkillInvoke:   opts.OnSkillInvoke,
+			OnSkillAttempt:  opts.OnSkillAttempt,
 		})
 		if err != nil {
 			return Result{Reason: middleware.ReasonModelError, Err: err}
@@ -241,10 +256,13 @@ func Run(ctx context.Context, opts Options, userInput string) Result {
 		MaxIterations: maxIter,
 		Handlers:      handlers,
 	}
-	if len(opts.Tools) > 0 {
+	if len(opts.Tools) > 0 || len(opts.DeferredTools) > 0 || opts.PlanTaskDir != "" {
 		agCfg.ToolsConfig = adk.ToolsConfig{
 			ToolsNodeConfig: compose.ToolsNodeConfig{
 				Tools: opts.Tools,
+				UnknownToolsHandler: func(_ context.Context, name, _ string) (string, error) {
+					return fmt.Sprintf("Error: unknown tool %q", name), nil
+				},
 			},
 		}
 	}
@@ -479,6 +497,20 @@ func Run(ctx context.Context, opts Options, userInput string) Result {
 				break
 			}
 		}
+		if stopEval, ok := opts.Guard.(middleware.StopEvaluator); ok {
+			prevent, blocking, msg := stopEval.CheckStop(ctx, history)
+			if prevent {
+				res.Reason = middleware.ReasonStopHookPrevented
+				if msg != "" {
+					res.Err = errors.New(msg)
+				}
+				break
+			}
+			if len(blocking) > 0 {
+				pendingInput = strings.Join(blocking, "\n")
+				continue
+			}
+		}
 		res.Reason = middleware.ReasonCompleted
 		break
 	}
@@ -502,6 +534,17 @@ func consumeMessageStream(sr *schema.StreamReader[*schema.Message], emit func(Ev
 	defer sr.Close()
 	var chunks []*schema.Message
 	var maxTurn Usage
+	defer func() {
+		if maxTurn.InputTokens > 0 || maxTurn.OutputTokens > 0 || maxTurn.CacheReadTokens > 0 || maxTurn.CacheWriteTokens > 0 {
+			totalUsage.InputTokens += maxTurn.InputTokens
+			totalUsage.OutputTokens += maxTurn.OutputTokens
+			totalUsage.CacheReadTokens += maxTurn.CacheReadTokens
+			totalUsage.CacheWriteTokens += maxTurn.CacheWriteTokens
+			*turnUsage = maxTurn
+			uCopy := *totalUsage
+			emit(Event{Kind: EventUsage, Usage: &uCopy})
+		}
+	}()
 	for {
 		chunk, err := sr.Recv()
 		if errors.Is(err, io.EOF) {
@@ -537,15 +580,6 @@ func consumeMessageStream(sr *schema.StreamReader[*schema.Message], emit func(Ev
 				}
 			}
 		}
-	}
-	if maxTurn.InputTokens > 0 || maxTurn.OutputTokens > 0 || maxTurn.CacheReadTokens > 0 || maxTurn.CacheWriteTokens > 0 {
-		totalUsage.InputTokens += maxTurn.InputTokens
-		totalUsage.OutputTokens += maxTurn.OutputTokens
-		totalUsage.CacheReadTokens += maxTurn.CacheReadTokens
-		totalUsage.CacheWriteTokens += maxTurn.CacheWriteTokens
-		*turnUsage = maxTurn
-		uCopy := *totalUsage
-		emit(Event{Kind: EventUsage, Usage: &uCopy})
 	}
 	if len(chunks) == 0 {
 		return nil, nil

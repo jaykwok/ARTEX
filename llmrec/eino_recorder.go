@@ -11,7 +11,6 @@ import (
 
 	"github.com/Autumn-27/artex/db"
 	einomodel "github.com/Autumn-27/artex/internal/einoruntime/model"
-	"github.com/Autumn-27/norma/transcript"
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
 )
@@ -31,6 +30,11 @@ type ChatModelRecorder struct {
 	reasoningEffort string
 	enabled         func() bool
 	tools           []*schema.ToolInfo
+}
+
+// Wrap wraps inner with ARTEX usage metering and raw wire capture.
+func Wrap(inner model.ToolCallingChatModel, pg *db.DB, modelName, profName, thinkingType, reasoningEffort string, enabled func() bool) *ChatModelRecorder {
+	return WrapChatModel(inner, pg, modelName, profName, thinkingType, reasoningEffort, enabled)
 }
 
 // WrapChatModel wraps inner with ARTEX usage metering and raw wire capture.
@@ -64,10 +68,7 @@ func (r *ChatModelRecorder) WithTools(tools []*schema.ToolInfo) (model.ToolCalli
 }
 
 func sessionIDFromContext(ctx context.Context) string {
-	if sid := einomodel.SessionIDFrom(ctx); sid != "" {
-		return sid
-	}
-	return transcript.SessionIDFrom(ctx)
+	return einomodel.SessionIDFrom(ctx)
 }
 
 func (r *ChatModelRecorder) resolveAttribution(ctx context.Context) (session, taskID, worker string, expID int64) {
@@ -148,7 +149,7 @@ func (r *ChatModelRecorder) Stream(ctx context.Context, input []*schema.Message,
 		return nil, err
 	}
 
-	sr, sw := schema.Pipe[*schema.Message](16)
+	sr, sw := schema.Pipe[*schema.Message](0)
 	go func() {
 		defer innerSR.Close()
 		defer sw.Close()

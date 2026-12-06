@@ -21,18 +21,16 @@ import (
 	"time"
 
 	einomodel "github.com/Autumn-27/artex/internal/einoruntime/model"
+	"github.com/Autumn-27/artex/internal/einoruntime/middleware"
 	"github.com/Autumn-27/artex/llmrec"
-	"github.com/Autumn-27/norma/agentcore"
-	"github.com/Autumn-27/norma/compaction"
-	"github.com/Autumn-27/norma/llm"
-	acperm "github.com/Autumn-27/norma/permission"
-	"github.com/Autumn-27/norma/transcript"
 	"github.com/cloudwego/eino/components/model"
+	"github.com/cloudwego/eino/schema"
+	"github.com/google/uuid"
 )
 
 // Config describes the LLM backend resolved from the environment.
 type Config struct {
-	Format  llm.Format
+	Format  einomodel.Format
 	BaseURL string
 	APIKey  string
 	Model   string
@@ -127,14 +125,16 @@ func (c Config) CompactionWindow() int {
 	return k * 1000
 }
 
-// compactionConfig builds the agent-core compaction config for a context window
-// in tokens. agentcore.NewSession wires the summarizer (same provider) when this
-// is set on Options.Compaction.
-func compactionConfig(windowTokens int) *compaction.Config {
+// compactionConfig builds the Eino compaction middleware config for a context
+// window in tokens using the given ChatModel for rolling summaries.
+func compactionConfig(windowTokens int, cm model.ToolCallingChatModel) *middleware.CompactionConfig {
 	if windowTokens <= 0 {
 		windowTokens = defaultWindowK * 1000
 	}
-	return &compaction.Config{ContextWindow: windowTokens}
+	return &middleware.CompactionConfig{
+		ContextWindow: windowTokens,
+		Model:         cm,
+	}
 }
 
 // FromEnv resolves the LLM provider config:
@@ -169,19 +169,19 @@ func FromEnv() (Config, bool) {
 	}
 	switch prov {
 	case "openai":
-		c.Format = llm.FormatOpenAI
+		c.Format = einomodel.FormatOpenAI
 		c.APIKey = oaiKey
 		if c.Model == "" {
 			c.Model = "gpt-4o"
 		}
 	case "openai-responses":
-		c.Format = llm.FormatOpenAIResponses
+		c.Format = einomodel.FormatOpenAIResponses
 		c.APIKey = oaiKey
 		if c.Model == "" {
 			c.Model = "gpt-5"
 		}
 	default:
-		c.Format = llm.FormatAnthropic
+		c.Format = einomodel.FormatAnthropic
 		c.APIKey = anthKey
 		if c.Model == "" {
 			c.Model = "claude-opus-4-8"
@@ -207,21 +207,21 @@ func ConfigFrom(provider, model, baseURL, apiKey, proxy string) Config {
 	}
 	switch strings.TrimSpace(provider) {
 	case "openai":
-		c.Format = llm.FormatOpenAI
+		c.Format = einomodel.FormatOpenAI
 		// provider appends "/chat/completions"; tolerate a full endpoint URL.
 		c.BaseURL = strings.TrimRight(strings.TrimSuffix(c.BaseURL, "/chat/completions"), "/")
 		if c.Model == "" {
 			c.Model = "gpt-4o"
 		}
 	case "openai-responses":
-		c.Format = llm.FormatOpenAIResponses
+		c.Format = einomodel.FormatOpenAIResponses
 		// provider appends "/responses"; tolerate a full endpoint URL.
 		c.BaseURL = strings.TrimRight(strings.TrimSuffix(c.BaseURL, "/responses"), "/")
 		if c.Model == "" {
 			c.Model = "gpt-5"
 		}
 	default:
-		c.Format = llm.FormatAnthropic
+		c.Format = einomodel.FormatAnthropic
 		// provider appends "/v1/messages".
 		c.BaseURL = strings.TrimRight(strings.TrimSuffix(c.BaseURL, "/v1/messages"), "/")
 		if c.Model == "" {
@@ -241,60 +241,27 @@ func isFalsy(s string) bool {
 	return false
 }
 
-// Provider returns the short provider name ("anthropic"/"openai").
+// Provider returns the short provider name ("anthropic"/"openai"/"openai-responses").
 func (c Config) Provider() string {
 	switch c.Format {
-	case llm.FormatOpenAI:
+	case einomodel.FormatOpenAI:
 		return "openai"
-	case llm.FormatOpenAIResponses:
+	case einomodel.FormatOpenAIResponses:
 		return "openai-responses"
 	}
 	return "anthropic"
 }
 
-// NewProvider builds an llm.Provider from the config. When a rate is set, the
-// limiter lives on the single provider instance — so planner + all workers +
-// main agent (which share this provider) are bounded by one shared rate limit.
-func (c Config) NewProvider() (llm.Provider, error) {
-	client, err := quotaAwareHTTPClient(c.Proxy, c.SessionHeaderKey)
-	if err != nil {
-		return nil, err
-	}
-	lc := llm.Config{
-		Format:     c.Format,
-		BaseURL:    c.BaseURL,
-		APIKey:     c.APIKey,
-		Model:      c.Model,
-		HTTPClient: client,
-	}
-	// 思考开关与强度两个字段各自透传(空 = 该字段不发送)。二者解耦:
-	// 可只发 thinking.type、只发 effort、都发、或都不发。
-	lc.ThinkingType = c.ThinkingType
-	lc.ReasoningEffort = c.ReasoningEffort
-	// 输出上限的字段名选择(空 = 用 max_tokens)。上限的「值」不在这里:它每轮随
-	// agentcore.Options.MaxTokens 走,provider 只决定把它塞进哪个键。
-	lc.MaxTokensField = c.MaxTokensField
-	// 重试参数与 SDK 同语义(次数 0=默认/负=关闭,间隔 0=指数退避/>0=固定),原样透传。
-	lc.MaxRetries = c.Retry.ConnectAttempts
-	lc.RetryInterval = c.Retry.ConnectInterval
-	lc.EmptyResponseRetries = c.Retry.EmptyAttempts
-	lc.EmptyResponseInterval = c.Retry.EmptyInterval
-	if c.RatePerSecond > 0 || c.RatePerMinute > 0 {
-		lc.RateLimit = &llm.RateLimit{PerSecond: c.RatePerSecond, PerMinute: c.RatePerMinute}
-	}
-	return llm.NewProvider(lc)
-}
-
-// NewChatModel builds ARTEX's pure-Go Eino model.ToolCallingChatModel using the
-// same quotaAwareTransport (429->402 failover, SessionHeaderKey, llmrec raw
-// capture) and gateway compatibility knobs as NewProvider.
+// NewChatModel builds ARTEX's pure-Go Eino model.ToolCallingChatModel using
+// quotaAwareTransport (429->402 failover, SessionHeaderKey, llmrec raw capture)
+// and all gateway compatibility knobs.
 func (c Config) NewChatModel() (model.ToolCallingChatModel, error) {
 	client, err := quotaAwareHTTPClient(c.Proxy, c.SessionHeaderKey)
 	if err != nil {
 		return nil, err
 	}
 	mc := einomodel.Config{
-		Format:                einomodel.Format(c.Format),
+		Format:                c.Format,
 		BaseURL:               c.BaseURL,
 		APIKey:                c.APIKey,
 		Model:                 c.Model,
@@ -373,11 +340,7 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	// Stable across a session's turns and distinct across sessions — exactly what
 	// a session-keyed prompt cache wants. Skipped when no session id is present.
 	if t.sessionHeaderKey != "" {
-		sid := einomodel.SessionIDFrom(req.Context())
-		if sid == "" {
-			sid = transcript.SessionIDFrom(req.Context())
-		}
-		if sid != "" {
+		if sid := einomodel.SessionIDFrom(req.Context()); sid != "" {
 			req.Header.Set(t.sessionHeaderKey, sid)
 		}
 	}
@@ -491,44 +454,52 @@ func clipBody(s string) string {
 // endpoint/key actually work. Returns the round-trip latency and the model's
 // reply text.
 func TestConnection(ctx context.Context, c Config) (time.Duration, string, error) {
-	prov, err := c.NewProvider()
+	cm, err := c.NewChatModel()
 	if err != nil {
 		return 0, "", err
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	// 抓取原始 wire 报文:连接测试最需要看到的就是网关到底回了什么(状态码+响应体),
-	// 而 norma 把响应解码成 StreamEvent 后这些就没了。quotaAwareTransport 会在
-	// context 里找到这个 Capture 并填入每次 HTTP 尝试的状态码与 body。
 	ctx, capt := llmrec.NewCapture(ctx)
 	defer logTestConnection(c, capt)
-	// 连接测试是一条单发路径,不经过 agentcore 的会话循环,因此没人往 context 上挂
-	// session id。对配了 SessionHeaderKey 的端点(如 opencode zen 强制要求
-	// x-opencode-session 头,缺了直接 400 MissingSessionID),这会导致"对话正常、
-	// 点击测试却 400"的落差。这里补挂一个一次性随机 session id,让测试与真实对话走同
-	// 一套发头逻辑;未配 SessionHeaderKey 的端点不读它,无副作用。
-	ctx = transcript.WithSessionID(ctx, "conntest-"+transcript.NewSessionID())
-	start := time.Now()
-	// MaxTokens 要给足：推理模型(如 deepseek-v4-pro)在给出答案前会先产出一大段
-	// 思考(实测对一句 "ping" 也能烧 ~2900 token)。若只给 32,模型会一直卡在"思考阶段"
-	// 就撞到输出上限(finish=length)、被截断,连接测试虽仍算通(err=nil)但显示成
-	// "已中断/length/resume" 一团糟。给足预算让它把 OK 干净吐完(finish=stop)。
-	// EscalateMaxTokens 保持 false:不因截断而抬额重试,避免 resume 循环空烧。
-	reply, err := agentcore.Run(ctx, agentcore.Options{
-		Provider:       prov,
-		SystemPrompt:   []string{"你是连接测试。直接输出两个字符 OK 即可，不要思考、不要解释、不要别的。"},
-		PermissionMode: acperm.ModeBypass,
-		MaxTurns:       1,
-		MaxTokens:      8192,
-		NonStreaming:   !c.Stream, // 用该 profile 的真实收发模式做连接测试
-	}, "ping")
-	lat := time.Since(start)
-	if err != nil {
-		return lat, "", err
+	ctx = einomodel.WithSessionID(ctx, "conntest-"+uuid.NewString())
+	msgs := []*schema.Message{
+		schema.SystemMessage("你是连接测试。直接输出两个字符 OK 即可，不要思考、不要解释、不要别的。"),
+		schema.UserMessage("ping"),
 	}
-	// err==nil 还不够：请求通了但模型一个字都不吐的情况真实存在(思考把预算烧光、
-	// 正文被安全策略吞掉、兼容层把 content 丢了)。这种配置在会话里就是"不回话",
-	// 测试却报成功——正是本项要消除的落差。没有可见正文一律判失败。
+	opts := []model.Option{model.WithMaxTokens(8192)}
+	start := time.Now()
+	var reply string
+	if c.Stream {
+		sr, sErr := cm.Stream(ctx, msgs, opts...)
+		if sErr != nil {
+			return time.Since(start), "", sErr
+		}
+		defer sr.Close()
+		var sb strings.Builder
+		for {
+			chunk, rErr := sr.Recv()
+			if rErr == io.EOF {
+				break
+			}
+			if rErr != nil {
+				return time.Since(start), "", rErr
+			}
+			if chunk != nil {
+				sb.WriteString(chunk.Content)
+			}
+		}
+		reply = sb.String()
+	} else {
+		msg, gErr := cm.Generate(ctx, msgs, opts...)
+		if gErr != nil {
+			return time.Since(start), "", gErr
+		}
+		if msg != nil {
+			reply = msg.Content
+		}
+	}
+	lat := time.Since(start)
 	reply = strings.TrimSpace(reply)
 	if reply == "" {
 		return lat, "", fmt.Errorf("模型无回复内容（请求已通，但未返回任何文本）")

@@ -15,8 +15,8 @@ import (
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
+	einotools "github.com/Autumn-27/artex/internal/einoruntime/tools"
 	"github.com/Autumn-27/artex/traffic"
-	actool "github.com/Autumn-27/norma/tool"
 )
 
 func TestBrowserImportAuthenticatedRoute(t *testing.T) {
@@ -118,24 +118,25 @@ func TestVisionRouteBindingPathBoundaryAndSummary(t *testing.T) {
 	var raw bytes.Buffer
 	png.Encode(&raw, image.NewRGBA(image.Rect(0, 0, 4, 4)))
 	os.WriteFile(filepath.Join(dir, "screen.png"), raw.Bytes(), 0600)
-	call := func(path string) actool.Result {
+	call := func(path string) (string, bool) {
 		in, _ := json.Marshal(map[string]string{"image_path": path, "question": "fixture"})
-		r, e := s.visionTool().Call(t.Context(), in, &actool.ToolContext{WorkingDir: dir})
+		ctx := einotools.WithRunContext(t.Context(), einotools.RunContext{WorkingDir: dir})
+		out, e := s.visionTool().InvokableRun(ctx, string(in))
 		if e != nil {
 			t.Fatal(e)
 		}
-		return r
+		return out, strings.HasPrefix(out, "Error:")
 	}
-	if r := call("../screen.png"); !r.IsError || calls.Load() != 0 {
+	if _, isErr := call("../screen.png"); !isErr || calls.Load() != 0 {
 		t.Fatal("image path escaped run directory")
 	}
-	if r := call("screen.png"); r.IsError || r.Flatten() != "fixture screen summary" || calls.Load() != 1 {
-		t.Fatal(r.Flatten())
+	if out, isErr := call("screen.png"); isErr || out != "fixture screen summary" || calls.Load() != 1 {
+		t.Fatal(out)
 	}
 	if r := put(0, true); r.Code != 200 {
 		t.Fatal(r.Body.String())
 	}
-	if r := call("screen.png"); !r.IsError || calls.Load() != 1 {
+	if _, isErr := call("screen.png"); !isErr || calls.Load() != 1 {
 		t.Fatal("disabled vision still invoked provider")
 	}
 }

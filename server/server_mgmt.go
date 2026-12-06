@@ -25,8 +25,8 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/norma/llm"
-	"github.com/Autumn-27/norma/skill"
+	"github.com/Autumn-27/artex/internal/einoruntime/middleware"
+	einomodel "github.com/Autumn-27/artex/internal/einoruntime/model"
 )
 
 // validSkillName checks the agentskills.io name constraints, widened so a skill can
@@ -828,11 +828,12 @@ func (s *Server) pgResetTool(w http.ResponseWriter, r *http.Request) {
 	// orchestration/platform tools (auto agent) — default-bind to "auto".
 	autoAgents, _ := json.Marshal([]string{"auto"})
 	for _, t := range append(s.orchestrationTools(), s.platformTools()...) {
-		if t.Name() != key {
+		name, desc, sc := agent.ToolMeta(t)
+		if name != key {
 			continue
 		}
-		schema, _ := json.Marshal(t.InputSchema())
-		if err := pg.UpsertToolForce(t.Name(), t.Description(), schema, autoAgents); err != nil {
+		schema, _ := json.Marshal(sc)
+		if err := pg.UpsertToolForce(name, desc, schema, autoAgents); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
@@ -974,13 +975,11 @@ type skillFileNode struct {
 
 func (s *Server) fsListSkills(w http.ResponseWriter, r *http.Request) {
 	_ = os.MkdirAll(s.skillDir, 0o755)
-	allReg, _ := skill.LoadDir(s.skillDir)
-	metaByDir := map[string]skill.Skill{}
-	if allReg != nil {
-		for _, sk := range allReg.List() {
-			if sk.Dir != "" {
-				metaByDir[filepath.Base(sk.Dir)] = sk
-			}
+	allSkills, _ := middleware.ScanSkillDir(s.skillDir, nil)
+	metaByDir := map[string]middleware.SkillEntry{}
+	for _, sk := range allSkills {
+		if sk.Dir != "" {
+			metaByDir[filepath.Base(sk.Dir)] = sk
 		}
 	}
 	entries, err := os.ReadDir(s.skillDir)
@@ -1815,7 +1814,7 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	if p.MaxTokens < 0 {
 		p.MaxTokens = 0
 	}
-	if p.Format != "openai" || p.MaxTokensField != llm.MaxTokensFieldCompletion {
+	if p.Format != "openai" || p.MaxTokensField != einomodel.MaxTokensFieldCompletion {
 		p.MaxTokensField = ""
 	}
 	id, err := pg.SaveProfile(&p)

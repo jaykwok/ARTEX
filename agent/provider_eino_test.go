@@ -12,7 +12,6 @@ import (
 
 	einomodel "github.com/Autumn-27/artex/internal/einoruntime/model"
 	"github.com/Autumn-27/artex/llmrec"
-	"github.com/Autumn-27/norma/llm"
 	"github.com/cloudwego/eino/schema"
 )
 
@@ -52,7 +51,7 @@ func TestEinoChatModelCaptureSessionHeaderAndPromptCacheStability(t *testing.T) 
 	defer srv.Close()
 
 	cfg := Config{
-		Format:           llm.FormatAnthropic,
+		Format:           einomodel.FormatAnthropic,
 		BaseURL:          srv.URL,
 		APIKey:           "sk-test",
 		Model:            "claude-eino",

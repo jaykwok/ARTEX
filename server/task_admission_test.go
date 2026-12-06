@@ -13,6 +13,7 @@ import (
 
 	"github.com/Autumn-27/artex/agent"
 	"github.com/Autumn-27/artex/db"
+	einotool "github.com/cloudwego/eino/components/tool"
 )
 
 func newAdmissionTestServer(m *Manager, available func(*Task) bool) *Server {
@@ -787,7 +788,7 @@ func TestPauseTaskToolPersistsAndDequeuesTask(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.toolPauseTask().Call(context.Background(), input, nil); err != nil {
+	if _, err := s.toolPauseTask().(einotool.InvokableTool).InvokableRun(context.Background(), string(input)); err != nil {
 		t.Fatal(err)
 	}
 	if !task.Paused || task.Queued || task.QueueMode != "bootstrap" || !s.engine.IsPaused(task.ID) {
@@ -820,7 +821,7 @@ func TestPauseTaskToolUsesOrchestratorCancellationCause(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.toolPauseTask().Call(context.Background(), input, nil); err != nil {
+	if _, err := s.toolPauseTask().(einotool.InvokableTool).InvokableRun(context.Background(), string(input)); err != nil {
 		t.Fatal(err)
 	}
 	if code, _, _, ok := agent.AbortReason(execCtx); !ok || code != "paused_by_orchestrator" {

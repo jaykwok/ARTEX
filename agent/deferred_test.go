@@ -1,16 +1,13 @@
 package agent
 
 import (
-	"encoding/json"
 	"strings"
 	"testing"
 
-	"github.com/Autumn-27/norma/llm"
-	actool "github.com/Autumn-27/norma/tool"
+	"github.com/cloudwego/eino/schema"
 )
 
 func TestDeferredSystem_NoGlobal(t *testing.T) {
-	// No global MCP names → plain single-segment system, no cache boundary.
 	sys, boundary := deferredSystem("SYS", DeferredInfo{})
 	if len(sys) != 1 || sys[0] != "SYS" || boundary != 0 {
 		t.Fatalf("expected [SYS],0 — got %v,%d", sys, boundary)
@@ -19,7 +16,6 @@ func TestDeferredSystem_NoGlobal(t *testing.T) {
 
 func TestDeferredSystem_WithGlobal(t *testing.T) {
 	def := DeferredInfo{
-		Deferred:    []string{"mcp__browser__navigate", "mcp__browser__click"},
 		GlobalNames: []string{"mcp__browser__navigate", "mcp__browser__click"},
 	}
 	sys, boundary := deferredSystem("SYS", def)
@@ -36,10 +32,8 @@ func TestDeferredSystem_WithGlobal(t *testing.T) {
 }
 
 func TestDeferredSystem_GatedNotInBlock(t *testing.T) {
-	// A skill-gated server's tools are deferred but NOT in the global block.
 	def := DeferredInfo{
-		Deferred:    []string{"mcp__browser__navigate", "mcp__secret__do"},
-		GlobalNames: []string{"mcp__browser__navigate"}, // secret gated → excluded
+		GlobalNames: []string{"mcp__browser__navigate"},
 	}
 	sys, _ := deferredSystem("SYS", def)
 	if strings.Contains(sys[1], "mcp__secret__do") {
@@ -51,13 +45,16 @@ func TestDeferredSystem_GatedNotInBlock(t *testing.T) {
 }
 
 func TestSeedUnlockFromHistory(t *testing.T) {
-	skillCall := func(name string) llm.ContentBlock {
-		return llm.ContentBlock{Type: llm.BlockToolUse, Name: "Skill", Input: json.RawMessage(`{"name":"` + name + `"}`)}
+	skillCall := func(name string) schema.ToolCall {
+		return schema.ToolCall{
+			ID:       "tc-" + name,
+			Function: schema.FunctionCall{Name: "skill", Arguments: `{"name":"` + name + `"}`},
+		}
 	}
-	msgs := []llm.Message{
-		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{skillCall("browsing")}},
-		{Role: llm.RoleAssistant, Content: []llm.ContentBlock{
-			{Type: llm.BlockToolUse, Name: "Bash", Input: json.RawMessage(`{}`)}, // ignored
+	msgs := []*schema.Message{
+		{Role: schema.Assistant, ToolCalls: []schema.ToolCall{skillCall("browsing")}},
+		{Role: schema.Assistant, ToolCalls: []schema.ToolCall{
+			{ID: "tc-bash", Function: schema.FunctionCall{Name: "Bash", Arguments: `{}`}},
 			skillCall("recon"),
 		}},
 	}
@@ -66,24 +63,5 @@ func TestSeedUnlockFromHistory(t *testing.T) {
 	if strings.Join(got, ",") != "browsing,recon" {
 		t.Fatalf("unlocked=%v want [browsing recon]", got)
 	}
-	seedUnlockFromHistory(msgs, nil) // nil → no-op, no panic
-}
-
-// TestUnlockGatingFlow mirrors what OnInvoke / seedUnlockFromHistory do: a gated
-// tool starts locked and becomes callable only after its skill unlocks it.
-func TestUnlockGatingFlow(t *testing.T) {
-	serverTools := map[string][]string{"secret": {"mcp__secret__do"}}
-	unlock := actool.NewUnlockSet("mcp__browser__navigate") // global only
-	unlockSkill := func(name string) {
-		if name == "unlock-secret" {
-			unlock.Add(serverTools["secret"]...)
-		}
-	}
-	if unlock.Has("mcp__secret__do") {
-		t.Fatal("gated tool should start locked")
-	}
-	unlockSkill("unlock-secret")
-	if !unlock.Has("mcp__secret__do") {
-		t.Fatal("gated tool should be unlocked after skill load")
-	}
+	seedUnlockFromHistory(msgs, nil)
 }

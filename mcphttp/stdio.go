@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -13,6 +12,7 @@ import (
 	"sync"
 
 	einomodel "github.com/Autumn-27/artex/internal/einoruntime/model"
+	"github.com/Autumn-27/artex/internal/tooloutput"
 	einotool "github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
 )
@@ -187,8 +187,8 @@ func (c *StdioClient) Close() error {
 	return nil
 }
 
-// EinoTools lists tools from the stdio MCP server as native Eino InvokableTools.
-func (c *StdioClient) EinoTools(ctx context.Context) ([]einotool.InvokableTool, error) {
+// Tools lists tools from the stdio MCP server as native Eino InvokableTools.
+func (c *StdioClient) Tools(ctx context.Context) ([]einotool.InvokableTool, error) {
 	raw, err := c.call(ctx, "tools/list", map[string]any{})
 	if err != nil {
 		return nil, err
@@ -217,7 +217,7 @@ func (c *StdioClient) EinoTools(ctx context.Context) ([]einotool.InvokableTool, 
 				var args any = map[string]any{}
 				if strings.TrimSpace(argsJSON) != "" {
 					if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
-						return "", err
+						return "Error: " + err.Error(), nil
 					}
 				}
 				resRaw, err := c.call(ctx, "tools/call", map[string]any{
@@ -225,9 +225,9 @@ func (c *StdioClient) EinoTools(ctx context.Context) ([]einotool.InvokableTool, 
 					"arguments": args,
 				})
 				if err != nil {
-					return "", err
+					return tooloutput.Capture(ctx, "Error: "+err.Error()), nil
 				}
-				return flattenMCPCallResult(resRaw)
+				return tooloutput.Capture(ctx, flattenMCPCallResult(resRaw)), nil
 			},
 		})
 	}
@@ -249,7 +249,7 @@ func (t *einoMCPTool) InvokableRun(ctx context.Context, argumentsInJSON string, 
 	return t.invoke(ctx, argumentsInJSON)
 }
 
-func flattenMCPCallResult(raw json.RawMessage) (string, error) {
+func flattenMCPCallResult(raw json.RawMessage) string {
 	var parsed struct {
 		IsError bool `json:"isError"`
 		Content []struct {
@@ -258,7 +258,7 @@ func flattenMCPCallResult(raw json.RawMessage) (string, error) {
 		} `json:"content"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return string(raw), nil
+		return string(raw)
 	}
 	var parts []string
 	for _, c := range parsed.Content {
@@ -270,8 +270,8 @@ func flattenMCPCallResult(raw json.RawMessage) (string, error) {
 	if out == "" {
 		out = "(no output)"
 	}
-	if parsed.IsError {
-		return "", errors.New(out)
+	if parsed.IsError && !strings.HasPrefix(out, "Error:") {
+		return "Error: " + out
 	}
-	return out, nil
+	return out
 }

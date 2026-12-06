@@ -10,12 +10,10 @@ import (
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/guard"
 	"github.com/Autumn-27/artex/intercept"
-	"github.com/Autumn-27/norma/llm"
-	"github.com/Autumn-27/norma/tool"
+	einotools "github.com/Autumn-27/artex/internal/einoruntime/tools"
+	"github.com/cloudwego/eino/schema"
 )
 
-// Real PostgreSQL + SDK hooks: Worker reviews receive the current call only.
-// Intent summaries, inherited background and prior execution are excluded.
 func TestWorkerReviewContextAcrossToolCalls(t *testing.T) {
 	dsn, _, err := db.DSN()
 	if err != nil {
@@ -60,28 +58,30 @@ func TestWorkerReviewContextAcrossToolCalls(t *testing.T) {
 		return intercept.Decision{Action: action, Message: "probe policy"}, nil
 	})
 	turn, executions := 0, 0
-	provider := captureUsageProvider{stream: func(_ context.Context, yield func(llm.StreamEvent, error) bool) {
+	cm := captureUsageChatModel{stream: func(_ context.Context, sw *schema.StreamWriter[*schema.Message]) {
 		turn++
-		events := []llm.StreamEvent{{Type: llm.SETextDelta, Text: "done"}, {Type: llm.SEMessageDelta, StopReason: "end_turn"}}
 		if turn <= 2 {
-			events = []llm.StreamEvent{
-				{Type: llm.SEToolUseStart, ToolID: fmt.Sprintf("call-%d", turn), ToolName: probeName},
-				{Type: llm.SEToolInputJSON, Text: fmt.Sprintf(`{"step":%d}`, turn)},
-				{Type: llm.SEMessageDelta, StopReason: "tool_use"},
-			}
+			sw.Send(&schema.Message{
+				Role: schema.Assistant,
+				ToolCalls: []schema.ToolCall{{
+					ID:       fmt.Sprintf("call-%d", turn),
+					Type:     "function",
+					Function: schema.FunctionCall{Name: probeName, Arguments: fmt.Sprintf(`{"step":%d}`, turn)},
+				}},
+				ResponseMeta: &schema.ResponseMeta{FinishReason: "tool_use"},
+			}, nil)
+			return
 		}
-		for _, event := range events {
-			if !yield(event, nil) {
-				return
-			}
-		}
+		sw.Send(&schema.Message{
+			Role:         schema.Assistant,
+			Content:      "done",
+			ResponseMeta: &schema.ResponseMeta{FinishReason: "end_turn"},
+		}, nil)
 	}}
-	probe := tool.Build(tool.Spec{Name: probeName, Schema: map[string]any{"type": "object"},
-		Run: func(context.Context, json.RawMessage, *tool.ToolContext) (tool.Result, error) {
-			executions++
-			_, err := ts.AddConstraint("deny", "禁止后续清理", "human")
-			return tool.Text("Created a new fixture; no existing file overwritten."), err
-		},
+	probe := einotools.NewFuncTool(probeName, "probe", map[string]any{"type": "object"}, false, false, func(context.Context, string) (string, error) {
+		executions++
+		_, err := ts.AddConstraint("deny", "禁止后续清理", "human")
+		return "Created a new fixture; no existing file overwritten.", err
 	})
 	workDir := t.TempDir()
 	ctx := intercept.WithTaskContext(t.Context(), taskID, "test-agent", nil)
@@ -92,8 +92,8 @@ func TestWorkerReviewContextAcrossToolCalls(t *testing.T) {
 		t.Fatal(err)
 	}
 	rawIntent, _ := json.Marshal(intentPayload)
-	worker := NewWorker(provider, "test-model", workDir, nil, 0, 3, probe)
-	_, _, err = worker.Execute(ctx, "test-agent", expID, nil, ts, &db.Node{ID: intentID, Payload: rawIntent}, guard.NewWithInterceptor(ic).Hooks(), nil, nil, nil)
+	worker := NewWorker(cm, "test-model", workDir, nil, 0, 3, probe)
+	_, _, err = worker.Execute(ctx, "test-agent", expID, nil, ts, &db.Node{ID: intentID, Payload: rawIntent}, guard.NewWithInterceptor(ic), nil, nil, nil)
 	runDir := ensureRunDir(workDir, expID, intentID)
 	if err != nil {
 		t.Fatal(err)
@@ -155,5 +155,4 @@ func TestWorkerReviewContextAcrossToolCalls(t *testing.T) {
 			t.Fatal("denial recorded an execution")
 		}
 	}
-
 }

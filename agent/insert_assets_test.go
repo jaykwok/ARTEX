@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/Autumn-27/artex/db"
+	einotool "github.com/cloudwego/eino/components/tool"
 )
 
 // testDB opens a DB connection, skipping if PG is unavailable.
@@ -27,12 +28,11 @@ func testDB(t *testing.T) *db.DB {
 func callInsertAssets(t *testing.T, ts *ToolSet, payload any) map[string]any {
 	t.Helper()
 	raw, _ := json.Marshal(payload)
-	tool := ts.insertAssets()
-	res, err := tool.Call(context.Background(), raw, nil)
+	tool := ts.insertAssets().(einotool.InvokableTool)
+	text, err := tool.InvokableRun(context.Background(), string(raw))
 	if err != nil {
 		t.Fatalf("insertAssets Call error: %v", err)
 	}
-	text := res.Flatten()
 	var out map[string]any
 	if err := json.Unmarshal([]byte(text), &out); err != nil {
 		t.Fatalf("unmarshal result: %v\nraw: %s", err, text)

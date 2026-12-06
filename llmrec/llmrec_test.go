@@ -2,30 +2,43 @@ package llmrec
 
 import (
 	"context"
-	"iter"
+	"errors"
+	"io"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/norma/llm"
-	"github.com/Autumn-27/norma/transcript"
+	einomodel "github.com/Autumn-27/artex/internal/einoruntime/model"
+	"github.com/cloudwego/eino/components/model"
+	"github.com/cloudwego/eino/schema"
 	"github.com/google/uuid"
 )
 
-type completeProvider struct{}
+type completeChatModel struct{}
 
-func (completeProvider) Stream(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
-	return func(func(llm.StreamEvent, error) bool) {}
+var _ model.ToolCallingChatModel = (*completeChatModel)(nil)
+
+func (completeChatModel) WithTools([]*schema.ToolInfo) (model.ToolCallingChatModel, error) {
+	return completeChatModel{}, nil
 }
 
-func (completeProvider) Complete(context.Context, llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
-	return llm.Message{
-		Role: llm.RoleAssistant,
-		Content: []llm.ContentBlock{
-			{Type: llm.BlockThinking, Thinking: "reasoning"},
-			llm.TextBlock("answer"),
+func (completeChatModel) Stream(context.Context, []*schema.Message, ...model.Option) (*schema.StreamReader[*schema.Message], error) {
+	sr, sw := schema.Pipe[*schema.Message](1)
+	sw.Close()
+	return sr, nil
+}
+
+func (completeChatModel) Generate(context.Context, []*schema.Message, ...model.Option) (*schema.Message, error) {
+	return &schema.Message{
+		Role:             schema.Assistant,
+		Content:          "answer",
+		ReasoningContent: "reasoning",
+		ResponseMeta: &schema.ResponseMeta{
+			FinishReason: "stop",
+			Usage:        &schema.TokenUsage{PromptTokens: 7, CompletionTokens: 3},
 		},
-	}, "stop", llm.Usage{InputTokens: 7, OutputTokens: 3}, nil
+	}, nil
 }
 
 func TestTaskIDContextUsesExplicitRegistryID(t *testing.T) {
@@ -52,34 +65,47 @@ func TestParseSessionFallbackIsExplorationScoped(t *testing.T) {
 }
 
 func TestCompleteForwardsAtomicResponse(t *testing.T) {
-	recorder := Wrap(completeProvider{}, nil, "model", "profile", "", "", func() bool { return false })
-	msg, stopReason, usage, err := recorder.Complete(context.Background(), llm.CompletionRequest{})
+	recorder := Wrap(completeChatModel{}, nil, "model", "profile", "", "", func() bool { return false })
+	msg, err := recorder.Generate(context.Background(), nil)
 	if err != nil {
-		t.Fatalf("Complete() error: %v", err)
+		t.Fatalf("Generate() error: %v", err)
 	}
-	if got := msg.Text(); got != "answer" {
-		t.Fatalf("Complete() text=%q want answer", got)
+	if msg.Content != "answer" {
+		t.Fatalf("Generate() text=%q want answer", msg.Content)
 	}
-	if stopReason != "stop" {
-		t.Fatalf("Complete() stop reason=%q want stop", stopReason)
+	if msg.ResponseMeta.FinishReason != "stop" {
+		t.Fatalf("Generate() stop reason=%q want stop", msg.ResponseMeta.FinishReason)
 	}
-	if usage.InputTokens != 7 || usage.OutputTokens != 3 {
-		t.Fatalf("Complete() usage=%+v", usage)
+	if msg.ResponseMeta.Usage.PromptTokens != 7 || msg.ResponseMeta.Usage.CompletionTokens != 3 {
+		t.Fatalf("Generate() usage=%+v", msg.ResponseMeta.Usage)
 	}
 }
 
-type meteredStreamProvider struct{ completeProvider }
+type meteredStreamChatModel struct{ completeChatModel }
 
-func (meteredStreamProvider) Stream(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
-	return func(yield func(llm.StreamEvent, error) bool) {
-		if !yield(llm.StreamEvent{Type: llm.SEMessageStart, Usage: llm.Usage{InputTokens: 23}}, nil) {
+func (meteredStreamChatModel) Stream(context.Context, []*schema.Message, ...model.Option) (*schema.StreamReader[*schema.Message], error) {
+	sr, sw := schema.Pipe[*schema.Message](4)
+	go func() {
+		defer sw.Close()
+		if sw.Send(&schema.Message{
+			Role:         schema.Assistant,
+			ResponseMeta: &schema.ResponseMeta{Usage: &schema.TokenUsage{PromptTokens: 23}},
+		}, nil) {
 			return
 		}
-		if !yield(llm.StreamEvent{Type: llm.SEMessageDelta, Usage: llm.Usage{OutputTokens: 5}}, nil) {
+		if sw.Send(&schema.Message{
+			Role:         schema.Assistant,
+			Content:      "ok",
+			ResponseMeta: &schema.ResponseMeta{Usage: &schema.TokenUsage{PromptTokens: 23, CompletionTokens: 5}},
+		}, nil) {
 			return
 		}
-		yield(llm.StreamEvent{Type: llm.SEMessageStop}, nil)
-	}
+		sw.Send(&schema.Message{
+			Role:         schema.Assistant,
+			ResponseMeta: &schema.ResponseMeta{FinishReason: "stop"},
+		}, nil)
+	}()
+	return sr, nil
 }
 
 func TestSideUsageRecordedOnceOnConsumerCancellation(t *testing.T) {
@@ -94,22 +120,40 @@ func TestSideUsageRecordedOnceOnConsumerCancellation(t *testing.T) {
 	}
 	for _, early := range []bool{false, true} {
 		profile := "btw-metering-" + uuid.NewString()
-		ctx, cancel := context.WithCancel(transcript.WithSessionID(t.Context(), "exp0-btw-test"))
-		recorder := Wrap(meteredStreamProvider{}, pg, "fixture", profile, "", "", func() bool { return false })
-		for event, err := range recorder.Stream(ctx, llm.CompletionRequest{}) {
-			if err != nil {
-				t.Fatal(err)
+		ctx, cancel := context.WithCancel(einomodel.WithSessionID(t.Context(), "exp0-btw-test"))
+		recorder := Wrap(meteredStreamChatModel{}, pg, "fixture", profile, "", "", func() bool { return false })
+		sr, err := recorder.Stream(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for {
+			chunk, rErr := sr.Recv()
+			if errors.Is(rErr, io.EOF) {
+				break
 			}
-			if early && event.Type == llm.SEMessageDelta {
+			if rErr != nil {
+				t.Fatal(rErr)
+			}
+			if early && chunk != nil && chunk.Content == "ok" {
 				cancel()
-				break // Consumer exits before the provider can return a cancellation event.
+				break
 			}
 		}
+		sr.Close()
 		cancel()
+
+		// Wait briefly for recorder's pipe goroutine to finish persisting the row.
 		var count, input, output int
 		var worker, status string
-		err = pg.QueryRow(`SELECT count(*),max(input_tokens),max(output_tokens),max(worker),max(status)
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			err = pg.QueryRow(`SELECT count(*),coalesce(max(input_tokens),0),coalesce(max(output_tokens),0),coalesce(max(worker),''),coalesce(max(status),'')
 FROM llm_usage WHERE profile_name=$1`, profile).Scan(&count, &input, &output, &worker, &status)
+			if err == nil && count >= 1 {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 		_, _ = pg.Exec(`DELETE FROM llm_usage WHERE profile_name=$1`, profile)
 		if err != nil {
 			t.Fatal(err)
