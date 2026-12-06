@@ -75,6 +75,12 @@ WHERE relation.source_task_id=$1 LIMIT 1`, taskID).Scan(&dependent)
 	if _, err := tx.Exec(`DELETE FROM side_question_sessions WHERE task_id=$1`, taskID); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`DELETE FROM eino_checkpoints WHERE task_id=$1 OR exploration_id=$2`, taskID, expID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM eino_sessions WHERE task_id=$1 OR exploration_id=$2`, taskID, expID); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`DELETE FROM findings WHERE task_id=$1`, taskID); err != nil {
 		return err
 	}
@@ -264,7 +270,7 @@ WHERE archive.id=$1 `, archiveID).Scan(&taskID, &expID, &state); err != nil {
 	} else {
 		warnings = append(warnings, warning...)
 	}
-	for _, table := range []string{"side_question_sessions", "side_question_requests"} {
+	for _, table := range []string{"side_question_sessions", "side_question_requests", "eino_sessions"} {
 		if err := insertArchiveRows(tx, table, remappedTables[table]); err != nil {
 			return nil, fmt.Errorf("restore %s: %w", table, err)
 		}
@@ -394,7 +400,7 @@ func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 		"exploration_nodes": true, "exploration_edges": true, "exploration_anchors": true,
 		"task_constraints": true, "activity": true, "task_asset_links": true, "findings": true,
 		"llm_records": true, "llm_usage": true, "skill_usage": true, "tool_usage": true,
-		"side_question_sessions": true, "side_question_requests": true,
+		"side_question_sessions": true, "side_question_requests": true, "eino_sessions": true,
 	}
 	if !allowed[table] {
 		return fmt.Errorf("archive restore table %q is not allowed", table)
@@ -655,6 +661,21 @@ func restoreInterceptRows(tx *sql.Tx, raw json.RawMessage) error {
 				source = "model"
 			}
 			row["decision_source"] = source
+		}
+		if _, ok := row["checkpoint_id"]; !ok || row["checkpoint_id"] == nil {
+			row["checkpoint_id"] = ""
+		}
+		if _, ok := row["interrupt_id"]; !ok || row["interrupt_id"] == nil {
+			row["interrupt_id"] = ""
+		}
+		if _, ok := row["runner_kind"]; !ok || row["runner_kind"] == nil {
+			row["runner_kind"] = ""
+		}
+		if _, ok := row["runner_ref"]; !ok || row["runner_ref"] == nil {
+			row["runner_ref"] = ""
+		}
+		if ta, _ := row["timeout_action"].(string); ta == "" {
+			row["timeout_action"] = "deny"
 		}
 		if status, _ := row["status"].(string); status == "pending" {
 			row["status"] = "timeout"

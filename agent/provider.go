@@ -20,12 +20,14 @@ import (
 	"strings"
 	"time"
 
+	einomodel "github.com/Autumn-27/artex/internal/einoruntime/model"
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/compaction"
 	"github.com/Autumn-27/norma/llm"
 	acperm "github.com/Autumn-27/norma/permission"
 	"github.com/Autumn-27/norma/transcript"
+	"github.com/cloudwego/eino/components/model"
 )
 
 // Config describes the LLM backend resolved from the environment.
@@ -283,6 +285,36 @@ func (c Config) NewProvider() (llm.Provider, error) {
 	return llm.NewProvider(lc)
 }
 
+// NewChatModel builds ARTEX's pure-Go Eino model.ToolCallingChatModel using the
+// same quotaAwareTransport (429->402 failover, SessionHeaderKey, llmrec raw
+// capture) and gateway compatibility knobs as NewProvider.
+func (c Config) NewChatModel() (model.ToolCallingChatModel, error) {
+	client, err := quotaAwareHTTPClient(c.Proxy, c.SessionHeaderKey)
+	if err != nil {
+		return nil, err
+	}
+	mc := einomodel.Config{
+		Format:                einomodel.Format(c.Format),
+		BaseURL:               c.BaseURL,
+		APIKey:                c.APIKey,
+		Model:                 c.Model,
+		HTTPClient:            client,
+		ThinkingType:          c.ThinkingType,
+		ReasoningEffort:       c.ReasoningEffort,
+		MaxTokensField:        c.MaxTokensField,
+		MaxTokens:             c.MaxTokens,
+		NonStreaming:          !c.Stream,
+		MaxRetries:            c.Retry.ConnectAttempts,
+		RetryInterval:         c.Retry.ConnectInterval,
+		EmptyResponseRetries:  c.Retry.EmptyAttempts,
+		EmptyResponseInterval: c.Retry.EmptyInterval,
+	}
+	if c.RatePerSecond > 0 || c.RatePerMinute > 0 {
+		mc.RateLimit = &einomodel.RateLimit{PerSecond: c.RatePerSecond, PerMinute: c.RatePerMinute}
+	}
+	return einomodel.NewChatModel(mc)
+}
+
 // IsQuotaExhaustedMessage deliberately recognizes only explicit balance,
 // billing, credit, or quota-exhaustion signals. Generic 429/rate-limit text,
 // authentication failures, network errors, and server failures are excluded.
@@ -341,7 +373,11 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	// Stable across a session's turns and distinct across sessions — exactly what
 	// a session-keyed prompt cache wants. Skipped when no session id is present.
 	if t.sessionHeaderKey != "" {
-		if sid := transcript.SessionIDFrom(req.Context()); sid != "" {
+		sid := einomodel.SessionIDFrom(req.Context())
+		if sid == "" {
+			sid = transcript.SessionIDFrom(req.Context())
+		}
+		if sid != "" {
 			req.Header.Set(t.sessionHeaderKey, sid)
 		}
 	}

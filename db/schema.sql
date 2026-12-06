@@ -372,7 +372,7 @@ CREATE TABLE IF NOT EXISTS agents (
     trigger_max_parallel INTEGER NOT NULL DEFAULT 5,
     created_at        DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now') || '000000+00:00'),
     updated_at        DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now') || '000000+00:00'),
-    CONSTRAINT agents_role_ck CHECK (role IN ('goals','main','planner','worker','assistant'))
+    CONSTRAINT agents_role_ck CHECK (role IN ('goals','main','planner','worker','assistant','subagent'))
 );
 
 CREATE TABLE IF NOT EXISTS agent_prompts (
@@ -496,6 +496,7 @@ CREATE TABLE IF NOT EXISTS conversation_activities (
     is_error           BOOLEAN NOT NULL DEFAULT false,
     summary            TEXT,
     detail             TEXT,
+    metadata JSON CHECK (json_valid(metadata)) NOT NULL DEFAULT '{}',
     input_tokens       INTEGER,
     output_tokens      INTEGER,
     cache_read_tokens  INTEGER,
@@ -561,9 +562,50 @@ CREATE TABLE IF NOT EXISTS intercept_pending (
                         CHECK (status IN ('pending', 'allowed', 'denied', 'timeout')),
 
     reason          TEXT NOT NULL DEFAULT '',
+    checkpoint_id   TEXT NOT NULL DEFAULT '',
+    interrupt_id    TEXT NOT NULL DEFAULT '',
+    runner_kind     TEXT NOT NULL DEFAULT '',
+    runner_ref      TEXT NOT NULL DEFAULT '',
+    timeout_action  TEXT NOT NULL DEFAULT 'deny',
+    expires_at      DATETIME,
     decided_at      DATETIME,
     created_at      DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now') || '000000+00:00')
 );
+
+CREATE TABLE IF NOT EXISTS eino_checkpoints (
+    id              TEXT PRIMARY KEY,
+    task_id         INTEGER REFERENCES tasks(id) ON DELETE CASCADE,
+    exploration_id  INTEGER REFERENCES explorations(id) ON DELETE CASCADE,
+    conversation_id INTEGER REFERENCES conversations(id) ON DELETE CASCADE,
+    runner_kind     TEXT NOT NULL DEFAULT '',
+    runner_ref      TEXT NOT NULL DEFAULT '',
+    data            BLOB NOT NULL,
+    updated_at      DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now') || '000000+00:00'),
+    CONSTRAINT eino_checkpoints_owner_ck CHECK (
+        (task_id IS NOT NULL AND exploration_id IS NOT NULL AND conversation_id IS NULL)
+        OR
+        (task_id IS NULL AND exploration_id IS NULL AND conversation_id IS NOT NULL)
+    )
+);
+CREATE INDEX IF NOT EXISTS idx_eino_checkpoints_task ON eino_checkpoints(task_id, exploration_id);
+CREATE INDEX IF NOT EXISTS idx_eino_checkpoints_conv ON eino_checkpoints(conversation_id);
+CREATE INDEX IF NOT EXISTS idx_eino_checkpoints_kind ON eino_checkpoints(runner_kind, updated_at);
+
+CREATE TABLE IF NOT EXISTS eino_sessions (
+    session_id      TEXT PRIMARY KEY,
+    task_id         INTEGER REFERENCES tasks(id) ON DELETE CASCADE,
+    exploration_id  INTEGER REFERENCES explorations(id) ON DELETE CASCADE,
+    conversation_id INTEGER REFERENCES conversations(id) ON DELETE CASCADE,
+    messages        JSON NOT NULL DEFAULT '[]' CHECK (json_valid(messages)),
+    updated_at      DATETIME NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f','now') || '000000+00:00'),
+    CONSTRAINT eino_sessions_owner_ck CHECK (
+        (task_id IS NOT NULL AND exploration_id IS NOT NULL AND conversation_id IS NULL)
+        OR
+        (task_id IS NULL AND exploration_id IS NULL AND conversation_id IS NOT NULL)
+    )
+);
+CREATE INDEX IF NOT EXISTS idx_eino_sessions_task ON eino_sessions(task_id, exploration_id);
+CREATE INDEX IF NOT EXISTS idx_eino_sessions_conv ON eino_sessions(conversation_id);
 
 CREATE TABLE IF NOT EXISTS findings (
     report_evidence_version INTEGER NOT NULL DEFAULT 0,

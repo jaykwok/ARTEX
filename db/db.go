@@ -79,26 +79,53 @@ func Open(path string) (*DB, error) {
 }
 
 func (d *DB) initialize() error {
-	tx, err := d.BeginTx(context.Background(), nil)
+	ctx := context.Background()
+	conn, err := d.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	var version int
+	if err = conn.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return err
+	}
+	const currentSchemaVersion = 2
+	if version > currentSchemaVersion {
+		return fmt.Errorf("SQLite schema version %d is newer than this application", version)
+	}
+	// PRAGMA foreign_keys only takes effect outside a transaction. Disable it
+	// temporarily when migrating v1 -> v2 so rebuilding agents never triggers
+	// ON DELETE CASCADE on agent_prompts / visibility tables.
+	if version == 1 {
+		if _, err = conn.ExecContext(ctx, "PRAGMA foreign_keys = OFF"); err != nil {
+			return err
+		}
+		defer func() { _, _ = conn.ExecContext(ctx, "PRAGMA foreign_keys = ON") }()
+	}
+	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	var version int
-	if err = tx.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
-		return err
-	}
-	if version > 1 {
-		return fmt.Errorf("SQLite schema version %d is newer than this application", version)
+	if version == 1 {
+		if err = migrateV1ToV2(tx); err != nil {
+			return fmt.Errorf("migrate SQLite v1->v2: %w", err)
+		}
 	}
 	if _, err = tx.Exec(schemaSQL + llmRecordsSchema + llmUsageSchema); err != nil {
 		return fmt.Errorf("apply SQLite schema: %w", err)
 	}
-	if _, err = tx.Exec("PRAGMA user_version=1"); err != nil {
+	if _, err = tx.Exec("PRAGMA user_version=2"); err != nil {
 		return err
 	}
 	if err = tx.Commit(); err != nil {
 		return err
+	}
+	if version == 1 {
+		if _, err = conn.ExecContext(ctx, "PRAGMA foreign_keys = ON"); err != nil {
+			return err
+		}
 	}
 	return d.seedBuiltins()
 }

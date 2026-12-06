@@ -622,6 +622,14 @@ DELETE FROM assets WHERE id IN (SELECT id FROM deletable)`, id, expID)
 		}
 		result.LLMRecordsDeleted, _ = res.RowsAffected()
 	}
+	// Clean up Eino checkpoints and sessions owned by this task in the same transaction
+	// (defense-in-depth alongside ON DELETE CASCADE).
+	if _, err := tx.Exec(`DELETE FROM eino_checkpoints WHERE task_id=$1 OR exploration_id=$2`, id, expID); err != nil {
+		return result, err
+	}
+	if _, err := tx.Exec(`DELETE FROM eino_sessions WHERE task_id=$1 OR exploration_id=$2`, id, expID); err != nil {
+		return result, err
+	}
 	// llm_usage (the token metering ledger) is intentionally NOT deleted with the
 	// task — it is kept as historical accounting even after the task is gone.
 	if _, err := tx.Exec(`DELETE FROM tasks WHERE id=$1`, id); err != nil {
