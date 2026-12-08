@@ -23,6 +23,7 @@ import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { ApprovalDetail } from "@/components/approval-records";
 import type { Activity, InterceptPending } from "@/lib/types";
+import { partitionSubagentHistory, type SubagentHistory } from "@/lib/subagent-history";
 
 // ---- per-agent lane color (planner + work#1/#2/#3 …) ---------------------------
 const workerColors = [
@@ -672,10 +673,26 @@ function AnswerBlock({ step, getDetail }: { step: Activity; getDetail: (seq: num
   );
 }
 
-// ExecView renders an agent execution replay (planner / worker / main agent) in
-// the compact, grouped, expand-to-detail format — thinking, tool calls/results,
-// and (for the main agent) the human turns. Worker lane chips show only when the
-// view actually mixes agents.
+function SubagentCard({ run, focusedSeq, children }: {
+  run: SubagentHistory;
+  focusedSeq?: number;
+  children: React.ReactNode;
+}) {
+  const target = run.steps.find((s) => s.seq === focusedSeq)?.seq;
+  const [open, setOpen] = React.useState(target !== undefined);
+  React.useEffect(() => { if (target !== undefined) setOpen(true); }, [target]);
+  return (
+    <Collapsible open={open} onOpenChange={setOpen} className="mb-1 ml-4 border-l pl-2">
+      <CollapsibleTrigger className="flex items-center gap-2 text-xs text-muted-foreground">
+        {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+        子代理 · {run.role}{run.workflowStep && ` · ${run.workflowStep}`} · {run.steps.length} 条记录
+        {run.steps.some((s) => s.is_error) && <span className="text-destructive">含错误</span>}
+      </CollapsibleTrigger>
+      <CollapsibleContent>{children}</CollapsibleContent>
+    </Collapsible>
+  );
+}
+
 function ExecView({
   activity,
   taskId,
@@ -696,33 +713,47 @@ function ExecView({
     (seq: number) => (fetchDetail ? fetchDetail(seq) : api.activityDetail(seq, taskId).then((r) => r.detail ?? "")),
     [fetchDetail, taskId],
   );
+  const { top, children } = React.useMemo(() => partitionSubagentHistory(activity), [activity]);
+  const renderGroup = (g: Group) => (
+    g.type === "round" ? (
+      <div key={"r" + g.key} className="my-2 flex items-center gap-2 text-[10px] font-medium text-muted-foreground">
+        <span className="h-px flex-1 bg-border" />
+        {g.label}
+        <span className="h-px flex-1 bg-border" />
+      </div>
+    ) : g.type === "user" ? (
+      <UserRow key={"u" + g.key} step={g.step} intent={g.intent} getDetail={getDetail} />
+    ) : g.type === "answer" ? (
+      <AnswerBlock key={"a" + g.key} step={g.step} getDetail={getDetail} />
+    ) : g.type === "tool" ? (
+      <ToolBlock
+        key={"t" + g.key}
+        group={g}
+        getDetail={getDetail}
+        showWorker={showWorker}
+        focused={focusedSeq != null && g.use?.seq === focusedSeq}
+      />
+    ) : g.type === "intercept" ? (
+      <InterceptCard key={"ic" + g.key} step={g.step} getDetail={getDetail} />
+    ) : (
+      <MessageBlock key={"m" + g.key} group={g} getDetail={getDetail} showWorker={showWorker} />
+    )
+  );
   return (
     <div className="flex flex-col">
-      {groupSteps(activity, !!chat).map((g) =>
-        g.type === "round" ? (
-          <div key={"r" + g.key} className="my-2 flex items-center gap-2 text-[10px] font-medium text-muted-foreground">
-            <span className="h-px flex-1 bg-border" />
-            {g.label}
-            <span className="h-px flex-1 bg-border" />
-          </div>
-        ) : g.type === "user" ? (
-          <UserRow key={"u" + g.key} step={g.step} intent={g.intent} getDetail={getDetail} />
-        ) : g.type === "answer" ? (
-          <AnswerBlock key={"a" + g.key} step={g.step} getDetail={getDetail} />
-        ) : g.type === "tool" ? (
-          <ToolBlock
-            key={"t" + g.key}
-            group={g}
-            getDetail={getDetail}
-            showWorker={showWorker}
-            focused={focusedSeq != null && g.use?.seq === focusedSeq}
-          />
-        ) : g.type === "intercept" ? (
-          <InterceptCard key={"ic" + g.key} step={g.step} getDetail={getDetail} />
-        ) : (
-          <MessageBlock key={"m" + g.key} group={g} getDetail={getDetail} showWorker={showWorker} />
-        ),
-      )}
+      {groupSteps(top, !!chat).map((g) => {
+        const runs = g.type === "tool" && g.use ? children.get(g.use) : undefined;
+        return (
+          <React.Fragment key={g.key}>
+            {renderGroup(g)}
+            {runs && Array.from(runs.values(), (run) => (
+              <SubagentCard key={run.id} run={run} focusedSeq={focusedSeq}>
+                {groupSteps(run.steps, !!chat).map(renderGroup)}
+              </SubagentCard>
+            ))}
+          </React.Fragment>
+        );
+      })}
     </div>
   );
 }

@@ -650,6 +650,12 @@ export interface Activity {
   detail?: string;
   metadata?: {
     llm_transition?: LLMTransition;
+    subagent?: {
+      parent_tool_use_id: string;
+      id: string;
+      role: string;
+      workflow_step?: string;
+    };
   };
   source_task_id?: string;
   inherited?: boolean;
