@@ -7,7 +7,7 @@
 #    架构放在构建上下文的 dist/<TARGETARCH>/artex。这样多架构构建时 arm64 只需模拟
 #    apt 层，不再模拟 Next/Go 编译，速度快得多。手动准备二进制：
 #      cd web && npm run build:static && cd ..
-#      cp -r web/out server/webui/dist
+#      mkdir -p server/webui/dist && cp -R web/out/. server/webui/dist/
 #      CGO_ENABLED=0 GOARCH=amd64 go build -tags embedui -o dist/amd64/artex ./cmd/artex
 #      docker build -t artex:local .
 #
