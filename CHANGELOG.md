@@ -2,6 +2,36 @@
 
 本项目的重要变更记录在此文件中，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [1.1.0] - 2026-12-09
+
+### Agent 运行时与架构
+
+- Agent 运行时迁移至 **CloudWeGo Eino ADK**，会话历史与人工审批中断状态持久化至 SQLite（`eino_sessions` / `eino_checkpoints`）。
+- 修复上下文压缩与 413 应急裁剪结果未持久化回会话与状态的问题；为 Anthropic 请求补齐对话尾部缓存断点、按序生成 `Agent` 工具 `role.enum`、隔离跨模型回放时的无签名 `thinking` 块并补全缓存 token 计量。
+- 修复子代理 `DrainSteer` 误消费父 Worker 纠偏消息的问题；为非并发安全工具补齐运行级互斥保护；加固审批恢复单飞互斥、任务/对话停止与删除时的审批撤销生命周期、超时收尾防死等及触发器调度边界。
+- 简化顶层规划循环（移除冗余的顺序 `compose.Graph` 包装与无效 checkpoint 配置），新增独立对话 SSE 实时推送端点（`GET /api/conversations/{id}/stream`），保留独立对话活动 `metadata` 并在折叠子代理历史时保持审批请求可见。
+- 深度接入 Eino 原生流式输出、观测与子代理内核：打通 `MessageStream` Token 级实时推送（独立对话与任务会话通过类型化 `Broadcaster` 瞬态 SSE `event: delta` 零写库展示实时推理与正文流式输出；瞬态分片受 50% 水位保护，慢客户端在持久化队列溢出时自动断开并按 `Last-Event-ID` 从 SQLite 无缝补读）；基于 Eino 原生 `callbacks.HandlerBuilder`、`adk.WithCallbacks` 与 `adk.WithSessionValues` 建立 `Agent → ChatModel / Tool → Subagent` 全链路 Span 追踪（含流式 TTFT、token 统计、错误正文脱敏截断与 `GET /api/traces` 查询接口，支持 `ARTEX_TRACE_LOG=1`）；子代理执行内核升级为 Hybrid 模式（以 Eino 原生 `adk.NewAgentTool` + `ToolsConfig.EmitInternalEvents` + `CompositeInterrupt` 驱动内核，外层保留 ARTEX 只读过滤、深度/并发信号量、输出截断、错误降级转文本及前端折叠归因，并保留声明式 `RunWorkflow`）。
+- 浏览器自动化工具链替换为 **StealthCDP**（`stealthcdp@0.1.2`）并升级 MCP 客户端协议至 **MCP `2026-07-28`**：[mcphttp/](mcphttp/)（Streamable HTTP 与 stdio）优先协商 `2026-07-28`（`server/discover` + 每请求 `_meta` 协议元数据）并自动兼容回退至 `2025-11-25` / `2025-06-18` 与 SSE `2024-11-05`；Docker 运行时升级至 Node.js 24 + 系统 Chromium（含容器 root 沙箱与 MITM 代理证书包装 `/usr/local/bin/artex-chromium`），内置 `browser` MCP 种子切换为 `npx -y stealthcdp --headless --preset agent`（6 工具正交接口 + Set-of-Marks 标注截图直连多模态读图 + 零 `Runtime.enable` 反检测），`syncBrowserMCPProxy` 适配 `--proxy` 参数（保留旧 `@playwright/mcp` 的 `--proxy-server` 兼容），并以 `skills/stealthcdp/SKILL.md` 替换原 `skills/playwright-cli/`。
+- 原生多模态直接读图重构（替代旧版独立视觉旁路）：`llm_profiles` 升级至 SQLite schema v3 并新增默认开启的 `supports_vision` 开关；Anthropic（原生多模态 `tool_result`）、OpenAI Responses（原生多模态 `function_call_output`）与 OpenAI Chat Completions（紧随连续 tool 块追加多模态 `user` 图片帧）全面打通主模型直接看图；`Read` 读本地 PNG/JPEG/GIF 截图、MCP 工具返回 `type: "image"`（自动落盘至 `cmd-output/mcp-images/` 并直传）以及对话/任务上传图片附件均通过 Eino `EnhancedInvokableTool` / `UserInputMultiContent` 经统一有界压缩（`internal/einoruntime/media`）直达主模型；新增 `VisionPruneMiddleware` 自动在上下文与 `eino_sessions` 中仅保留最近 4 张原图、`llm_records` 自动脱敏 base64，全链路中间件/装饰器补齐 `EnhancedInvokableTool` 透传；删除重复手写的 `llmpool/vision.go` HTTP 协议栈，将 `analyze_image` 收敛为仅在 `supports_vision=false` 纯文本配置且显式绑定「视觉兜底」时按需挂载的极简兜底工具，并在纯文本模型或上游拒图 400 时给出明确配置指引。
+- 认证与会话安全加固：改密改为 SQLite 条件原子更新（`CompareAndSetSetting`）防止并发覆盖密码重置，旧密码校验失败返回 `400` 保留当前有效会话；统一接管全部 SSE 长连接的凭据吊销（进程内改密立即断开、离线重置及授权库不可读时 fail-closed 自动断开）；移除 URL `?token=` 与跨源 `VITE_SSE_BASE` 路径，全站 SSE 强制走同源 Cookie；旧工作区 `jwt.key` 迁移启动时核验清理并持续回收残留副本；升级 `github.com/gorilla/websocket` 修复 [GO-2026-6278](https://pkg.go.dev/vuln/GO-2026-6278)。
+- 后端运行时去补丁与结构解耦：统一 LLM 异常分类（移除 429→402 响应码改写，接入 `einomodel.StatusCode` / `IsQuotaExhausted` / `IsPromptTooLongError`）与工具失败判定契约（`einotools.IsErrorOutput`、结构化 `is_error` 回传、直接调用 `RunBash`）；通过可嵌入的 `einotools.ToolDecorator` 统一工具装饰器并修复 `analyze_image` 丢失只读/并发能力的问题；`intercept.WithCall` 优先按 Eino 原生 `callID` 精确关联并发工具调用，并修复独立对话审批卡片写库未推 SSE 的问题；将 `agent/` 9 个包级可变全局钩子收敛为实例级 `agent.RuntimeHooks` + 单次回调 `AgentPolicy`（收敛原先 5 处重复查 `agents` 表）；将 MCP Schema 缓存下沉至 `Server` 实例并在增删改刷新时主动失效；合并 `toolrun`/`einotools`/`tooloutput` 重复进程隔离与输出截断逻辑并移除双套无输出看门狗；修复一次迁移在 DB 读写失败时提前消耗 settings 标记或误覆盖当前提示词的问题；补齐 `session=system` 后端过滤、审批活动结构化 `metadata.intercept_id` 与审批记录 `intent_id` 字段。
+
+### 性能与存储
+
+- SQLite WAL 模式调整为 `synchronous=NORMAL`，热点统计与报告查询改为聚合计数；MCP 工具缓存支持按需懒连接；终态任务 goroutine 与 `Compactor` 纳入任务生命周期自动回收。
+- 清理已废弃的旧运行时模块、重复故障转移与阻塞审批死代码，去除 `authChangePassword` 重复读库。
+
+### 前端迁移与体验
+
+- 前端从 Next.js 16 完整迁移为 **Vite 6 + React 19 + React Router v7** 纯静态 SPA；本地化 Geist 字体并移除 `next` / `geist` / `sharp` 依赖，消除服务端框架 CVE 噪音；内嵌产物由 8.25 MB（227 文件）缩减至 4.52 MB（97 文件），生产包彻底剔除 Mock 演示数据。
+- Go 内嵌静态服务简化为单页应用路由回退（`assets/*` 强缓存、缺失静态资源直接 404、`index.html` 禁用缓存，补充 `GET/HEAD` 与深路由回归测试）；同源 SSE 默认复用会话 Cookie，不再把 JWT 写入 URL；独立对话页接入 SSE 实时流并采用可见性感知轮询。
+- 内嵌前端单二进制在桌面启动监听成功后默认自动打开 `http://127.0.0.1:<port>`（支持 `-open=false` / `ARTEX_NO_OPEN=1` 关闭，无头环境与更新重启自动跳过）。
+- 升级仪表盘与全站中文排版字阶，默认按分辨率与系统 DPI 自适应缩放，右上角偏好设置新增「界面缩放」手动覆盖项（`自动` / `90%` / `100%` / `110%` / `125%`）。
+- 移除绑定已删除工具的 `TodoPopover`、旧版资产图谱死类型与 16 个零调用 API 封装，修复顶栏账户切换器初始用户名不刷新的问题，清零全部 54 条历史 Biome lint 错误基线，修复 `install.sh` / `update.sh` 全新检出复制前端时缺少 `server/webui/` 目录的问题。
+- 全仓前端去补丁与架构收口：修复 `Dialog` 遮罩关闭逻辑误匹配已展开 `<CollapsibleTrigger>` 导致无法点击遮罩关闭的缺陷，并移除模块加载期全局 `pointerdown` 监听；重构 `lib/api.ts` 统一 `rawFetch` / `ApiError` / `downloadBlob`，将全部上传、下载、导出与工具拦截配置请求纳入统一 401 鉴权与状态码错误处理；移除 Next.js 遗留双阶段水合逻辑（`isSynced`、`server-cookie`、`NEXT_PUBLIC_*` 与 102 处无效 `"use client"` / `suppressHydrationWarning`），修复 `/chat?c=` 首次挂载清空 URL 参数的竞态并统一使用 `useNavigate()` 进行 SPA 跳转；为 `ScrollArea` 提供 `viewportRef` / `contentBlock` / `useScrollViewportRef`，移除全部 DOM 向上爬找与 `!important` 样式覆盖；任务系统会话切换至后端 `session=system` 分页（移除前端全量扫描循环），共享 `mergeActivities` / `reduceLiveDelta`，并将全站 16+ 处裸 `setInterval` 轮询与 HTTP 局域网不可用的裸 `navigator.clipboard` 统一收敛到 `useVisibleInterval` 与 `copyText()`。
+
+[完整变更](https://github.com/jaykwok/ARTEX/compare/v1.0.5...v1.1.0)
+
 ## [1.0.5] - 2026-11-16
 
 ### 任务恢复与超时
@@ -469,7 +499,7 @@
 #### 修复的问题
 
 - 修复 work 因**空转回合**提前中断的问题：模型有时会用一整轮只输出思考，既不给正文也不调工具，此时 harness 看到的是一次自然结束（`end_turn` 且无 `tool_use`），直接以 `completed` + 空总结收场——一条还没做完的意图就断在半路，表现为「任务正常结束但没有任何文字总结」。五层 LLM 重试一层都够不着它：它不是错误，同 provider 安全窗口重试的入口是"流失败"，熔断在 `err == nil` 时直接判成功，意图重跑只认 `model_error`；SDK 的空响应重试也够不着，因为那层以"有没有 yield 过事件"判空，而思考增量本身就是事件。现在 work 的 Stop 钩子会识别这种回合并注入一条续跑指令，让模型带着已经产出的思考继续执行下一步——刻意不选"原样重发"，因为这类空转通常由提示词与上下文形状决定，是稳定行为而非随机抽风，重发只会让模型再想一遍。
-- 次数复用 LLM 页「重试与退避」里的**空响应重试次数**（两者都在回答"模型完成了却没产出实质内容"，只是判据与手段不同），默认 2 次，填 `-1` 即关掉、退回原先"空转即收场"的行为。它是一条意图的**总量**上限而非连续次数：harness 自身已限死连续空转只推一次，只有真正发生过工具回合配额才刷新，所以这个数挡的是「工具 → 空转 → 推 → 工具 → 空转」这类循环把意图预算耗光。触发时日志记 `[work <worker> · #<意图>] 空转回合…注入续跑指令 (n/N)`。设计见 `docs/LLM重试设计.md` §1.1。
+- 次数复用 LLM 页「重试与退避」里的**空响应重试次数**（两者都在回答"模型完成了却没产出实质内容"，只是判据与手段不同），默认 2 次，填 `-1` 即关掉、退回原先"空转即收场"的行为。它是一条意图的**总量**上限而非连续次数：harness 自身已限死连续空转只推一次，只有真正发生过工具回合配额才刷新，所以这个数挡的是「工具 → 空转 → 推 → 工具 → 空转」这类循环把意图预算耗光。触发时日志记 `[work <worker> · #<意图>] 空转回合…注入续跑指令 (n/N)`。设计见未发布的历史设计稿 `docs/LLM重试设计.md` §1.1。
 - 修复长对话下 `/btw` 的上下文预算与输入布局；非安全上下文（非 HTTPS 访问）降级生成旁路请求 ID。
 
 ### 流量
@@ -554,7 +584,7 @@
 
 #### 新增的功能
 
-- LLM 页新增「重试与退避」标签页：五层重试的**次数**与**间隔**都可以配。一次模型调用的失败由内到外经过建连重试（SDK，流开始前的连接重置 / 超时 / 429 / 5xx）、空响应重试（SDK，正常结束却没有任何内容，仅 openai 格式）、同 provider 安全窗口重试（未向调用方交付任何输出前的断流重放）、轮询熔断（连续失败到阈值就冷却跳过）、意图重跑（worker 以 model_error 收场后整条意图重跑）五层，内层用尽才轮到外层。每层两个旋钮，语义统一：留空 = 用原本的默认次数与指数退避；填次数就用该次数；填间隔就把指数退避换成固定间隔；填 -1 = 关掉这层重试。前三层跟着端点走，可在每个模型配置里逐字段覆盖全局默认（只钉间隔的仍继承全局次数）；熔断与意图重跑是进程级语义，只有全局一份。保存后热生效，不需要重启。全部留空即当前行为，旧库升级后逐字节不变（新列默认 0、settings 键不存在即全默认）。连接测试刻意不带这些参数——它有 30s 硬超时，叠上用户配的重试只会把能用的端点测成超时失败。设计见 `docs/LLM重试设计.md`。
+- LLM 页新增「重试与退避」标签页：五层重试的**次数**与**间隔**都可以配。一次模型调用的失败由内到外经过建连重试（SDK，流开始前的连接重置 / 超时 / 429 / 5xx）、空响应重试（SDK，正常结束却没有任何内容，仅 openai 格式）、同 provider 安全窗口重试（未向调用方交付任何输出前的断流重放）、轮询熔断（连续失败到阈值就冷却跳过）、意图重跑（worker 以 model_error 收场后整条意图重跑）五层，内层用尽才轮到外层。每层两个旋钮，语义统一：留空 = 用原本的默认次数与指数退避；填次数就用该次数；填间隔就把指数退避换成固定间隔；填 -1 = 关掉这层重试。前三层跟着端点走，可在每个模型配置里逐字段覆盖全局默认（只钉间隔的仍继承全局次数）；熔断与意图重跑是进程级语义，只有全局一份。保存后热生效，不需要重启。全部留空即当前行为，旧库升级后逐字节不变（新列默认 0、settings 键不存在即全默认）。连接测试刻意不带这些参数——它有 30s 硬超时，叠上用户配的重试只会把能用的端点测成超时失败。设计见未发布的历史设计稿 `docs/LLM重试设计.md`。
 - 每个 LLM 配置支持自定义**会话头**（`session_header_key`）：非空时每次 LLM 请求都会带上该 HTTP 头，头值为当前运行的 session id（chat 会话为 `conv-<id>`、worker 为 `exp<x>-worker-i<intent>` 等），用于某些按 session-id 头做提示缓存 / 粘性路由的网关。实现上从请求 context 里读取 session id 注入，无需改 norma，同一共享 provider 也能按会话发出不同头值。旧库带迁移，前端 LLM 配置弹窗新增输入框。
 
 #### 修复的问题
@@ -1003,7 +1033,7 @@
 - [@Autumn-27](https://github.com/Autumn-27)
 - [@neouks](https://github.com/neouks)
 
-[Unreleased]: https://github.com/Autumn-27/ARTEX/compare/v0.3.10...HEAD
+[Unreleased]: https://github.com/jaykwok/ARTEX/compare/v1.1.0...HEAD
 [0.3.10]: https://github.com/Autumn-27/ARTEX/compare/v0.3.9...v0.3.10
 [0.3.9]: https://github.com/Autumn-27/ARTEX/compare/v0.3.8...v0.3.9
 [0.3.8]: https://github.com/Autumn-27/ARTEX/compare/v0.3.7...v0.3.8

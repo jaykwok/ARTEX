@@ -22,3 +22,8 @@ export function applyFont(value: string) {
   const root = document.documentElement;
   root.setAttribute("data-font", value);
 }
+
+export function applyUIScale(value: string) {
+  const root = document.documentElement;
+  root.setAttribute("data-ui-scale", value);
+}

@@ -1,5 +1,3 @@
-"use client";
-
 import * as React from "react";
 
 import {
@@ -28,6 +26,7 @@ import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/h
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useVisibleInterval } from "@/hooks/use-visible-interval";
 import { api } from "@/lib/api";
 import { type Tone, toneClasses, toneDot } from "@/lib/status";
 import { taskAssetTypeLabel } from "@/lib/task-assets";
@@ -459,9 +458,8 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
 
   React.useEffect(() => {
     setNow(Date.now());
-    const t = setInterval(() => setNow(Date.now()), 30000);
-    return () => clearInterval(t);
   }, []);
+  useVisibleInterval(() => setNow(Date.now()), 30000);
 
   // 输入防抖:打字停 300ms 才真正查询,并回到第一页。
   React.useEffect(() => {
@@ -472,26 +470,18 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
     return () => clearTimeout(t);
   }, [queryInput]);
 
-  React.useEffect(() => {
-    let alive = true;
-    let rendered = false; // 本次查询是否已经把内容渲染出来过
-    // 换任务/筛选/排序 = 换了一条播报流:清掉「新」标记和未读基线。翻页不算换流,
-    // 否则回到最新时就没有未读计数可算了。
-    const stream = `${taskId}|${kinds.join(",")}|${query}|${order}`;
-    if (streamRef.current !== stream) {
-      streamRef.current = stream;
-      seenRef.current = new Set();
-      baselineRef.current = null;
-      setPending(0);
-    }
-    const load = () =>
+  const broadcastSeqRef = React.useRef(0);
+  const renderedRef = React.useRef(false);
+
+  const loadBroadcast = React.useCallback(
+    (seq: number) =>
       api
         .explorationNodes(taskId, { page, size, kinds, q: query, order })
         .then((r) => {
-          if (!alive) return;
+          if (broadcastSeqRef.current !== seq) return;
           // 直播位每轮都刷新;其它位置只渲染第一次,之后轮询仅更新未读计数。
-          if (atLive || !rendered) {
-            rendered = true;
+          if (atLive || !renderedRef.current) {
+            renderedRef.current = true;
             setItems(r.items);
             setEdges(r.edges);
             setRefs(r.refs);
@@ -512,19 +502,29 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
         })
         .catch(() => {
           // 轮询是尽力而为:保留上一次成功的播报内容,下一轮自动重试。
-        });
-    void load();
-    if (!live) {
-      return () => {
-        alive = false;
-      };
+        }),
+    [taskId, page, size, kinds, query, order, atLive],
+  );
+
+  React.useEffect(() => {
+    renderedRef.current = false;
+    const seq = ++broadcastSeqRef.current;
+    // 换任务/筛选/排序 = 换了一条播报流:清掉「新」标记和未读基线。翻页不算换流,
+    // 否则回到最新时就没有未读计数可算了。
+    const stream = `${taskId}|${kinds.join(",")}|${query}|${order}`;
+    if (streamRef.current !== stream) {
+      streamRef.current = stream;
+      seenRef.current = new Set();
+      baselineRef.current = null;
+      setPending(0);
     }
-    const timer = setInterval(load, POLL_MS);
+    void loadBroadcast(seq);
     return () => {
-      alive = false;
-      clearInterval(timer);
+      broadcastSeqRef.current++;
     };
-  }, [taskId, page, size, kinds, query, order, live, atLive]);
+  }, [taskId, kinds, query, order, loadBroadcast]);
+
+  useVisibleInterval(() => void loadBroadcast(broadcastSeqRef.current), POLL_MS, { enabled: live });
 
   const toggleKind = (kind: ExploreKind) => {
     setKinds((cur) => (cur.includes(kind) ? cur.filter((k) => k !== kind) : [...cur, kind]));

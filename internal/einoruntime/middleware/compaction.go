@@ -3,10 +3,12 @@ package middleware
 import (
 	"context"
 	"encoding/json"
+	"path/filepath"
 	"strings"
 	"sync"
 
-	einomodel "github.com/Autumn-27/artex/internal/einoruntime/model"
+	einomodel "github.com/jaykwok/artex/internal/einoruntime/model"
+	"github.com/jaykwok/artex/sidequestion"
 	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/adk/middlewares/patchtoolcalls"
 	"github.com/cloudwego/eino/adk/middlewares/reduction"
@@ -22,10 +24,15 @@ type CompactionConfig struct {
 	Model              model.ToolCallingChatModel
 	ContextWindow      int    // default 200000
 	MaxOutputTokens    int    // default 8000
-	OutputDir          string // root directory for offloaded large tool outputs
+	WorkingDir         string // agent tool working directory (Read resolves relative paths here)
+	OutputDir          string // directory for offloaded large tool outputs
 	ReadFileToolName   string // default "Read"
 	SkillToolName      string // default "skill"
 	MaxReactiveRetries int    // default 3
+	// OnCompacted, when set, receives the non-system compacted conversation
+	// messages after Reactive413Middleware succeeds so the runner can persist
+	// them even if the turn ends without another model iteration.
+	OnCompacted func([]*schema.Message)
 }
 
 func (c *CompactionConfig) defaults() {
@@ -78,13 +85,35 @@ func BuildCompactionMiddlewares(ctx context.Context, cfg CompactionConfig) ([]ad
 	handlers = append(handlers, ptc)
 
 	// 2. Two-phase tool reduction (offload large outputs + clear stale historical outputs).
-	redCfg := &reduction.Config{
-		ReadFileToolName: cfg.ReadFileToolName,
-		RootDir:          "reduction",
+	clearAt := cfg.ContextWindow * 7 / 10
+	if clearAt < 8000 {
+		clearAt = 8000
 	}
-	if cfg.OutputDir != "" {
+	redCfg := &reduction.Config{
+		ReadFileToolName:  cfg.ReadFileToolName,
+		RootDir:           "reduction",
+		MaxTokensForClear: int64(clearAt),
+	}
+	switch {
+	case cfg.WorkingDir != "":
+		// Anchor LocalFSBackend at the agent's WorkingDir so the relative path
+		// printed by Eino reduction (RootDir/trunc/<id> or RootDir/clear/<id>)
+		// can be passed straight into Read without a prefix mismatch.
+		redCfg.Backend = NewLocalFSBackend(cfg.WorkingDir)
+		rootDir := filepath.ToSlash(filepath.Join("cmd-output", "reduction"))
+		if cfg.OutputDir != "" {
+			if rel, err := filepath.Rel(cfg.WorkingDir, cfg.OutputDir); err == nil && filepath.IsLocal(rel) {
+				if rel == "." {
+					rootDir = "reduction"
+				} else {
+					rootDir = filepath.ToSlash(filepath.Join(rel, "reduction"))
+				}
+			}
+		}
+		redCfg.RootDir = rootDir
+	case cfg.OutputDir != "":
 		redCfg.Backend = NewLocalFSBackend(cfg.OutputDir)
-	} else {
+	default:
 		redCfg.SkipTruncation = true
 	}
 	redMW, err := reduction.New(ctx, redCfg)
@@ -109,7 +138,9 @@ func BuildCompactionMiddlewares(ctx context.Context, cfg CompactionConfig) ([]ad
 		handlers = append(handlers, sumMW)
 
 		// 4. Reactive 413 / prompt-too-long emergency compression retry (circuit-broken).
-		handlers = append(handlers, NewReactive413Middleware(cfg.Model, cfg.SkillToolName, cfg.MaxReactiveRetries))
+		r413 := NewReactive413Middleware(cfg.Model, cfg.SkillToolName, cfg.MaxReactiveRetries)
+		r413.onCompacted = cfg.OnCompacted
+		handlers = append(handlers, r413)
 	}
 
 	return handlers, nil
@@ -188,12 +219,15 @@ func extractLoadedSkills(msgs []*schema.Message, skillToolName string) []string 
 // preserved), and retries up to maxFails consecutive times before tripping.
 type Reactive413Middleware struct {
 	*adk.BaseChatModelAgentMiddleware
-	summarizer    model.ToolCallingChatModel
-	skillToolName string
-	maxFails      int
-	mu            sync.Mutex
-	failures      int
-	tripped       bool
+	summarizer       model.ToolCallingChatModel
+	skillToolName    string
+	maxFails         int
+	onCompacted      func([]*schema.Message)
+	mu               sync.Mutex
+	failures         int
+	tripped          bool
+	pendingBaseLen   int
+	pendingCompacted []*schema.Message
 }
 
 // NewReactive413Middleware creates a 413 reactive recovery middleware.
@@ -207,6 +241,63 @@ func NewReactive413Middleware(summarizer model.ToolCallingChatModel, skillToolNa
 		skillToolName:                skillToolName,
 		maxFails:                     maxFails,
 	}
+}
+
+// BeforeModelRewriteState applies a prior turn's emergency 413 compaction back
+// into Eino's ChatModelAgentState so subsequent iterations do not resend the
+// oversized history and re-trigger 413 on every turn.
+func (m *Reactive413Middleware) BeforeModelRewriteState(ctx context.Context, state *adk.ChatModelAgentState, _ *adk.ModelContext) (context.Context, *adk.ChatModelAgentState, error) {
+	if m == nil || state == nil {
+		return ctx, state, nil
+	}
+	m.mu.Lock()
+	compacted := m.pendingCompacted
+	baseLen := m.pendingBaseLen
+	m.pendingCompacted = nil
+	m.pendingBaseLen = 0
+	m.mu.Unlock()
+	if len(compacted) == 0 {
+		return ctx, state, nil
+	}
+	sys, conv := splitLeadingSystemMsgs(state.Messages)
+	var newTail []*schema.Message
+	if baseLen >= 0 && baseLen <= len(conv) {
+		newTail = conv[baseLen:]
+	}
+	rewritten := make([]*schema.Message, 0, len(sys)+len(compacted)+len(newTail))
+	rewritten = append(rewritten, sys...)
+	rewritten = append(rewritten, compacted...)
+	rewritten = append(rewritten, newTail...)
+	state.Messages = rewritten
+	return ctx, state, nil
+}
+
+func (m *Reactive413Middleware) recordCompacted(origInput, compacted []*schema.Message) {
+	_, origConv := splitLeadingSystemMsgs(origInput)
+	_, compConv := splitLeadingSystemMsgs(compacted)
+	cp := append([]*schema.Message(nil), compConv...)
+	m.mu.Lock()
+	m.pendingBaseLen = len(origConv)
+	m.pendingCompacted = cp
+	cb := m.onCompacted
+	m.mu.Unlock()
+	if cb != nil {
+		cb(append([]*schema.Message(nil), cp...))
+	}
+}
+
+func splitLeadingSystemMsgs(msgs []*schema.Message) (sys, conv []*schema.Message) {
+	for _, msg := range msgs {
+		if msg == nil {
+			continue
+		}
+		if msg.Role == schema.System && len(conv) == 0 {
+			sys = append(sys, msg)
+		} else {
+			conv = append(conv, msg)
+		}
+	}
+	return sys, conv
 }
 
 func (m *Reactive413Middleware) WrapModel(_ context.Context, inner model.BaseChatModel, _ *adk.ModelContext) (model.BaseChatModel, error) {
@@ -238,6 +329,7 @@ func (r *reactive413Model) Generate(ctx context.Context, input []*schema.Message
 		return nil, err2
 	}
 	r.mw.resetFailures()
+	r.mw.recordCompacted(input, compacted)
 	return msg2, nil
 }
 
@@ -261,6 +353,7 @@ func (r *reactive413Model) Stream(ctx context.Context, input []*schema.Message, 
 		return nil, err2
 	}
 	r.mw.resetFailures()
+	r.mw.recordCompacted(input, compacted)
 	return sr2, nil
 }
 
@@ -299,18 +392,28 @@ func (m *Reactive413Middleware) emergencyCompact(ctx context.Context, input []*s
 		}
 	}
 	// Keep the last 2 messages verbatim if possible; summarize the older head.
-	keepTail := 2
-	if len(conv) <= keepTail {
-		keepTail = 0
+	// Never start the tail with a tool result: walk back to the owning assistant
+	// tool_calls message so the pair stays intact (Anthropic rejects orphan
+	// tool_result blocks with 400). If conv itself begins with orphan tool
+	// results, advance past them instead.
+	cut := len(conv) - 2
+	if cut < 0 {
+		cut = 0
 	}
-	head := conv[:len(conv)-keepTail]
-	tail := conv[len(conv)-keepTail:]
+	for cut > 0 && cut < len(conv) && conv[cut].Role == schema.Tool {
+		cut--
+	}
+	for cut < len(conv) && conv[cut].Role == schema.Tool {
+		cut++
+	}
+	head := conv[:cut]
+	tail := conv[cut:]
 
 	var transcript strings.Builder
 	for _, msg := range head {
 		text := msg.Content
-		if len(text) > 4000 {
-			text = text[:4000] + "...(truncated)"
+		if runes := []rune(text); len(runes) > 4000 {
+			text = string(runes[:4000]) + "...(truncated)"
 		}
 		transcript.WriteString(string(msg.Role))
 		transcript.WriteString(": ")
@@ -321,7 +424,9 @@ func (m *Reactive413Middleware) emergencyCompact(ctx context.Context, input []*s
 		schema.SystemMessage("将以下历史执行过程压缩为精炼摘要，保留关键目标、发现、路径、凭据、报错和未完成步骤。"),
 		schema.UserMessage(transcript.String()),
 	}
-	sumMsg, err := m.summarizer.Generate(ctx, sumReq, einomodel.WithThinking("disabled"))
+	// Auxiliary summarization must not overwrite the side-question snapshot for
+	// the in-flight main model attempt.
+	sumMsg, err := m.summarizer.Generate(sidequestion.WithoutAttempt(ctx), sumReq, einomodel.WithThinking("disabled"))
 	if err != nil {
 		return nil, err
 	}

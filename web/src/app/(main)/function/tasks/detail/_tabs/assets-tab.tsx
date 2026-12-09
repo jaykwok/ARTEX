@@ -1,5 +1,3 @@
-"use client";
-
 import * as React from "react";
 
 import {
@@ -38,6 +36,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useVisibleInterval } from "@/hooks/use-visible-interval";
 import { api } from "@/lib/api";
 import { parseCompanyScopeText } from "@/lib/company-scope";
 import { taskAssetSourceLabel } from "@/lib/task-assets";
@@ -375,53 +374,53 @@ export function AssetsTab({ taskId }: { taskId: string }) {
   // biome-ignore lint/correctness/useExhaustiveDependencies: these controls intentionally reset server pagination.
   React.useEffect(() => setPage(0), [tab, size, query]);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: refreshKey is an explicit manual-reload trigger.
-  React.useEffect(() => {
-    let active = true;
+  const loadAssets = React.useCallback(async () => {
     const dsl = query.trim();
     const request = ++assetsRequestRef.current;
-    const load = async () => {
-      setLoading(true);
-      try {
-        // The search always stays within this task's assets: taskAssets and
-        // searchTaskAssets both pin task_id server-side.
-        const [current, nextCounts] = await Promise.all([
-          dsl
-            ? api.searchTaskAssets(taskId, dsl, tab, size, page * size)
-            : api.taskAssets(taskId, tab, size, page * size),
-          api.assetCounts(taskId),
-        ]);
-        if (!active || assetsRequestRef.current !== request) return;
-        setRows(current.assets);
-        setTotal(current.total);
-        setCounts(nextCounts ?? {});
-        setDslError("");
-      } catch (reason) {
-        if (!active || assetsRequestRef.current !== request) return;
-        const message = String((reason as Error)?.message ?? reason);
-        if (dsl) {
-          setDslError(message);
-          setRows([]);
-          setTotal(0);
-        } else {
-          toast.error(`加载任务资产失败：${message}`);
-        }
-      } finally {
-        if (active && assetsRequestRef.current === request) {
-          setLoading(false);
-          setLoaded(true);
-        }
+    setLoading(true);
+    try {
+      // The search always stays within this task's assets: taskAssets and
+      // searchTaskAssets both pin task_id server-side.
+      const [current, nextCounts] = await Promise.all([
+        dsl
+          ? api.searchTaskAssets(taskId, dsl, tab, size, page * size)
+          : api.taskAssets(taskId, tab, size, page * size),
+        api.assetCounts(taskId),
+      ]);
+      if (assetsRequestRef.current !== request) return;
+      setRows(current.assets);
+      setTotal(current.total);
+      setCounts(nextCounts ?? {});
+      setDslError("");
+    } catch (reason) {
+      if (assetsRequestRef.current !== request) return;
+      const message = String((reason as Error)?.message ?? reason);
+      if (dsl) {
+        setDslError(message);
+        setRows([]);
+        setTotal(0);
+      } else {
+        toast.error(`加载任务资产失败：${message}`);
       }
-    };
-    // Debounce DSL keystrokes; plain (re)loads and polling run immediately.
-    const debounce = setTimeout(() => void load(), dsl ? 400 : 0);
-    const timer = setInterval(() => void load(), 10_000);
+    } finally {
+      if (assetsRequestRef.current === request) {
+        setLoading(false);
+        setLoaded(true);
+      }
+    }
+  }, [page, query, size, tab, taskId]);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: refreshKey is an explicit manual-reload trigger.
+  React.useEffect(() => {
+    // Debounce DSL keystrokes; plain (re)loads run immediately.
+    const debounce = setTimeout(() => void loadAssets(), query.trim() ? 400 : 0);
     return () => {
-      active = false;
       clearTimeout(debounce);
-      clearInterval(timer);
+      assetsRequestRef.current++;
     };
-  }, [page, query, refreshKey, size, tab, taskId]);
+  }, [loadAssets, query, refreshKey]);
+
+  useVisibleInterval(() => void loadAssets(), 10_000);
 
   React.useEffect(() => {
     const maxPage = Math.max(0, Math.ceil(total / size) - 1);

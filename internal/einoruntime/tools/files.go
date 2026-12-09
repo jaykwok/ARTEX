@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -14,21 +15,27 @@ import (
 	"time"
 
 	"github.com/bmatcuk/doublestar/v4"
+	"github.com/cloudwego/eino/schema"
+	"github.com/jaykwok/artex/internal/einoruntime/media"
 )
 
-// NewReadTool reads a UTF-8 file with optional 1-based offset and line limit.
-func NewReadTool(cfg Config) *FuncTool {
+// NewReadTool reads a UTF-8 file with optional 1-based offset and line limit, or
+// loads supported images (PNG/JPEG/GIF <=5MiB) directly as multimodal tool output.
+func NewReadTool(cfg Config) *EnhancedFuncTool {
 	schemaMap := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
-			"file_path": map[string]any{"type": "string", "description": "Path to file (relative to working directory or absolute)."},
-			"offset":    map[string]any{"type": "integer", "description": "1-based starting line number."},
-			"limit":     map[string]any{"type": "integer", "description": "Maximum number of lines to return (default 400)."},
+			"file_path": map[string]any{"type": "string", "description": "Path to file (relative to working directory or absolute). Supports text files and PNG/JPEG/GIF images (screenshots)."},
+			"offset":    map[string]any{"type": "integer", "description": "1-based starting line number (text files only)."},
+			"limit":     map[string]any{"type": "integer", "description": "Maximum number of lines to return (default 400, text files only)."},
 		},
 		"required": []any{"file_path"},
 	}
-	return NewFuncTool("Read", "Read file contents with line numbers.", schemaMap, true, true,
-		func(_ context.Context, raw string) (string, error) {
+	return NewEnhancedFuncTool(
+		"Read",
+		"Read file contents with line numbers. Also supports reading PNG/JPEG/GIF images directly (such as browser screenshots or uploaded images) so multimodal models can inspect them without extra tools.",
+		schemaMap, true, true,
+		func(ctx context.Context, raw string) (*schema.ToolResult, error) {
 			var in struct {
 				FilePath string `json:"file_path"`
 				Path     string `json:"path"`
@@ -36,7 +43,7 @@ func NewReadTool(cfg Config) *FuncTool {
 				Limit    int    `json:"limit"`
 			}
 			if err := json.Unmarshal([]byte(raw), &in); err != nil {
-				return "", err
+				return nil, err
 			}
 			p := in.FilePath
 			if p == "" {
@@ -45,9 +52,45 @@ func NewReadTool(cfg Config) *FuncTool {
 			full := resolvePath(cfg.WorkingDir, p)
 			f, err := os.Open(full)
 			if err != nil {
-				return fmt.Sprintf("Error reading %s: %v", p, err), nil
+				return ToolResultFromText(fmt.Sprintf("Error reading %s: %v", p, err)), nil
 			}
 			defer f.Close()
+
+			var header [16]byte
+			n, _ := f.Read(header[:])
+			if _, SeekErr := f.Seek(0, io.SeekStart); SeekErr != nil {
+				return ToolResultFromText(fmt.Sprintf("Error reading %s: %v", p, SeekErr)), nil
+			}
+			_, isMagicImg := media.DetectImageFormat(header[:n])
+			if isMagicImg || media.IsImagePath(p) {
+				img, imgErr := media.PrepareImageReader(f)
+				if imgErr != nil {
+					if isMagicImg {
+						return ToolResultFromText(fmt.Sprintf("Error reading image %s: %v", p, imgErr)), nil
+					}
+					// Extension looked like an image but file isn't a valid image; fall through to text read.
+					if _, seekErr := f.Seek(0, io.SeekStart); seekErr != nil {
+						return ToolResultFromText(fmt.Sprintf("Error reading %s: %v", p, seekErr)), nil
+					}
+				} else {
+					rc := RunContextFrom(ctx)
+					if rc.VisionDisabled {
+						if rc.VisionFallback {
+							return ToolResultFromText(fmt.Sprintf("[当前主模型已关闭直接读图，图片位于 %s (%dx%d)；请调用 analyze_image 识别图片内容]", p, img.Width, img.Height)), nil
+						}
+						return ToolResultFromText(fmt.Sprintf("[当前主模型已关闭直接读图且未配置独立视觉兜底模型，无法直接查看图片 %s (%dx%d)；若该模型支持多模态，请在「系统 → LLM 配置」开启「支持直接读图」，或在「视觉兜底」绑定多模态模型]", p, img.Width, img.Height)), nil
+					}
+					return &schema.ToolResult{
+						Parts: []schema.ToolOutputPart{
+							{
+								Type: schema.ToolPartTypeText,
+								Text: fmt.Sprintf("[图片已直接加载: %s (%dx%d, 原始 %d 字节)]", p, img.Width, img.Height, img.RawBytes),
+							},
+							img.ToToolOutputPart(p),
+						},
+					}, nil
+				}
+			}
 
 			start := in.Offset
 			if start < 1 {
@@ -75,12 +118,12 @@ func NewReadTool(cfg Config) *FuncTool {
 				emitted++
 			}
 			if err := sc.Err(); err != nil {
-				return fmt.Sprintf("Error scanning %s: %v", p, err), nil
+				return ToolResultFromText(fmt.Sprintf("Error scanning %s: %v", p, err)), nil
 			}
 			if emitted == 0 {
-				return "(empty file or offset past EOF)", nil
+				return ToolResultFromText("(empty file or offset past EOF)"), nil
 			}
-			return CaptureOutput(cfg.OutputDir, cfg.WorkingDir, cfg.MaxOutputChars, sb.String()), nil
+			return ToolResultFromText(CaptureOutput(cfg.OutputDir, cfg.WorkingDir, cfg.MaxOutputChars, sb.String())), nil
 		})
 }
 

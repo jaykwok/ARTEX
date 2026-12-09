@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -13,9 +14,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
-	pgdb "github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/traffic"
+	"github.com/jaykwok/artex/agent"
+	pgdb "github.com/jaykwok/artex/db"
+	"github.com/jaykwok/artex/traffic"
 )
 
 const taskArchivePollInterval = 2 * time.Second
@@ -151,22 +152,9 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 			runErr = errors.Join(runErr, fileStage.rollback())
 		}
 	}()
-	streamPath := filepath.Join(fileStage.payload, filepath.FromSlash(pgdb.TaskArchiveLLMRecordsPath))
-	if err := os.MkdirAll(filepath.Dir(streamPath), archiveDirMode); err != nil {
-		return err
-	}
-	streamFile, err := os.OpenFile(streamPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, archiveFileMode)
-	if err != nil {
-		return err
-	}
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "snapshot_database", 20)
-	snapshot, snapshotErr := s.m.pg.SnapshotTaskArchiveWithLLMRecords(job.TaskID, streamFile)
-	var syncErr error
-	if snapshotErr == nil {
-		syncErr = streamFile.Sync()
-	}
-	closeErr := streamFile.Close()
-	if err := errors.Join(snapshotErr, syncErr, closeErr); err != nil {
+	snapshot, err := writeTaskArchiveStreams(s.m.pg, job.TaskID, fileStage.payload)
+	if err != nil {
 		return err
 	}
 	if snapshot.ExplorationID != task.ExplorationID {
@@ -289,25 +277,51 @@ func (s *Server) restoreTaskArchive(job *pgdb.TaskArchive) (runErr error) {
 	})
 }
 
-func (s *Server) restoreTaskArchivePayload(job *pgdb.TaskArchive, snapshot *pgdb.TaskArchiveSnapshot, extracted string) (runErr error) {
-	var err error
-	var llmRecordsFile *os.File
-	relative, hasStreamedLLMRecords := snapshot.StreamedTables["llm_records"]
-	if len(snapshot.StreamedTables) > 0 &&
-		(snapshot.FormatVersion < 2 || !hasStreamedLLMRecords || len(snapshot.StreamedTables) != 1 ||
-			relative != pgdb.TaskArchiveLLMRecordsPath) {
-		return pgdb.ErrTaskArchiveFormatMismatch
+func writeTaskArchiveStreams(d *pgdb.DB, taskID int64, payload string) (_ *pgdb.TaskArchiveSnapshot, err error) {
+	create := func(path string) (*os.File, error) {
+		path = filepath.Join(payload, filepath.FromSlash(path))
+		if err := os.MkdirAll(filepath.Dir(path), archiveDirMode); err != nil {
+			return nil, err
+		}
+		return os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, archiveFileMode)
 	}
-	if hasStreamedLLMRecords {
-		llmRecordsFile, err = os.Open(filepath.Join(extracted, filepath.FromSlash(relative)))
+	llm, err := create(pgdb.TaskArchiveLLMRecordsPath)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, llm.Close()) }()
+	sessions, err := create(pgdb.TaskArchiveEinoSessionsPath)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = errors.Join(err, sessions.Close()) }()
+	snapshot, err := d.SnapshotTaskArchiveWithStreams(taskID, llm, sessions)
+	if err != nil {
+		return nil, err
+	}
+	return snapshot, errors.Join(llm.Sync(), sessions.Sync())
+}
+
+func (s *Server) restoreTaskArchivePayload(job *pgdb.TaskArchive, snapshot *pgdb.TaskArchiveSnapshot, extracted string) (runErr error) {
+	if err := snapshot.ValidateStreams(); err != nil {
+		return err
+	}
+	readers := make(map[string]io.Reader, len(snapshot.StreamedTables))
+	var opened []*os.File
+	closeStreams := func() {
+		for _, f := range opened {
+			_ = f.Close()
+		}
+		opened = nil
+	}
+	defer closeStreams()
+	for name, relative := range snapshot.StreamedTables {
+		f, err := os.Open(filepath.Join(extracted, filepath.FromSlash(relative)))
 		if err != nil {
 			return err
 		}
-		defer func() {
-			if llmRecordsFile != nil {
-				_ = llmRecordsFile.Close()
-			}
-		}()
+		opened = append(opened, f)
+		readers[name] = f
 	}
 	if s.m.traffic != nil {
 		_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "restore_traffic", 35)
@@ -327,17 +341,10 @@ func (s *Server) restoreTaskArchivePayload(job *pgdb.TaskArchive, snapshot *pgdb
 		}
 	}()
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "restore_database", 70)
-	var warnings []string
-	if llmRecordsFile != nil {
-		warnings, err = s.m.pg.RestoreTaskArchiveWithLLMRecords(
-			job.ID, snapshot, job.RemainingTimeoutSeconds, llmRecordsFile,
-		)
-		closeErr := llmRecordsFile.Close()
-		llmRecordsFile = nil
-		err = errors.Join(err, closeErr)
-	} else {
-		warnings, err = s.m.pg.RestoreTaskArchive(job.ID, snapshot, job.RemainingTimeoutSeconds)
-	}
+	warnings, err := s.m.pg.RestoreTaskArchiveWithStreams(job.ID, snapshot, job.RemainingTimeoutSeconds, readers["llm_records"], readers["eino_sessions"])
+	// Both file rollback and commit remove the extraction directory. Windows
+	// requires the stream handles to be closed before either operation.
+	closeStreams()
 	if err != nil {
 		return err
 	}

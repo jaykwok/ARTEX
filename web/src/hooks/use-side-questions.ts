@@ -1,9 +1,8 @@
-"use client";
-
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { toast } from "sonner";
 
+import { useVisibleInterval } from "@/hooks/use-visible-interval";
 import { sseUrl } from "@/lib/api";
 import { isBtwCommand, type SideExchange, type SideHistory, sideAPI } from "@/lib/side-questions";
 
@@ -120,9 +119,8 @@ export function useSideQuestions(parent: string | null) {
   useEffect(() => {
     if (!open || !parent) return;
     void load();
-    const timer = setInterval(() => void load(), 2000);
-    return () => clearInterval(timer);
   }, [open, parent, load]);
+  useVisibleInterval(() => void load(), 2000, { enabled: open && Boolean(parent) });
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: Reconnect after a clear attempt invalidates older callbacks.
   useEffect(() => {

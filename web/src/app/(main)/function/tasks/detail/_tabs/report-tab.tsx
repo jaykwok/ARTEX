@@ -1,5 +1,3 @@
-"use client";
-
 import * as React from "react";
 
 import { CheckIcon, CopyIcon, FileTextIcon } from "lucide-react";

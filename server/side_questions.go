@@ -15,11 +15,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
-	einomodel "github.com/Autumn-27/artex/internal/einoruntime/model"
-	"github.com/Autumn-27/artex/llmrec"
-	"github.com/Autumn-27/artex/sidequestion"
+	"github.com/jaykwok/artex/agent"
+	"github.com/jaykwok/artex/db"
+	einomodel "github.com/jaykwok/artex/internal/einoruntime/model"
+	"github.com/jaykwok/artex/llmrec"
+	"github.com/jaykwok/artex/sidequestion"
 	"github.com/cloudwego/eino/components/model"
 )
 

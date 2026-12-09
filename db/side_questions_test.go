@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/sidequestion"
+	"github.com/jaykwok/artex/sidequestion"
 	"github.com/cloudwego/eino/schema"
 )
 

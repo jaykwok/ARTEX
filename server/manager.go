@@ -14,12 +14,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
-	pgdb "github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/enrich"
-	"github.com/Autumn-27/artex/guard"
-	"github.com/Autumn-27/artex/intercept"
-	"github.com/Autumn-27/artex/traffic"
+	"github.com/jaykwok/artex/agent"
+	pgdb "github.com/jaykwok/artex/db"
+	"github.com/jaykwok/artex/enrich"
+	"github.com/jaykwok/artex/guard"
+	"github.com/jaykwok/artex/intercept"
+	"github.com/jaykwok/artex/traffic"
 	einotool "github.com/cloudwego/eino/components/tool"
 )
 
@@ -444,7 +444,7 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	}
 	m.enrich = enrich.New(m.assets, m.ProxyAddr, 4)
 	// Reconcile the seeded browser MCP with the persisted capture state, so a
-	// restart with capture already on keeps Playwright routed through the proxy.
+	// restart with capture already on keeps the browser MCP routed through the proxy.
 	m.syncBrowserMCPProxy()
 	return m, nil
 }
@@ -467,7 +467,7 @@ func (m *Manager) SetTrafficEnabled(on bool) error {
 	m.trafficOn = on
 	m.mu.Unlock()
 	// Inject (on) or strip (off) the recording proxy + CA on the browser MCP so
-	// Playwright routes through the MITM. Must run after the flag flip above, since
+	// browser traffic routes through the MITM. Must run after the flag flip above, since
 	// ProxyAddr/ProxyCACert honor it. putSettings rebuilds agents next (applyLLM),
 	// which re-spawns the MCP with the new args/env.
 	m.syncBrowserMCPProxy()
@@ -618,13 +618,14 @@ func (m *Manager) SetWebSearch(on bool, backend string, braveKey, tavilyKey, pro
 	return nil
 }
 
-// browserMCPName is the seeded Playwright MCP whose proxy args + CA env are kept
-// in sync with the traffic-capture toggle.
+// browserMCPName is the seeded browser MCP (StealthCDP) whose proxy args + CA env
+// are kept in sync with the traffic-capture toggle.
 const browserMCPName = "browser"
 
 // syncBrowserMCPProxy reconciles the seeded browser MCP's proxy args + CA env with
-// the current traffic-capture state: capture on → route Playwright through the
-// recording proxy (--proxy-server) and trust its MITM CA (NODE_EXTRA_CA_CERTS);
+// the current traffic-capture state: capture on → route browser traffic through the
+// recording proxy (--proxy for StealthCDP, or --proxy-server if the user explicitly
+// kept a legacy @playwright/mcp command) and pass its MITM CA (NODE_EXTRA_CA_CERTS);
 // capture off → strip both. Idempotent, and a no-op if the user deleted/renamed the
 // MCP. Must be called WITHOUT m.mu held (ProxyAddr/ProxyCACert take the lock).
 func (m *Manager) syncBrowserMCPProxy() {
@@ -651,7 +652,11 @@ func (m *Manager) syncBrowserMCPProxy() {
 	env := decodeStrMap(srv.Env)
 	delete(env, "NODE_EXTRA_CA_CERTS")
 	if proxy != "" {
-		args = append(args, "--proxy-server", proxy)
+		proxyFlag := "--proxy"
+		if isLegacyPlaywrightArgs(args) {
+			proxyFlag = "--proxy-server"
+		}
+		args = append(args, proxyFlag, proxy)
 		if cert != "" {
 			env["NODE_EXTRA_CA_CERTS"] = cert
 		}
@@ -669,18 +674,27 @@ func (m *Manager) syncBrowserMCPProxy() {
 	}
 }
 
-// stripProxyArgs removes any --proxy-server/--proxy-bypass flags (both "--flag val"
-// and "--flag=val" forms) so they can be re-added cleanly from current state,
-// without mutating the input slice.
+func isLegacyPlaywrightArgs(args []string) bool {
+	for _, a := range args {
+		if strings.Contains(strings.ToLower(a), "playwright") {
+			return true
+		}
+	}
+	return false
+}
+
+// stripProxyArgs removes any --proxy / --proxy-server / --proxy-bypass flags
+// (both "--flag val" and "--flag=val" forms) so they can be re-added cleanly from
+// current state, without mutating the input slice.
 func stripProxyArgs(args []string) []string {
 	out := make([]string, 0, len(args))
 	for i := 0; i < len(args); i++ {
 		a := args[i]
-		if a == "--proxy-server" || a == "--proxy-bypass" {
+		if a == "--proxy" || a == "--proxy-server" || a == "--proxy-bypass" {
 			i++ // skip the following value too
 			continue
 		}
-		if strings.HasPrefix(a, "--proxy-server=") || strings.HasPrefix(a, "--proxy-bypass=") {
+		if strings.HasPrefix(a, "--proxy=") || strings.HasPrefix(a, "--proxy-server=") || strings.HasPrefix(a, "--proxy-bypass=") {
 			continue
 		}
 		out = append(out, a)
@@ -1291,32 +1305,6 @@ func (m *Manager) EnqueueTask(id, mode string) error {
 			state.QueuedAt = queuedAt.UnixNano()
 			state.Queued = true
 			state.QueueMode = committedMode
-		})
-	}
-	m.mu.Unlock()
-	return nil
-}
-
-// DequeueTask removes the concurrency hold. clearMode=false is used when a user
-// pauses a queued task so a later resume still knows whether bootstrap is needed.
-func (m *Manager) DequeueTask(id string, clearMode bool) error {
-	m.taskStateMu.Lock()
-	defer m.taskStateMu.Unlock()
-	n, err := strconv.ParseInt(id, 10, 64)
-	if err != nil {
-		return err
-	}
-	if err := m.pg.Dequeue(n, clearMode); err != nil {
-		return err
-	}
-	m.mu.Lock()
-	if t := m.tasks[id]; t != nil {
-		t.updateLifecycle(func(state *taskLifecycleState) {
-			state.Queued = false
-			state.QueuedAt = 0
-			if clearMode {
-				state.QueueMode = ""
-			}
 		})
 	}
 	m.mu.Unlock()

@@ -45,24 +45,6 @@ func (o EinoOwner) sqlArgs() (taskID, expID, convID any) {
 	return o.TaskID, o.ExplorationID, nil
 }
 
-// EinoCheckpointRecord represents a stored Eino checkpoint row.
-type EinoCheckpointRecord struct {
-	ID         string
-	Owner      EinoOwner
-	RunnerKind string
-	RunnerRef  string
-	Data       []byte
-	UpdatedAt  time.Time
-}
-
-// EinoSessionRecord represents a stored Eino session message history row.
-type EinoSessionRecord struct {
-	SessionID string
-	Owner     EinoOwner
-	Messages  json.RawMessage
-	UpdatedAt time.Time
-}
-
 // SaveEinoCheckpoint upserts an Eino checkpoint with explicit task/conversation ownership.
 func (d *DB) SaveEinoCheckpoint(ctx context.Context, id string, owner EinoOwner, runnerKind, runnerRef string, data []byte) error {
 	if strings.TrimSpace(id) == "" {
@@ -109,6 +91,84 @@ func (d *DB) DeleteEinoCheckpoint(ctx context.Context, id string) error {
 	return err
 }
 
+// PauseIntentAwaitingApproval stops a parked worker only while its checkpoint
+// still has a pending decision. Conversation history is retained.
+func (s *ExplorationStore) PauseIntentAwaitingApproval(ctx context.Context, intentID int64) (bool, error) {
+	ref := fmt.Sprintf("exp%d-worker-i%d", s.expID, intentID)
+	// The state-change trigger revokes pending decisions and deletes their
+	// checkpoint within this UPDATE, including when a live worker parks itself.
+	res, err := s.db.ExecContext(ctx, `UPDATE exploration_nodes SET state='paused', blocked_reason=NULL,
+content_version=content_version+1, completed_at=NULL
+WHERE exploration_id=?1 AND id=?3 AND kind='intent' AND state='running'
+AND EXISTS (SELECT 1 FROM intercept_pending p JOIN eino_checkpoints c ON c.id=p.checkpoint_id
+WHERE c.exploration_id=?1 AND c.runner_kind='worker' AND c.runner_ref=?2 AND p.status='pending')`,
+		s.expID, ref, intentID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// RevokeConversationApprovals denies pending approvals and drops checkpoints
+// for one conversation (used when a chat turn is manually stopped, including
+// turns already parked on human approval). Returns true if any pending approval
+// or checkpoint was removed.
+func (d *DB) RevokeConversationApprovals(convID int64) (bool, error) {
+	tx, err := d.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	res1, err := tx.Exec(`UPDATE intercept_pending SET status='denied', decided_at=now(),
+	audit=CASE WHEN audit IS NULL THEN NULL ELSE json_merge(audit, json_object('effective_action','deny','execution_status','not_executed')) END
+WHERE status='pending' AND (conversation_id=$1
+	OR checkpoint_id IN (SELECT id FROM eino_checkpoints WHERE conversation_id=$1))`, convID)
+	if err != nil {
+		return false, err
+	}
+	res2, err := tx.Exec(`DELETE FROM eino_checkpoints WHERE conversation_id=$1`, convID)
+	if err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	n1, _ := res1.RowsAffected()
+	n2, _ := res2.RowsAffected()
+	return n1 > 0 || n2 > 0, nil
+}
+
+// RevokeTaskRunnerApprovals denies pending approvals for one runner kind on a
+// task (e.g. a stopped main-agent turn) and drops its checkpoints. Returns true
+// if any pending approval or checkpoint was removed.
+func (d *DB) RevokeTaskRunnerApprovals(taskID, runnerKind string) (bool, error) {
+	tx, err := d.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	res1, err := tx.Exec(`UPDATE intercept_pending SET status='denied', decided_at=now(),
+	audit=CASE WHEN audit IS NULL THEN NULL ELSE json_merge(audit, json_object('effective_action','deny','execution_status','not_executed')) END
+WHERE status='pending' AND (
+	(task_id=$1 AND runner_kind=$2)
+	OR checkpoint_id IN (SELECT id FROM eino_checkpoints WHERE runner_kind=$2 AND task_id=CAST($1 AS INTEGER))
+)`, taskID, runnerKind)
+	if err != nil {
+		return false, err
+	}
+	res2, err := tx.Exec(`DELETE FROM eino_checkpoints WHERE runner_kind=$2 AND task_id=CAST($1 AS INTEGER)`, taskID, runnerKind)
+	if err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	n1, _ := res1.RowsAffected()
+	n2, _ := res2.RowsAffected()
+	return n1 > 0 || n2 > 0, nil
+}
+
 // SaveEinoSession upserts serialized Eino []*schema.Message JSON with explicit ownership.
 func (d *DB) SaveEinoSession(ctx context.Context, sessionID string, owner EinoOwner, messagesJSON []byte) error {
 	if strings.TrimSpace(sessionID) == "" {
@@ -145,12 +205,6 @@ func (d *DB) LoadEinoSession(ctx context.Context, sessionID string) (json.RawMes
 		return nil, false, err
 	}
 	return json.RawMessage(raw), true, nil
-}
-
-// DeleteEinoSession deletes a single Eino session by id.
-func (d *DB) DeleteEinoSession(ctx context.Context, sessionID string) error {
-	_, err := d.ExecContext(ctx, `DELETE FROM eino_sessions WHERE session_id=$1`, sessionID)
-	return err
 }
 
 // InterceptCheckpointMeta describes checkpoint resume metadata on an intercept_pending row.
@@ -208,7 +262,31 @@ FROM intercept_pending WHERE id=$1`, pendingID).Scan(
 // 'pending' to targetStatus. Returns claimed=true only for the winning caller,
 // preventing a race between a user decision click and the timeout sweeper.
 func (d *DB) ClaimInterceptDecision(pendingID int64, targetStatus string) (bool, error) {
-	res, err := d.Exec(`UPDATE intercept_pending SET status=$2, decided_at=now() WHERE id=$1 AND status='pending'`, pendingID, targetStatus)
+	action := "deny"
+	switch targetStatus {
+	case "allowed":
+		action = "allow"
+	case "denied":
+		action = "deny"
+	case "timeout":
+		// The effective action for a timeout is the rule's configured fallback.
+		var ta string
+		_ = d.QueryRow(`SELECT timeout_action FROM intercept_pending WHERE id=$1`, pendingID).Scan(&ta)
+		if ta == "allow" {
+			action = "allow"
+		}
+	}
+	// ClaimInterceptDecision bypasses ResolveIntercept; without mirroring its audit
+	// patch, CompleteIntercept's effective_action/execution_status predicate never
+	// matches and the approval detail page stays at "not_started".
+	res, err := d.Exec(`UPDATE intercept_pending SET status=$2, decided_at=now(),
+		audit=CASE WHEN audit IS NULL THEN NULL ELSE json_merge(audit, json_object(
+			'effective_action', $3,
+			'execution_status', CASE
+				WHEN $3='allow' AND audit->>'correlation' IS DISTINCT FROM 'exact' THEN 'unknown'
+				WHEN $3='allow' THEN 'awaiting_result'
+				ELSE 'not_executed' END)) END
+		WHERE id=$1 AND status='pending'`, pendingID, targetStatus, action)
 	if err != nil {
 		return false, err
 	}

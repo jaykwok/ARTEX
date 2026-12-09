@@ -28,6 +28,7 @@ type InterceptAudit struct {
 	Context          []InterceptContextEntry `json:"context"`
 	ContextTruncated bool                    `json:"context_truncated,omitempty"`
 	CapturedAt       time.Time               `json:"captured_at"`
+	DecisionSource   string                  `json:"decision_source,omitempty"`
 	ModelFallback    bool                    `json:"model_fallback,omitempty"`
 	ModelInput       json.RawMessage         `json:"model_input,omitempty"`
 	ModelInputDigest string                  `json:"model_input_digest,omitempty"`
@@ -63,6 +64,7 @@ func (d *DB) GetInterceptDetail(id int64) (*InterceptDetail, error) {
 	if err != nil {
 		return nil, err
 	}
+	out.IntentID = parseAgentIntentID(out.AgentName)
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &out.Audit); err != nil {
 			return nil, err

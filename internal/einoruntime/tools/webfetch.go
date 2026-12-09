@@ -47,6 +47,9 @@ func buildProxyTLSHTTPClient(proxyAddr, caCertPath string, insecureTLS bool, tim
 
 // NewWebFetchTool creates ARTEX's MITM-proxy-aware WebFetch Eino tool.
 func NewWebFetchTool(cfg Config) *FuncTool {
+	// Build the HTTP transport (proxy + CA cert pool) once per tool instance so
+	// repeated fetches reuse keep-alive connections and avoid re-reading CA PEMs.
+	sharedHC, sharedErr := buildProxyTLSHTTPClient(cfg.WebFetchProxy, cfg.WebFetchCACert, cfg.WebFetchInsecureTLS, 0)
 	schemaMap := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
@@ -81,22 +84,23 @@ func NewWebFetchTool(cfg Config) *FuncTool {
 			if in.TimeoutMS > 0 {
 				timeout = time.Duration(in.TimeoutMS) * time.Millisecond
 			}
-			hc, err := buildProxyTLSHTTPClient(cfg.WebFetchProxy, cfg.WebFetchCACert, cfg.WebFetchInsecureTLS, timeout)
-			if err != nil {
-				return fmt.Sprintf("Error building HTTP client: %v", err), nil
+			if sharedErr != nil {
+				return fmt.Sprintf("Error building HTTP client: %v", sharedErr), nil
 			}
+			reqCtx, cancel := context.WithTimeout(ctx, timeout)
+			defer cancel()
 			var bodyReader io.Reader
 			if in.Body != "" {
 				bodyReader = strings.NewReader(in.Body)
 			}
-			req, err := http.NewRequestWithContext(ctx, method, in.URL, bodyReader)
+			req, err := http.NewRequestWithContext(reqCtx, method, in.URL, bodyReader)
 			if err != nil {
 				return fmt.Sprintf("Error building request: %v", err), nil
 			}
 			for k, v := range in.Headers {
 				req.Header.Set(k, v)
 			}
-			resp, err := hc.Do(req)
+			resp, err := sharedHC.Do(req)
 			if err != nil {
 				return fmt.Sprintf("Error fetching %s: %v", in.URL, err), nil
 			}

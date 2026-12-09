@@ -7,8 +7,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/Autumn-27/artex/db"
-	einotools "github.com/Autumn-27/artex/internal/einoruntime/tools"
+	"github.com/jaykwok/artex/db"
+	einotools "github.com/jaykwok/artex/internal/einoruntime/tools"
 	einotool "github.com/cloudwego/eino/components/tool"
 )
 

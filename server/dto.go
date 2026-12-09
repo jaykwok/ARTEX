@@ -6,8 +6,8 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/traffic"
+	"github.com/jaykwok/artex/db"
+	"github.com/jaykwok/artex/traffic"
 )
 
 // DTO/serialization layer: each handler emits EXACTLY the frontend's spec shapes
@@ -609,6 +609,9 @@ type LLMProfileDTO struct {
 	// 收发模式：true=流式(SSE) | false=非流式。没有 omitempty —— false 必须出现在
 	// 响应里，否则前端读不到「非流式」，开关会回落成默认的流式。
 	Streaming bool `json:"streaming"`
+	// 直接读图能力：true(默认)=模型原生多模态直接看图 | false=纯文本模型（降级为文本提示，
+	// 可按需在「视觉兜底」绑定独立视觉模型启用 analyze_image）。不加 omitempty，保证 false 显式回传。
+	SupportsVision bool `json:"supports_vision"`
 	// 单次回复输出上限(0=不发送，由服务端默认值决定)，以及它用哪个请求字段名
 	// (''=max_tokens | 'max_completion_tokens'，仅 openai 格式有意义)。
 	MaxTokens      int    `json:"max_tokens"`
@@ -640,6 +643,7 @@ func llmProfileDTO(p *db.LLMProfile) LLMProfileDTO {
 		Priority:         p.Priority,
 		PoolExclude:      p.PoolExclude,
 		Streaming:        p.Streaming,
+		SupportsVision:   p.SupportsVision,
 		MaxTokens:        p.MaxTokens,
 		MaxTokensField:   p.MaxTokensField,
 		SessionHeaderKey: p.SessionHeaderKey,

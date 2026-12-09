@@ -1,8 +1,6 @@
-"use client";
-
 import * as React from "react";
 
-import Link from "next/link";
+import { Link } from "react-router-dom";
 
 import {
   DndContext,
@@ -18,9 +16,6 @@ import {
 } from "@dnd-kit/core";
 import {
   ArchiveIcon,
-  ArrowDownIcon,
-  ArrowUpDownIcon,
-  ArrowUpIcon,
   ChevronRightIcon,
   EyeIcon,
   FolderInputIcon,
@@ -43,6 +38,7 @@ import {
   XIcon,
 } from "lucide-react";
 import { toast } from "sonner";
+import { useVisibleInterval } from "@/hooks/use-visible-interval";
 
 import { StatusBadge } from "@/components/status-badge";
 import { TablePagination } from "@/components/table-pagination";
@@ -111,13 +107,14 @@ import {
   SheetTitle,
   SheetTrigger,
 } from "@/components/ui/sheet";
+import { SortableHead } from "@/components/ui/sortable-head";
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { api } from "@/lib/api";
+import { ApiError, api } from "@/lib/api";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { type SortDirection, useStoredSortPreference } from "@/lib/sort-preference";
 import type {
@@ -481,9 +478,8 @@ export default function TasksPage() {
   React.useEffect(() => {
     load();
     loadCategories();
-    const i = setInterval(load, POLL_MS);
-    return () => clearInterval(i);
   }, [load, loadCategories]);
+  useVisibleInterval(load, POLL_MS);
 
   const refreshCategoriesAndTasks = React.useCallback(() => {
     lastRef.current = "";
@@ -517,11 +513,9 @@ export default function TasksPage() {
 
   // tick every second so running tasks' 运行时长 counts up live.
   React.useEffect(() => {
-    if (!hasRunning) return;
-    setNowSec(Math.floor(Date.now() / 1000));
-    const i = setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 1000);
-    return () => clearInterval(i);
+    if (hasRunning) setNowSec(Math.floor(Date.now() / 1000));
   }, [hasRunning]);
+  useVisibleInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 1000, { enabled: hasRunning });
 
   const deleteTask = React.useCallback(
     async (id: string, options: DeleteTaskOptions) => {
@@ -937,7 +931,7 @@ export default function TasksPage() {
                         aria-label="选择本页全部任务"
                       />
                     </TableHead>
-                    <SortableTaskHead
+                    <SortableHead
                       field="id"
                       label="ID"
                       activeField={sortField}
@@ -948,7 +942,7 @@ export default function TasksPage() {
                     <TableHead>名称</TableHead>
                     <TableHead>描述</TableHead>
                     <TableHead>目标</TableHead>
-                    <SortableTaskHead
+                    <SortableHead
                       field="status"
                       label="状态"
                       activeField={sortField}
@@ -960,7 +954,7 @@ export default function TasksPage() {
                       漏洞 <span className="text-muted-foreground font-normal">严/高/中/低</span>
                     </TableHead>
                     <TableHead className="text-center">运行中 Worker</TableHead>
-                    <SortableTaskHead
+                    <SortableHead
                       field="created"
                       label="创建时间"
                       activeField={sortField}
@@ -968,7 +962,7 @@ export default function TasksPage() {
                       align="right"
                       onSort={sortTasksBy}
                     />
-                    <SortableTaskHead
+                    <SortableHead
                       field="duration"
                       label="运行时长"
                       activeField={sortField}
@@ -1019,56 +1013,6 @@ export default function TasksPage() {
         <TaskArchivesPanel onChanged={load} />
       </TabsContent>
     </Tabs>
-  );
-}
-
-function taskSortIcon(active: boolean, direction: SortDirection) {
-  if (!active) {
-    return <ArrowUpDownIcon className="size-3.5 opacity-40 transition-opacity group-hover/sort:opacity-100" />;
-  }
-  if (direction === "asc") return <ArrowUpIcon className="size-3.5" />;
-  return <ArrowDownIcon className="size-3.5" />;
-}
-
-function SortableTaskHead({
-  field,
-  label,
-  activeField,
-  direction,
-  align = "left",
-  className,
-  onSort,
-}: {
-  field: TaskSortField;
-  label: string;
-  activeField: TaskSortField;
-  direction: SortDirection;
-  align?: "left" | "right";
-  className?: string;
-  onSort: (field: TaskSortField) => void;
-}) {
-  const active = activeField === field;
-  let ariaSort: React.AriaAttributes["aria-sort"] = "none";
-  if (active) ariaSort = direction === "asc" ? "ascending" : "descending";
-
-  let actionLabel = `按${label}倒序排序`;
-  if (active) actionLabel = `${label}当前${direction === "asc" ? "正序" : "倒序"}，点击切换排序方向`;
-
-  return (
-    <TableHead className={className} aria-sort={ariaSort}>
-      <button
-        type="button"
-        className={cn(
-          "group/sort inline-flex h-full w-full items-center gap-1 outline-none focus-visible:underline",
-          align === "right" && "justify-end",
-        )}
-        aria-label={actionLabel}
-        onClick={() => onSort(field)}
-      >
-        <span>{label}</span>
-        {taskSortIcon(active, direction)}
-      </button>
-    </TableHead>
   );
 }
 
@@ -1204,7 +1148,7 @@ const TaskRow = React.memo(function TaskRow({
       </TableCell>
       <TableCell className="text-muted-foreground max-w-40">
         <Link
-          href={`/function/tasks/detail?id=${encodeURIComponent(task.id)}`}
+          to={`/function/tasks/detail?id=${encodeURIComponent(task.id)}`}
           className="block truncate rounded-sm hover:text-foreground hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           title={task.description}
         >
@@ -1289,7 +1233,7 @@ const TaskRow = React.memo(function TaskRow({
       <TableCell className="sticky right-0 z-10 bg-card text-right shadow-[-1px_0_0_0_hsl(var(--border))] group-hover:bg-muted/50">
         <div className="flex items-center justify-end gap-0.5">
           <Button size="icon" variant="ghost" asChild aria-label="查看任务详情" title="查看任务详情">
-            <Link href={`/function/tasks/detail?id=${encodeURIComponent(task.id)}`}>
+            <Link to={`/function/tasks/detail?id=${encodeURIComponent(task.id)}`}>
               <EyeIcon />
             </Link>
           </Button>
@@ -1373,7 +1317,7 @@ function TaskNameEditor({ task, onRename }: { task: Task; onRename: (task: Task,
   return (
     <div className="flex min-w-0 items-center gap-1">
       <Link
-        href={`/function/tasks/detail?id=${encodeURIComponent(task.id)}`}
+        to={`/function/tasks/detail?id=${encodeURIComponent(task.id)}`}
         className="min-w-0 truncate rounded-sm hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
         title={task.name?.trim() ? task.name : task.description}
       >
@@ -1663,44 +1607,66 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
   const [loading, setLoading] = React.useState(true);
   const pendingRestoreIDs = React.useRef(new Set<number>());
 
-  const load = React.useCallback(async () => {
-    try {
-      const result = await api.taskArchives({
-        page,
-        size: pageSize,
-        q: query.trim(),
-        state: stateFilter === "all" ? undefined : stateFilter,
-      });
-      setArchives(result.items);
-      setTotal(result.total);
-      setSelected((current) => {
-        const visible = new Set(result.items.map((archive) => archive.id));
-        return new Set([...current].filter((id) => visible.has(id)));
-      });
-      const pending = [...pendingRestoreIDs.current];
-      if (pending.length > 0) {
-        const states = await Promise.allSettled(pending.map((id) => api.taskArchive(id)));
-        let restored = false;
-        states.forEach((state, index) => {
-          if (state.status !== "rejected" || !(state.reason instanceof Error)) return;
-          if (!state.reason.message.includes("归档不存在")) return;
-          pendingRestoreIDs.current.delete(pending[index]);
-          restored = true;
+  const loadInFlight = React.useRef(false);
+  const aliveRef = React.useRef(true);
+  React.useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+    };
+  }, []);
+
+  const load = React.useCallback(
+    async (silent = false) => {
+      if (loadInFlight.current) return;
+      loadInFlight.current = true;
+      try {
+        const result = await api.taskArchives({
+          page,
+          size: pageSize,
+          q: query.trim(),
+          state: stateFilter === "all" ? undefined : stateFilter,
         });
-        if (restored) onChanged();
+        if (!aliveRef.current) return;
+        setArchives(result.items);
+        setTotal(result.total);
+        setSelected((current) => {
+          const visible = new Set(result.items.map((archive) => archive.id));
+          return new Set([...current].filter((id) => visible.has(id)));
+        });
+        const pending = [...pendingRestoreIDs.current];
+        if (pending.length > 0) {
+          const states = await Promise.allSettled(pending.map((id) => api.taskArchive(id)));
+          if (!aliveRef.current) return;
+          let restored = false;
+          states.forEach((state, index) => {
+            if (state.status !== "rejected" || !(state.reason instanceof ApiError) || state.reason.status !== 404) return;
+            pendingRestoreIDs.current.delete(pending[index]);
+            restored = true;
+          });
+          if (restored) onChanged();
+        }
+      } catch (error) {
+        if (!silent && aliveRef.current) {
+          toast.error(`读取归档列表失败：${(error as Error).message}`);
+        }
+      } finally {
+        loadInFlight.current = false;
+        if (aliveRef.current) setLoading(false);
       }
-    } catch (error) {
-      toast.error(`读取归档列表失败：${(error as Error).message}`);
-    } finally {
-      setLoading(false);
-    }
-  }, [onChanged, page, pageSize, query, stateFilter]);
+    },
+    [onChanged, page, pageSize, query, stateFilter],
+  );
 
   React.useEffect(() => {
-    void load();
-    const timer = setInterval(() => void load(), 2_000);
-    return () => clearInterval(timer);
+    void load(false);
   }, [load]);
+
+  const hasProcessingArchives =
+    archives.some((archive) => ARCHIVE_PROCESSING_STATES.has(archive.state)) || pendingRestoreIDs.current.size > 0;
+  useVisibleInterval(() => {
+    void load(true);
+  }, hasProcessingArchives ? 2_000 : null);
 
   const selectable = React.useMemo(
     () => archives.filter((archive) => !ARCHIVE_PROCESSING_STATES.has(archive.state)),
@@ -2712,7 +2678,7 @@ function DraggableCategoryTask({ task, disabled, moving }: { task: Task; disable
       </ItemMedia>
       <ItemContent className="min-w-0">
         <ItemTitle className="w-full min-w-0">
-          <Link href={`/function/tasks/detail?id=${encodeURIComponent(task.id)}`} className="truncate hover:underline">
+          <Link to={`/function/tasks/detail?id=${encodeURIComponent(task.id)}`} className="truncate hover:underline">
             {task.name?.trim() || task.description || `任务 #${task.id}`}
           </Link>
         </ItemTitle>
@@ -2908,7 +2874,7 @@ function CategoryManagementSheet({
             分类管理
           </Button>
         </SheetTrigger>
-        <SheetContent className="grid h-full w-full! max-w-none! grid-rows-[auto_minmax(0,1fr)_auto] gap-0 overflow-hidden p-0 sm:w-[48rem]! sm:max-w-[48rem]!">
+        <SheetContent size="xl" className="grid h-full grid-rows-[auto_minmax(0,1fr)_auto] gap-0 overflow-hidden p-0">
           <SheetHeader className="border-b px-6 py-5">
             <SheetTitle>任务分类管理</SheetTitle>
             <SheetDescription>分类用于任务筛选与归档；修改不会影响任务执行，删除后任务会移入未分类。</SheetDescription>

@@ -30,3 +30,14 @@ export const NAVBAR_STYLE_OPTIONS = [
 ] as const;
 export const NAVBAR_STYLE_VALUES = NAVBAR_STYLE_OPTIONS.map((v) => v.value);
 export type NavbarStyle = (typeof NAVBAR_STYLE_VALUES)[number];
+
+// UI Scale (auto adapts to viewport resolution & OS DPI via root clamp())
+export const UI_SCALE_OPTIONS = [
+  { label: "自动（按分辨率/DPI）", value: "auto" },
+  { label: "90%", value: "90" },
+  { label: "100%", value: "100" },
+  { label: "110%", value: "110" },
+  { label: "125%", value: "125" },
+] as const;
+export const UI_SCALE_VALUES = UI_SCALE_OPTIONS.map((v) => v.value);
+export type UIScale = (typeof UI_SCALE_VALUES)[number];

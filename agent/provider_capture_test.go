@@ -7,12 +7,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Autumn-27/artex/llmrec"
+	"github.com/jaykwok/artex/llmrec"
 )
 
-// The transport is the only layer that still sees the wire bodies: norma builds
-// the request body internally and decodes the SSE response before the recorder
-// gets it. This checks the round trip preserves both directions untouched.
+// The transport captures the request and response before model decoding.
+// Check that recording preserves both bodies.
 func TestRoundTripCapturesRawBodies(t *testing.T) {
 	const sse = "event: message_start\ndata: {\"type\":\"message_start\"}\n\nevent: message_stop\ndata: {}\n\n"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -21,7 +20,7 @@ func TestRoundTripCapturesRawBodies(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := quotaAwareHTTPClient("", "")
+	client, err := newCaptureHTTPClient("", "")
 	if err != nil {
 		t.Fatalf("client: %v", err)
 	}
@@ -45,7 +44,7 @@ func TestRoundTripCapturesRawBodies(t *testing.T) {
 	_ = resp.Body.Close()
 
 	if string(got) != sse {
-		t.Fatal("capture altered the response delivered to norma")
+		t.Fatal("capture altered the response delivered to the model")
 	}
 	if capt.RawRequest() != reqBody {
 		t.Fatalf("RawRequest()=%q want %q", capt.RawRequest(), reqBody)
@@ -65,7 +64,7 @@ func TestRoundTripCaptures429BodyAlongsideQuotaRewrite(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := quotaAwareHTTPClient("", "")
+	client, err := newCaptureHTTPClient("", "")
 	if err != nil {
 		t.Fatalf("client: %v", err)
 	}
@@ -82,19 +81,20 @@ func TestRoundTripCaptures429BodyAlongsideQuotaRewrite(t *testing.T) {
 	}
 	defer resp.Body.Close()
 
-	// Quota exhaustion is normalized to 402 so the router fails over.
-	if resp.StatusCode != http.StatusPaymentRequired {
-		t.Fatalf("status=%d want 402", resp.StatusCode)
-	}
-	if capt.RawResponse() != body {
-		t.Fatalf("RawResponse()=%q want %q", capt.RawResponse(), body)
+	// Wire status must remain unmodified (429); quota classification runs downstream
+	// on typed *einomodel.APIError rather than mutating HTTP status codes in flight.
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("status=%d want 429", resp.StatusCode)
 	}
 	rest, err := io.ReadAll(resp.Body)
 	if err != nil {
-		t.Fatalf("read replaced body: %v", err)
+		t.Fatalf("read response body: %v", err)
 	}
 	if string(rest) != body {
-		t.Fatalf("replaced body=%q want it still readable", rest)
+		t.Fatalf("body=%q want %q", rest, body)
+	}
+	if capt.RawResponse() != body {
+		t.Fatalf("RawResponse()=%q want %q", capt.RawResponse(), body)
 	}
 }
 
@@ -106,7 +106,7 @@ func TestRoundTripWithoutCaptureIsUnchanged(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := quotaAwareHTTPClient("", "")
+	client, err := newCaptureHTTPClient("", "")
 	if err != nil {
 		t.Fatalf("client: %v", err)
 	}

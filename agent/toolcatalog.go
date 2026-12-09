@@ -4,8 +4,8 @@ import (
 	"context"
 	"encoding/json"
 
-	einomodel "github.com/Autumn-27/artex/internal/einoruntime/model"
-	einotools "github.com/Autumn-27/artex/internal/einoruntime/tools"
+	einomodel "github.com/jaykwok/artex/internal/einoruntime/model"
+	einotools "github.com/jaykwok/artex/internal/einoruntime/tools"
 	einotool "github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
 )
@@ -24,8 +24,22 @@ func ToolMeta(t einotool.BaseTool) (name, desc string, schemaMap map[string]any)
 	if t == nil {
 		return "", "", nil
 	}
-	if o, ok := t.(*overriddenTool); ok {
-		return o.name, o.desc, o.schema
+	for cur := t; cur != nil; {
+		if o, ok := cur.(*overriddenTool); ok {
+			return o.name, o.desc, o.schema
+		}
+		if o, ok := cur.(*overriddenEnhancedTool); ok {
+			return o.name, o.desc, o.schema
+		}
+		if ub, ok := cur.(interface{ UnwrapBase() einotool.BaseTool }); ok {
+			cur = ub.UnwrapBase()
+			continue
+		}
+		if u, ok := cur.(interface{ Unwrap() einotool.InvokableTool }); ok {
+			cur = u.Unwrap()
+			continue
+		}
+		break
 	}
 	info, err := t.Info(context.Background())
 	if err != nil || info == nil {
@@ -98,19 +112,12 @@ func BuiltinToolSeeds() []ToolSeed {
 	return out
 }
 
-// ToolResolve, if set, post-processes an agent's fully-assembled tool list against
-// the DB tools table.
-var ToolResolve func(ctx context.Context, agentKey string, tools []einotool.BaseTool) []einotool.BaseTool
-
 // DecorateTool wraps t so Info() reports the DB overrides and InvokableRun()
-// injects scalar parameter defaults whenever the model omitted them.
+// injects scalar parameter defaults whenever the model omitted them, while
+// preserving EnhancedInvokableTool vs InvokableTool dispatch.
 func DecorateTool(t einotool.BaseTool, desc string, schemaMap map[string]any) einotool.BaseTool {
 	if t == nil {
 		return nil
-	}
-	inv, ok := t.(einotool.InvokableTool)
-	if !ok {
-		return t
 	}
 	name, origDesc, origSchema := ToolMeta(t)
 	if desc == "" {
@@ -119,11 +126,28 @@ func DecorateTool(t einotool.BaseTool, desc string, schemaMap map[string]any) ei
 	if len(schemaMap) == 0 {
 		schemaMap = origSchema
 	}
-	return &overriddenTool{inner: inv, name: name, desc: desc, schema: schemaMap}
+	if enh, ok := t.(einotool.EnhancedInvokableTool); ok {
+		return &overriddenEnhancedTool{
+			EnhancedToolDecorator: einotools.EnhancedToolDecorator{Inner: enh},
+			name:                  name,
+			desc:                  desc,
+			schema:                schemaMap,
+		}
+	}
+	inv, ok := t.(einotool.InvokableTool)
+	if !ok {
+		return t
+	}
+	return &overriddenTool{
+		ToolDecorator: einotools.ToolDecorator{Inner: inv},
+		name:          name,
+		desc:          desc,
+		schema:        schemaMap,
+	}
 }
 
 type overriddenTool struct {
-	inner  einotool.InvokableTool
+	einotools.ToolDecorator
 	name   string
 	desc   string
 	schema map[string]any
@@ -137,35 +161,29 @@ func (o *overriddenTool) Info(_ context.Context) (*schema.ToolInfo, error) {
 
 func (o *overriddenTool) InvokableRun(ctx context.Context, in string, opts ...einotool.Option) (string, error) {
 	patched := injectDefaults(json.RawMessage(in), o.schema)
-	return o.inner.InvokableRun(ctx, string(patched), opts...)
+	return o.Inner.InvokableRun(ctx, string(patched), opts...)
 }
 
-func (o *overriddenTool) ReadOnly() bool {
-	if ro, ok := o.inner.(einotools.ReadOnlyTool); ok {
-		return ro.ReadOnly()
-	}
-	return false
+type overriddenEnhancedTool struct {
+	einotools.EnhancedToolDecorator
+	name   string
+	desc   string
+	schema map[string]any
 }
 
-func (o *overriddenTool) ConcurrencySafe() bool {
-	if cs, ok := o.inner.(einotools.ConcurrencySafeTool); ok {
-		return cs.ConcurrencySafe()
-	}
-	return false
+var _ einotool.EnhancedInvokableTool = (*overriddenEnhancedTool)(nil)
+
+func (o *overriddenEnhancedTool) Info(_ context.Context) (*schema.ToolInfo, error) {
+	return einomodel.ToolInfoFromMap(o.name, o.desc, o.schema)
 }
 
-func (o *overriddenTool) ShortDescription() string {
-	if s, ok := o.inner.(interface{ ShortDescription() string }); ok {
-		return s.ShortDescription()
+func (o *overriddenEnhancedTool) InvokableRun(ctx context.Context, arg *schema.ToolArgument, opts ...einotool.Option) (*schema.ToolResult, error) {
+	in := ""
+	if arg != nil {
+		in = arg.Text
 	}
-	return ""
-}
-
-func (o *overriddenTool) AllowedAgent(agent string) bool {
-	if a, ok := o.inner.(interface{ AllowedAgent(string) bool }); ok {
-		return a.AllowedAgent(agent)
-	}
-	return true
+	patched := injectDefaults(json.RawMessage(in), o.schema)
+	return o.Inner.InvokableRun(ctx, &schema.ToolArgument{Text: string(patched)}, opts...)
 }
 
 func injectDefaults(in json.RawMessage, schemaMap map[string]any) json.RawMessage {

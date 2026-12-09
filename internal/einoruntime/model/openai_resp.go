@@ -30,6 +30,7 @@ type oaiRespRequest struct {
 	MaxOutputTokens int               `json:"max_output_tokens,omitempty"`
 	Temperature     *float32          `json:"temperature,omitempty"`
 	Reasoning       *oaiRespReasoning `json:"reasoning,omitempty"`
+	Store           bool              `json:"store"`
 	Stream          bool              `json:"stream"`
 }
 
@@ -104,35 +105,7 @@ func (m *ChatModel) buildOpenAIResponsesBody(input []*schema.Message, rc resolve
 				})
 			}
 		case schema.User:
-			var content []map[string]any
-			if len(msg.UserInputMultiContent) > 0 {
-				for _, p := range msg.UserInputMultiContent {
-					switch p.Type {
-					case schema.ChatMessagePartTypeText:
-						if p.Text != "" {
-							content = append(content, map[string]any{"type": "input_text", "text": p.Text})
-						}
-					case schema.ChatMessagePartTypeImageURL:
-						if p.Image != nil {
-							imgURL := ""
-							if p.Image.URL != nil && *p.Image.URL != "" {
-								imgURL = *p.Image.URL
-							} else if p.Image.Base64Data != nil && *p.Image.Base64Data != "" {
-								mt := p.Image.MIMEType
-								if mt == "" {
-									mt = "image/jpeg"
-								}
-								imgURL = "data:" + mt + ";base64," + *p.Image.Base64Data
-							}
-							if imgURL != "" {
-								content = append(content, map[string]any{"type": "input_image", "image_url": imgURL})
-							}
-						}
-					}
-				}
-			} else if msg.Content != "" {
-				content = append(content, map[string]any{"type": "input_text", "text": msg.Content})
-			}
+			content := openAIRespPartsFromMessage(msg)
 			if len(content) > 0 {
 				items = append(items, map[string]any{
 					"type":    "message",
@@ -163,10 +136,14 @@ func (m *ChatModel) buildOpenAIResponsesBody(input []*schema.Message, rc resolve
 				})
 			}
 		case schema.Tool:
+			var output any = messageText(msg)
+			if hasImageParts(msg) {
+				output = openAIRespPartsFromMessage(msg)
+			}
 			items = append(items, map[string]any{
 				"type":    "function_call_output",
 				"call_id": msg.ToolCallID,
-				"output":  messageText(msg),
+				"output":  output,
 			})
 		}
 	}
@@ -177,9 +154,10 @@ func (m *ChatModel) buildOpenAIResponsesBody(input []*schema.Message, rc resolve
 		Input:           items,
 		MaxOutputTokens: rc.maxTokens,
 		Temperature:     rc.temperature,
+		Store:           false, // do not retain responses server-side
 		Stream:          stream,
 	}
-	if m.cfg.ReasoningEffort != "" {
+	if m.cfg.ReasoningEffort != "" && rc.thinking != "disabled" {
 		req.Reasoning = &oaiRespReasoning{Effort: m.cfg.ReasoningEffort}
 	}
 	if len(rc.tools) > 0 {
@@ -467,4 +445,33 @@ func (m *ChatModel) streamOpenAIResponses(ctx context.Context, input []*schema.M
 		}
 	}()
 	return sr, nil
+}
+
+func openAIRespPartsFromMessage(msg *schema.Message) []map[string]any {
+	if msg == nil {
+		return nil
+	}
+	var content []map[string]any
+	if len(msg.UserInputMultiContent) > 0 {
+		if msg.Content != "" {
+			content = append(content, map[string]any{"type": "input_text", "text": msg.Content})
+		}
+		for _, p := range msg.UserInputMultiContent {
+			switch p.Type {
+			case schema.ChatMessagePartTypeText:
+				if p.Text != "" {
+					content = append(content, map[string]any{"type": "input_text", "text": p.Text})
+				}
+			case schema.ChatMessagePartTypeImageURL:
+				if imgURL := imageDataURL(p.Image); imgURL != "" {
+					content = append(content, map[string]any{"type": "input_image", "image_url": imgURL})
+				}
+			}
+		}
+		return content
+	}
+	if msg.Content != "" {
+		content = append(content, map[string]any{"type": "input_text", "text": msg.Content})
+	}
+	return content
 }

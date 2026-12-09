@@ -1,5 +1,3 @@
-"use client";
-
 import * as React from "react";
 import { toast } from "sonner";
 import {
@@ -45,7 +43,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { cn } from "@/lib/utils";
+import { cn, copyText } from "@/lib/utils";
 import { api } from "@/lib/api";
 import { deleteTaskRecords } from "@/lib/llm-record-deletion";
 import type { LLMRecordItem, LLMRecordDetail, LLMTask } from "@/lib/types";
@@ -87,19 +85,7 @@ function CopyButton({ text }: { text: string }) {
   const disabled = !text;
   const copy = async () => {
     if (disabled) return;
-    try {
-      await navigator.clipboard.writeText(text);
-    } catch {
-      // navigator.clipboard 在非安全上下文(如 http 局域网)不可用，回退到 execCommand。
-      const ta = document.createElement("textarea");
-      ta.value = text;
-      ta.style.position = "fixed";
-      ta.style.opacity = "0";
-      document.body.appendChild(ta);
-      ta.select();
-      try { document.execCommand("copy"); } catch { /* 忽略：不支持则静默 */ }
-      document.body.removeChild(ta);
-    }
+    if (!(await copyText(text))) return;
     setCopied(true);
     if (timer.current) clearTimeout(timer.current);
     timer.current = setTimeout(() => setCopied(false), 1500);

@@ -7,7 +7,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	einotools "github.com/Autumn-27/artex/internal/einoruntime/tools"
+	einotools "github.com/jaykwok/artex/internal/einoruntime/tools"
 )
 
 func TestCapturePreservesMiddleEvidenceAndUTF8(t *testing.T) {

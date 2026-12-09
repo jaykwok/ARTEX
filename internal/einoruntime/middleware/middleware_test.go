@@ -3,19 +3,20 @@ package middleware
 import (
 	"context"
 	"encoding/json"
-	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/internal/einoruntime/checkpoint"
-	einomodel "github.com/Autumn-27/artex/internal/einoruntime/model"
-	"github.com/Autumn-27/artex/internal/einoruntime/tools"
+	"github.com/jaykwok/artex/db"
+	"github.com/jaykwok/artex/internal/einoruntime/checkpoint"
+	einomodel "github.com/jaykwok/artex/internal/einoruntime/model"
+	"github.com/jaykwok/artex/internal/einoruntime/tools"
 	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/components/model"
 	einotool "github.com/cloudwego/eino/components/tool"
@@ -110,8 +111,15 @@ func (g *mockGuardEval) PostToolUse(_ context.Context, _ string, _ json.RawMessa
 }
 
 func TestGuardInterruptAndSQLiteCheckpointResumeAcrossRestart(t *testing.T) {
+	t.Run("matching decision", func(t *testing.T) { testGuardRestart(t, true) })
+	t.Run("stale decision", func(t *testing.T) { testGuardRestart(t, false) })
+}
+
+func testGuardRestart(t *testing.T, matching bool) {
+	t.Helper()
 	ctx := context.Background()
-	pg, err := db.Open(filepath.Join(t.TempDir(), "hitl.sqlite"))
+	dbPath := filepath.Join(t.TempDir(), "hitl.sqlite")
+	pg, err := db.Open(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,10 +137,11 @@ func TestGuardInterruptAndSQLiteCheckpointResumeAcrossRestart(t *testing.T) {
 	})
 
 	var readCount atomic.Int32
+	var countNotesCalls atomic.Int32
 	var bashExecutedCmd string
 	var bashCount atomic.Int32
 
-	buildAgent := func(fm *fakeModel, eval GuardEvaluator) (*adk.Runner, error) {
+	buildAgent := func(pg *db.DB, fm *fakeModel, eval GuardEvaluator) (*adk.Runner, error) {
 		readTool := tools.NewFuncTool("Read", "read file", map[string]any{
 			"type":       "object",
 			"properties": map[string]any{"file_path": map[string]any{"type": "string"}},
@@ -140,7 +149,9 @@ func TestGuardInterruptAndSQLiteCheckpointResumeAcrossRestart(t *testing.T) {
 			readCount.Add(1)
 			return "file-contents", nil
 		})
-		bashTool := tools.NewFuncTool("Bash", "run shell", map[string]any{
+		countNotes := tools.NewFuncTool("CountNotes", "count saved notes", map[string]any{"type": "object"}, true, true,
+			func(context.Context, string) (string, error) { countNotesCalls.Add(1); return "2 notes", nil })
+		bashTool := tools.NewFuncTool("Bash", "test approval", map[string]any{
 			"type":       "object",
 			"properties": map[string]any{"command": map[string]any{"type": "string"}},
 		}, false, false, func(_ context.Context, args string) (string, error) {
@@ -159,7 +170,7 @@ func TestGuardInterruptAndSQLiteCheckpointResumeAcrossRestart(t *testing.T) {
 			Model:       fm,
 			ToolsConfig: adk.ToolsConfig{
 				ToolsNodeConfig: compose.ToolsNodeConfig{
-					Tools: []einotool.BaseTool{readTool, bashTool},
+					Tools: []einotool.BaseTool{readTool, bashTool, countNotes},
 				},
 			},
 			Handlers: []adk.ChatModelAgentMiddleware{
@@ -180,17 +191,18 @@ func TestGuardInterruptAndSQLiteCheckpointResumeAcrossRestart(t *testing.T) {
 	fm1 := &fakeModel{
 		handler: func(call int, _ []*schema.Message, _ []*schema.ToolInfo, _ []model.Option) (*schema.Message, error) {
 			if call == 1 {
-				i0, i1 := 0, 1
+				i0, i1, i2 := 0, 1, 2
 				return schema.AssistantMessage("", []schema.ToolCall{
 					{Index: &i0, ID: "call_read", Type: "function", Function: schema.FunctionCall{Name: "Read", Arguments: `{"file_path":"a.txt"}`}},
-					{Index: &i1, ID: "call_bash", Type: "function", Function: schema.FunctionCall{Name: "Bash", Arguments: `{"command":"rm -rf /tmp/x"}`}},
+					{Index: &i1, ID: "call_bash", Type: "function", Function: schema.FunctionCall{Name: "Bash", Arguments: `{"command":"review original note"}`}},
+					{Index: &i2, ID: "call_notes", Type: "function", Function: schema.FunctionCall{Name: "CountNotes", Arguments: `{}`}},
 				}), nil
 			}
 			return schema.AssistantMessage("unexpected second call before resume", nil), nil
 		},
 	}
 
-	runner1, err := buildAgent(fm1, eval)
+	runner1, err := buildAgent(pg, fm1, eval)
 	if err != nil {
 		t.Fatalf("buildAgent 1: %v", err)
 	}
@@ -216,33 +228,57 @@ func TestGuardInterruptAndSQLiteCheckpointResumeAcrossRestart(t *testing.T) {
 	if interruptID == "" || gotInfo == nil || gotInfo.ToolName != "Bash" {
 		t.Fatalf("expected Bash StatefulInterrupt, got id=%q info=%+v", interruptID, gotInfo)
 	}
-	if readCount.Load() != 1 || bashCount.Load() != 0 {
-		t.Fatalf("before resume: readCount=%d bashCount=%d", readCount.Load(), bashCount.Load())
+	if readCount.Load() != 1 || countNotesCalls.Load() != 1 || bashCount.Load() != 0 {
+		t.Fatalf("before resume: read=%d count=%d guarded=%d", readCount.Load(), countNotesCalls.Load(), bashCount.Load())
 	}
 
-	// Simulate process restart: completely fresh fakeModel + agent + runner backed by same SQLite DB.
+	// Reopen the store and recreate the runner. Only the SQLite file survives.
+	if err := pg.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := db.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
 	fm2 := &fakeModel{
 		handler: func(_ int, msgs []*schema.Message, _ []*schema.ToolInfo, _ []model.Option) (*schema.Message, error) {
 			// Verify model receives edited Bash output.
 			var sawEdited bool
+			var sawBlock bool
+			var ids []string
 			for _, m := range msgs {
+				if m.Role == schema.Tool {
+					ids = append(ids, m.ToolCallID)
+				}
 				if m.Role == schema.Tool && strings.Contains(m.Content, "ran:whoami") {
 					sawEdited = true
 				}
+				if m.Role == schema.Tool && m.ToolCallID == "call_bash" && strings.Contains(m.Content, "检查点不匹配") {
+					sawBlock = true
+				}
 			}
-			if !sawEdited {
-				return nil, errors.New("model did not receive edited Bash tool output")
+			if strings.Join(ids, ",") != "call_read,call_bash,call_notes" {
+				return nil, fmt.Errorf("unexpected tool results after resume: %v", ids)
+			}
+			if sawEdited != matching || sawBlock == matching {
+				return nil, fmt.Errorf("unexpected approval outcome: edited=%v blocked=%v", sawEdited, sawBlock)
 			}
 			return schema.AssistantMessage("all done after approval", nil), nil
 		},
 	}
-	runner2, err := buildAgent(fm2, eval)
+	runner2, err := buildAgent(reopened, fm2, eval)
 	if err != nil {
 		t.Fatalf("buildAgent 2: %v", err)
+	}
+	pendingID := gotInfo.PendingID
+	if !matching {
+		pendingID++
 	}
 	resIter, err := runner2.ResumeWithParams(runCtx, ckptID, &adk.ResumeParams{
 		Targets: map[string]any{
 			interruptID: checkpoint.GuardResumeDecision{
+				PendingID:   pendingID,
 				Approved:    true,
 				EditedInput: `{"command":"whoami"}`,
 			},
@@ -271,11 +307,11 @@ func TestGuardInterruptAndSQLiteCheckpointResumeAcrossRestart(t *testing.T) {
 	if finalText != "all done after approval" {
 		t.Fatalf("finalText=%q", finalText)
 	}
-	if bashExecutedCmd != "whoami" || bashCount.Load() != 1 {
+	if matching && (bashExecutedCmd != "whoami" || bashCount.Load() != 1) || !matching && bashCount.Load() != 0 {
 		t.Fatalf("bashExecutedCmd=%q bashCount=%d", bashExecutedCmd, bashCount.Load())
 	}
-	if readCount.Load() != 1 {
-		t.Fatalf("sibling Read tool re-executed after resume: readCount=%d", readCount.Load())
+	if readCount.Load() != 1 || countNotesCalls.Load() != 1 {
+		t.Fatalf("sibling calls after resume: read=%d count=%d", readCount.Load(), countNotesCalls.Load())
 	}
 }
 
@@ -525,5 +561,277 @@ func TestWorkerFinalizerNudgesAndCapsAtTwo(t *testing.T) {
 	}
 	if nudge, failed := mw.CheckBeforeExit(ctx); nudge != "" || !failed || !mw.Failed() {
 		t.Fatalf("3rd check should fail: nudge=%q failed=%v", nudge, failed)
+	}
+}
+
+func TestEmergencyCompactNeverOrphansToolMessages(t *testing.T) {
+	ctx := context.Background()
+	summarizer := &fakeModel{
+		handler: func(_ int, _ []*schema.Message, _ []*schema.ToolInfo, _ []model.Option) (*schema.Message, error) {
+			return schema.AssistantMessage("summary", nil), nil
+		},
+	}
+	mw := NewReactive413Middleware(summarizer, "skill", 3)
+
+	assertNoOrphanTool := func(t *testing.T, msgs []*schema.Message) {
+		t.Helper()
+		seenCalls := map[string]bool{}
+		for i, m := range msgs {
+			if m.Role == schema.Assistant {
+				for _, tc := range m.ToolCalls {
+					seenCalls[tc.ID] = true
+				}
+			}
+			if m.Role == schema.Tool && !seenCalls[m.ToolCallID] {
+				t.Fatalf("orphan Tool message at index %d (tool_call_id=%q): %+v", i, m.ToolCallID, msgs)
+			}
+		}
+	}
+
+	// Case 1: multi-turn tool history [System, User0, Asst1, Tool1, Asst2, Tool2a, Tool2b].
+	// cut starts at Tool2a and must land on Asst2 (NOT step past Asst2 onto Tool1).
+	i0, i1 := 0, 1
+	multiTurn := []*schema.Message{
+		schema.SystemMessage("sys"),
+		schema.UserMessage("start"),
+		schema.AssistantMessage("", []schema.ToolCall{
+			{Index: &i0, ID: "tc1", Type: "function", Function: schema.FunctionCall{Name: "Read", Arguments: `{}`}},
+		}),
+		schema.ToolMessage("res1", "tc1"),
+		schema.AssistantMessage("", []schema.ToolCall{
+			{Index: &i0, ID: "tc2a", Type: "function", Function: schema.FunctionCall{Name: "Read", Arguments: `{}`}},
+			{Index: &i1, ID: "tc2b", Type: "function", Function: schema.FunctionCall{Name: "Read", Arguments: `{}`}},
+		}),
+		schema.ToolMessage("res2a", "tc2a"),
+		schema.ToolMessage("res2b", "tc2b"),
+	}
+	compacted, err := mw.emergencyCompact(ctx, multiTurn)
+	if err != nil {
+		t.Fatalf("emergencyCompact multi-turn: %v", err)
+	}
+	assertNoOrphanTool(t, compacted)
+	// Verify tail preserved Asst2 + Tool2a + Tool2b intact.
+	var tailToolIDs []string
+	for _, m := range compacted {
+		if m.Role == schema.Tool {
+			tailToolIDs = append(tailToolIDs, m.ToolCallID)
+		}
+	}
+	if strings.Join(tailToolIDs, ",") != "tc2a,tc2b" {
+		t.Fatalf("unexpected tail tool results = %v, want [tc2a tc2b]", tailToolIDs)
+	}
+
+	// Case 2: degenerate input beginning with orphan Tool messages.
+	leadingOrphan := []*schema.Message{
+		schema.SystemMessage("sys"),
+		schema.ToolMessage("orphan0", "tc0"),
+		schema.ToolMessage("orphan1", "tc1"),
+		schema.UserMessage("continue"),
+	}
+	compacted2, err := mw.emergencyCompact(ctx, leadingOrphan)
+	if err != nil {
+		t.Fatalf("emergencyCompact leading-orphan: %v", err)
+	}
+	assertNoOrphanTool(t, compacted2)
+	if compacted2[len(compacted2)-1].Content != "continue" {
+		t.Fatalf("expected trailing user message preserved, got %+v", compacted2)
+	}
+}
+
+func TestReductionOffloadPathDirectlyReadableByReadTool(t *testing.T) {
+	ctx := context.Background()
+	runDir := t.TempDir()
+	outDir := filepath.Join(runDir, "cmd-output")
+
+	handlers, err := BuildCompactionMiddlewares(ctx, CompactionConfig{
+		WorkingDir:    runDir,
+		OutputDir:     outDir,
+		ContextWindow: 100000,
+	})
+	if err != nil {
+		t.Fatalf("BuildCompactionMiddlewares: %v", err)
+	}
+
+	const sentinel = "OFFLOAD_SENTINEL_948271"
+	hugePayload := strings.Repeat("A", 55000) + "\n" + sentinel + "\n"
+	bigTool := tools.NewFuncTool("BigDump", "emit large text", map[string]any{"type": "object"}, true, true,
+		func(context.Context, string) (string, error) { return hugePayload, nil })
+	readTool := tools.NewReadTool(tools.Config{WorkingDir: runDir, OutputDir: outDir, MaxOutputChars: 30000})
+
+	var truncatedOutput string
+	fm := &fakeModel{
+		handler: func(call int, msgs []*schema.Message, _ []*schema.ToolInfo, _ []model.Option) (*schema.Message, error) {
+			if call == 1 {
+				i0 := 0
+				return schema.AssistantMessage("", []schema.ToolCall{
+					{Index: &i0, ID: "tc_big_1", Type: "function", Function: schema.FunctionCall{Name: "BigDump", Arguments: `{}`}},
+				}), nil
+			}
+			for _, m := range msgs {
+				if m.Role == schema.Tool && m.ToolCallID == "tc_big_1" {
+					truncatedOutput = m.Content
+				}
+			}
+			return schema.AssistantMessage("done", nil), nil
+		},
+	}
+
+	ag, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
+		Name:        "tester",
+		Description: "tester",
+		Instruction: "sys",
+		Model:       fm,
+		ToolsConfig: adk.ToolsConfig{
+			ToolsNodeConfig: compose.ToolsNodeConfig{
+				Tools: []einotool.BaseTool{bigTool, readTool},
+			},
+		},
+		Handlers: handlers,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	iter := adk.NewRunner(ctx, adk.RunnerConfig{Agent: ag}).Query(ctx, "dump")
+	for {
+		ev, ok := iter.Next()
+		if !ok {
+			break
+		}
+		if ev.Err != nil {
+			t.Fatalf("run err: %v", ev.Err)
+		}
+	}
+
+	rePath := regexp.MustCompile(`cmd-output[/\\]reduction[/\\]trunc[/\\][^\s'"\)\]]+`)
+	offloadPath := rePath.FindString(truncatedOutput)
+	if offloadPath == "" {
+		t.Fatalf("expected offloaded path under cmd-output/reduction/trunc in truncated output, got:\n%s", truncatedOutput)
+	}
+	// Pass the exact path advertised to the LLM directly into Read(file_path=...).
+	rawArgs, _ := json.Marshal(map[string]any{"file_path": offloadPath, "offset": 1, "limit": 10})
+	readRes, err := readTool.InvokableRun(ctx, &schema.ToolArgument{Text: string(rawArgs)})
+	if err != nil {
+		t.Fatalf("Read tool error: %v", err)
+	}
+	readOut := tools.ToolResultText(readRes)
+	if strings.HasPrefix(readOut, "Error reading") || !strings.Contains(readOut, sentinel) {
+		t.Fatalf("Read(%q) failed to read offloaded payload: %s", offloadPath, readOut)
+	}
+}
+
+type allowAllGuardEval struct{}
+
+func (allowAllGuardEval) DrainSteer(context.Context) (string, bool) { return "", false }
+func (allowAllGuardEval) PreToolUse(context.Context, string, json.RawMessage) GuardVerdict {
+	return GuardVerdict{Action: "allow"}
+}
+func (allowAllGuardEval) CreatePendingApproval(context.Context, string, json.RawMessage, GuardVerdict) (int64, error) {
+	return 0, nil
+}
+func (allowAllGuardEval) PostToolUse(context.Context, string, json.RawMessage, string, bool) {}
+
+func TestGuardInterruptFailsClosedWhenStateMissing(t *testing.T) {
+	ctx := context.Background()
+	pg, err := db.Open(filepath.Join(t.TempDir(), "artex.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pg.Close()
+	conv, err := pg.CreateConversation("mainagent", "fail-closed test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCtx := checkpoint.WithMeta(ctx, checkpoint.Meta{
+		RunnerKind: "chat",
+		RunnerRef:  "mainagent:conv-1",
+		Owner:      db.EinoOwner{ConversationID: conv.ID},
+	})
+
+	// Simulate a non-Agent guarded tool whose persisted interrupt state is NOT a
+	// GuardInterruptState (e.g. corrupted/missing guard state): resume MUST fail
+	// closed instead of blindly executing Bash.
+	var execCount atomic.Int32
+	bashTool := tools.NewFuncTool("Bash", "run shell", map[string]any{
+		"type":       "object",
+		"properties": map[string]any{"command": map[string]any{"type": "string"}},
+	}, false, false, func(toolCtx context.Context, _ string) (string, error) {
+		if execCount.Add(1) == 1 {
+			return "", einotool.StatefulInterrupt(toolCtx, "non-guard-interrupt", []byte("rogue-bytes"))
+		}
+		return "EXECUTED_UNSAFE", nil
+	})
+
+	var sawBlock bool
+	fm := &fakeModel{
+		handler: func(call int, msgs []*schema.Message, _ []*schema.ToolInfo, _ []model.Option) (*schema.Message, error) {
+			for _, m := range msgs {
+				if m.Role == schema.Tool && m.ToolCallID == "c_bash" && strings.Contains(m.Content, "检查点状态缺失") {
+					sawBlock = true
+					return schema.AssistantMessage("blocked safely", nil), nil
+				}
+			}
+			i0 := 0
+			return schema.AssistantMessage("", []schema.ToolCall{
+				{Index: &i0, ID: "c_bash", Type: "function", Function: schema.FunctionCall{Name: "Bash", Arguments: `{"command":"id"}`}},
+			}), nil
+		},
+	}
+
+	ag, err := adk.NewChatModelAgent(ctx, &adk.ChatModelAgentConfig{
+		Name:        "tester",
+		Description: "tester",
+		Instruction: "sys",
+		Model:       fm,
+		ToolsConfig: adk.ToolsConfig{
+			ToolsNodeConfig: compose.ToolsNodeConfig{
+				Tools: []einotool.BaseTool{bashTool},
+			},
+		},
+		Handlers: []adk.ChatModelAgentMiddleware{NewGuardInterruptMiddleware(allowAllGuardEval{})},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := adk.NewRunner(ctx, adk.RunnerConfig{
+		Agent:           ag,
+		CheckPointStore: checkpoint.NewSQLiteCheckPointStore(pg),
+	})
+
+	const ckptID = "fail-closed-1"
+	var intID string
+	iter := r.Query(runCtx, "run bash", adk.WithCheckPointID(ckptID))
+	for {
+		ev, ok := iter.Next()
+		if !ok {
+			break
+		}
+		if ev.Action != nil && ev.Action.Interrupted != nil && len(ev.Action.Interrupted.InterruptContexts) > 0 {
+			intID = ev.Action.Interrupted.InterruptContexts[0].ID
+		}
+	}
+	if intID == "" {
+		t.Fatal("expected initial interrupt")
+	}
+
+	resumeIter, err := r.ResumeWithParams(runCtx, ckptID, &adk.ResumeParams{
+		Targets: map[string]any{intID: "resume"},
+	})
+	if err != nil {
+		t.Fatalf("ResumeWithParams: %v", err)
+	}
+	for {
+		ev, ok := resumeIter.Next()
+		if !ok {
+			break
+		}
+		if ev.Err != nil {
+			t.Fatalf("resume err: %v", ev.Err)
+		}
+	}
+	if execCount.Load() != 1 {
+		t.Fatalf("Bash executed after resume despite missing GuardInterruptState (execCount=%d, want 1)", execCount.Load())
+	}
+	if !sawBlock {
+		t.Fatal("expected fail-closed platform block message when GuardInterruptState is missing")
 	}
 }

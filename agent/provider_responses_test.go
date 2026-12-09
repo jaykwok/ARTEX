@@ -3,7 +3,7 @@ package agent
 import (
 	"testing"
 
-	einomodel "github.com/Autumn-27/artex/internal/einoruntime/model"
+	einomodel "github.com/jaykwok/artex/internal/einoruntime/model"
 )
 
 func TestConfigFromOpenAIResponses(t *testing.T) {

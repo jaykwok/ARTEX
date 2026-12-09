@@ -10,11 +10,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/intercept"
-	"github.com/Autumn-27/artex/internal/einoruntime/checkpoint"
-	"github.com/Autumn-27/artex/internal/einoruntime/middleware"
-	"github.com/Autumn-27/artex/internal/einoruntime/runner"
+	"github.com/jaykwok/artex/db"
+	"github.com/jaykwok/artex/intercept"
+	"github.com/jaykwok/artex/internal/einoruntime/checkpoint"
+	"github.com/jaykwok/artex/internal/einoruntime/middleware"
+	"github.com/jaykwok/artex/internal/einoruntime/runner"
+	einotools "github.com/jaykwok/artex/internal/einoruntime/tools"
 	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/components/model"
 	einotool "github.com/cloudwego/eino/components/tool"
@@ -36,7 +37,6 @@ type WebSearchOpts struct {
 type Worker struct {
 	findingRecorder   FindingRecorder
 	prov              model.ToolCallingChatModel
-	model             string
 	workDir           string
 	proxyAddr         string
 	proxyCACert       string
@@ -51,6 +51,8 @@ type Worker struct {
 	injectConstraints func() bool
 	nonStreamingFn    func() bool
 	maxTokensFn       func() int
+	supportsVisionFn  func() bool
+	hooks             *RuntimeHooks
 }
 
 // WorkerSessionID returns the stable SQLite session key used by a worker intent.
@@ -74,16 +76,19 @@ func hasWorkerChatMessage(messages []*schema.Message, requestID string) bool {
 	return false
 }
 
-func (w *Worker) SetCheckPointStore(s adk.CheckPointStore)   { w.cpStore = s }
-func (w *Worker) SetNonStreaming(fn func() bool)             { w.nonStreamingFn = fn }
-func (w *Worker) nonStreaming() bool                         { return w.nonStreamingFn != nil && w.nonStreamingFn() }
-func (w *Worker) SetMaxTokens(fn func() int)                 { w.maxTokensFn = fn }
-func (w *Worker) SetConstraintInject(fn func() bool)         { w.injectConstraints = fn }
-func (w *Worker) wantConstraints() bool                      { return w.injectConstraints == nil || w.injectConstraints() }
-func (w *Worker) SetRunTimeout(run time.Duration)            { w.runTimeout = run }
-func (w *Worker) SetCompactionWindowResolver(fn func() int)  { w.windowFn = fn }
-func (w *Worker) SetProxy(addr, caCert string)               { w.proxyAddr, w.proxyCACert = addr, caCert }
-func (w *Worker) SetWebSearch(o WebSearchOpts)               { w.webSearch = o }
+func (w *Worker) SetHooks(h *RuntimeHooks)                  { w.hooks = h }
+func (w *Worker) SetCheckPointStore(s adk.CheckPointStore)  { w.cpStore = s }
+func (w *Worker) SetNonStreaming(fn func() bool)            { w.nonStreamingFn = fn }
+func (w *Worker) nonStreaming() bool                        { return w.nonStreamingFn != nil && w.nonStreamingFn() }
+func (w *Worker) SetMaxTokens(fn func() int)                { w.maxTokensFn = fn }
+func (w *Worker) SetSupportsVision(fn func() bool)          { w.supportsVisionFn = fn }
+func (w *Worker) supportsVision() bool                      { return w.supportsVisionFn == nil || w.supportsVisionFn() }
+func (w *Worker) SetConstraintInject(fn func() bool)        { w.injectConstraints = fn }
+func (w *Worker) wantConstraints() bool                     { return w.injectConstraints == nil || w.injectConstraints() }
+func (w *Worker) SetRunTimeout(run time.Duration)           { w.runTimeout = run }
+func (w *Worker) SetCompactionWindowResolver(fn func() int) { w.windowFn = fn }
+func (w *Worker) SetProxy(addr, caCert string)              { w.proxyAddr, w.proxyCACert = addr, caCert }
+func (w *Worker) SetWebSearch(o WebSearchOpts)              { w.webSearch = o }
 
 func (w *Worker) maxTokens() int {
 	if w.maxTokensFn == nil {
@@ -101,8 +106,8 @@ func (w *Worker) compactionWindow() int {
 
 const settleWrapUpPrompt = "你即将因预算耗尽被终止。不要再运行任何命令/探测。请依次：(1) 把你上面已识别但还没写回的内容逐条写回——新资产用 insert_assets、探索结论/事实用 record_fact、确认漏洞用 report_finding；(2) **最后单独用一句话纯文本**总结你做了什么、得到哪些关键结论（这句会作为本次运行的结果展示，务必输出）。"
 
-func NewWorker(prov model.ToolCallingChatModel, modelName, workDir string, sessions *checkpoint.SessionStore, window, maxTurns int, extra ...einotool.BaseTool) *Worker {
-	return &Worker{prov: prov, model: modelName, workDir: workDir, sessions: sessions, window: window, maxTurns: maxTurns, extraTools: extra}
+func NewWorker(prov model.ToolCallingChatModel, workDir string, sessions *checkpoint.SessionStore, window, maxTurns int, extra ...einotool.BaseTool) *Worker {
+	return &Worker{prov: prov, workDir: workDir, sessions: sessions, window: window, maxTurns: maxTurns, extraTools: extra}
 }
 
 func proxyEnv(proxyAddr, caCert string) []string {
@@ -170,9 +175,13 @@ func ensureRunDir(base string, taskID, intentID int64) string {
 
 func cmdOutDir(dir string) string { return filepath.Join(dir, "cmd-output") }
 
-func workerSystem(proxyAddr, caCert, dataDir, runDir string) string {
-	body := renderSystem("worker", workerDefaultTmpl, WorkerVars{ProxyAddr: proxyAddr, DataDir: dataDir, Now: nowStr()})
-	return body + workerTrafficBlock(caCert != "") + workerArtifactSpec(runDir)
+func workerSystemStatic(ctx context.Context, proxyAddr, caCert, dataDir string) string {
+	body := renderSystem(ctx, "worker", workerDefaultTmpl, WorkerVars{ProxyAddr: proxyAddr, DataDir: dataDir, Now: nowStr()})
+	return body + workerTrafficBlock(caCert != "")
+}
+
+func workerSystem(ctx context.Context, proxyAddr, caCert, dataDir, runDir string) string {
+	return workerSystemStatic(ctx, proxyAddr, caCert, dataDir) + workerArtifactSpec(runDir)
 }
 
 func intentAssetIDs(intent *db.Node) []int64 {
@@ -218,6 +227,7 @@ func (w *Worker) ResumeExecution(ctx context.Context, name string, taskID int64,
 }
 
 func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, intent *db.Node, eval middleware.GuardEvaluator, emit func(db.Activity), enr EnrichTrigger, notifyFinding func(int64, string), requestID, message, checkpointID string, resumeParams *adk.ResumeParams) (middleware.TerminalReason, WriteCounts, error) {
+	ctx = WithSupportsVision(withCachedPolicy(attachHooks(ctx, w.hooks), "worker"), w.supportsVision())
 	tsx := NewToolSet(ts, name)
 	tsx.SetFindingRecorder(w.findingRecorder)
 	tsx.SetTaskID(taskID)
@@ -244,17 +254,48 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	tools, def, cleanup := AugmentTools(ctx, "worker", base)
 	defer cleanup()
 
-	overview := renderWorkerGraphOverview(tsx.graphOverviewData())
-	sysBody := workerSystem(w.proxyAddr, w.proxyCACert, w.workDir, runDir)
-	if w.wantConstraints() {
-		sysBody += constraintBlock(ts)
+	sessionID := WorkerSessionID(expID, intent.ID)
+	owner := db.EinoOwner{TaskID: taskID, ExplorationID: expID}
+	cpID := checkpointID
+	if cpID == "" {
+		cpID = "worker:" + sessionID
 	}
-	sysBody += renderIntentTask(intent)
+
+	// Load existing session history once up front so we skip the expensive
+	// graphOverviewData() query on resume and avoid redundant SQLite reads in
+	// captureRun and runner.Run.
+	var priorMsgs []*schema.Message
+	priorLoaded := false
+	if w.sessions != nil && resumeParams == nil {
+		if loaded, lErr := w.sessions.Load(ctx, sessionID); lErr == nil {
+			priorMsgs = loaded
+			priorLoaded = true
+		}
+	}
+	var overview string
+	if resumeParams == nil && len(priorMsgs) == 0 {
+		overview = renderWorkerGraphOverview(tsx.graphOverviewData(ctx))
+	}
+
+	// Keep the static role prompt + deferred tool list before DynamicBoundary so
+	// concurrent workers share the same Anthropic/OpenAI prefix cache, and place
+	// per-intent runDir/constraints/task/assets after the cache boundary.
+	staticSystem, boundary := deferredSystem(workerSystemStatic(ctx, w.proxyAddr, w.proxyCACert, w.workDir), def)
+	if boundary == 0 {
+		boundary = len(staticSystem)
+	}
+	var dyn strings.Builder
+	dyn.WriteString(strings.TrimPrefix(workerArtifactSpec(runDir), "\n\n"))
+	if w.wantConstraints() {
+		dyn.WriteString(constraintBlock(ts))
+	}
+	dyn.WriteString(renderIntentTask(intent))
 	if as != nil {
 		if ids := intentAssetIDs(intent); len(ids) > 0 {
 			if assets, err := as.GetByIDs(ids); err == nil && len(assets) > 0 {
 				if b, err := json.Marshal(assets); err == nil {
-					sysBody += "\n\n本意图 asset_ids 对应的目标资产：\n" + string(b)
+					dyn.WriteString("\n\n本意图 asset_ids 对应的目标资产：\n")
+					dyn.Write(b)
 				}
 				if coverageEnabled {
 					for _, a := range assets {
@@ -264,24 +305,33 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 			}
 		}
 	}
-	sysBody += "\n\n开始执行上面这条意图：只做它、只产生事实、assets、finding、做完即停。"
-	system, boundary := deferredSystem(sysBody, def)
+	dyn.WriteString("\n\n开始执行上面这条意图：只做它、只产生事实、assets、finding、做完即停。")
+	system := append(staticSystem, dyn.String())
 
 	tc := taskClockFrom(ctx)
 	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, w.runTimeout)
-	settle := wrapupSettlement("worker", []string{"Bash"}, w.maxTurns, maxDur)
+	settle := wrapupSettlement(ctx, "worker", []string{"Bash"}, w.maxTurns, maxDur)
 	if tc.DeadlineUnix > 0 {
-		settle = wrapupSettlementForTask("worker", []string{"Bash"}, w.maxTurns, maxDur, clamped)
-	}
-
-	sessionID := WorkerSessionID(expID, intent.ID)
-	owner := db.EinoOwner{TaskID: taskID, ExplorationID: expID}
-	cpID := checkpointID
-	if cpID == "" {
-		cpID = "worker:" + sessionID
+		settle = wrapupSettlementForTask(ctx, "worker", []string{"Bash"}, w.maxTurns, maxDur, clamped)
 	}
 
 	finalizer := newWorkerFinalizer(tsx, def.Executions)
+
+	intentID := intent.ID
+	emitWrap := func(r db.Activity) {
+		if emit != nil {
+			r.NodeID, r.Worker = &intentID, name
+			emit(r)
+		}
+	}
+	// Read-only Agent/RunWorkflow tools see the final post-binding tool set, so a
+	// subagent can only reach what this worker itself may read. The worker skips
+	// Glob/Grep on purpose, but recon subagents (per their prompt) need them, so
+	// add same-runDir copies to the snapshot only.
+	subTools := append([]einotool.BaseTool{}, tools...)
+	subCfg := einotools.Config{WorkingDir: runDir, OutputDir: cmdOutDir(runDir), MaxOutputChars: 30000}
+	subTools = append(subTools, einotools.NewGlobTool(subCfg), einotools.NewGrepTool(subCfg))
+	tools = append(tools, withSubagentTools(ctx, "worker", subTools, w.prov, eval, emitWrap, w.nonStreaming(), w.maxTokens())...)
 
 	opts := runner.Options{
 		Name:            name,
@@ -296,7 +346,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		ServerTools:     def.ServerTools,
 		OnSkillInvoke:   def.OnSkillInvoke,
 		OnSkillAttempt:  def.OnSkillAttempt,
-		Compaction:      compactionConfig(w.compactionWindow(), w.prov),
+		Compaction:      compactionConfig(w.compactionWindow(), w.prov, runDir),
 		Settlement:      settle,
 		Guard:           eval,
 		Finalizer:       finalizer,
@@ -307,21 +357,15 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 			RunnerKind: "worker",
 			RunnerRef:  sessionID,
 		},
-		SessionStore: w.sessions,
-		SessionID:    sessionID,
-		SessionOwner: owner,
-		RunContext:   &rc,
-		NonStreaming: w.nonStreaming(),
-		MaxTokens:    w.maxTokens(),
-		ResumeParams: resumeParams,
-	}
-
-	intentID := intent.ID
-	emitWrap := func(r db.Activity) {
-		if emit != nil {
-			r.NodeID, r.Worker = &intentID, name
-			emit(r)
-		}
+		SessionStore:         w.sessions,
+		SessionID:            sessionID,
+		SessionOwner:         owner,
+		InitialHistory:       priorMsgs,
+		InitialHistoryLoaded: priorLoaded,
+		RunContext:           &rc,
+		NonStreaming:         w.nonStreaming(),
+		MaxTokens:            w.maxTokens(),
+		ResumeParams:         resumeParams,
 	}
 
 	input := overview
@@ -329,12 +373,6 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		input = "开始执行 system 里领到的意图：只做它、只产生事实、assets、finding、做完即停。"
 	}
 
-	var priorMsgs []*schema.Message
-	if w.sessions != nil && resumeParams == nil {
-		if loaded, lErr := w.sessions.Load(ctx, sessionID); lErr == nil {
-			priorMsgs = loaded
-		}
-	}
 	alreadyRecorded := requestID != "" && hasWorkerChatMessage(priorMsgs, requestID)
 	if len(priorMsgs) > 0 && message == "" {
 		input = "继续执行。"

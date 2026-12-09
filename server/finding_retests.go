@@ -12,9 +12,9 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/intercept"
+	"github.com/jaykwok/artex/agent"
+	"github.com/jaykwok/artex/db"
+	"github.com/jaykwok/artex/intercept"
 	einotool "github.com/cloudwego/eino/components/tool"
 )
 

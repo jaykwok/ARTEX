@@ -216,7 +216,6 @@ export function stats(
     assets: assets.length,
     engine_mode: "exploring",
     llm_configured: true,
-    roe_enabled: true,
     findings_confirmed: findingList.filter((f) => f.severity !== "low").length,
   };
   const selectedTaskID = taskId ?? state.activeTask ?? ACTIVE_TASK;
@@ -3163,7 +3162,7 @@ export function agentDetail(key: string): AgentDetail {
     prompt: `你是 ARTEX 的「${a.name}」。\n目标：{{.Goal}}\n资产概览：{{.AssetSummary}}\n路线提示：{{.RouteHint}}\n请基于以上信息推进探索，并通过工具把结果写回图。`,
     variables: promptVars,
     versions: promptVersions,
-    visibility: { mcp: [1, 2], skill: ["api-recon", "playwright-cli"] },
+    visibility: { mcp: [1, 2], skill: ["api-recon", "stealthcdp"] },
     wrapup_prompt: "",
     wrapup_default: "时间/步数将尽，请总结已确认发现并标记意图终态。",
     wrapup_max_turns: 0,
@@ -3188,13 +3187,13 @@ export const mcpServers: MCPServer[] = [
   },
   {
     id: 2,
-    name: "playwright",
+    name: "browser",
     transport: "stdio",
     command: "npx",
-    args: ["-y", "@playwright/mcp"],
+    args: ["-y", "stealthcdp", "--headless", "--preset", "agent"],
     env: {},
     enabled: true,
-    tools: ["browser_navigate", "browser_click", "browser_snapshot"],
+    tools: ["browser_navigate", "browser_observe", "browser_act", "browser_evaluate", "browser_devtools"],
   },
 ];
 
@@ -3205,9 +3204,11 @@ export const mcpToolsById: Record<number, MCPTool[]> = {
     { name: "dns_resolve", description: "DNS 解析" },
   ],
   2: [
-    { name: "browser_navigate", description: "浏览器打开 URL" },
-    { name: "browser_click", description: "点击元素" },
-    { name: "browser_snapshot", description: "抓取可访问性快照" },
+    { name: "browser_navigate", description: "导航与标签页管理（支持单轮附带快照）" },
+    { name: "browser_observe", description: "抓取 AX+DOM 快照、Shadow DOM 定位与 Set-of-Marks 截图" },
+    { name: "browser_act", description: "点击、填表、拖拽及批量交互操作" },
+    { name: "browser_evaluate", description: "在隔离世界安全执行 JS 表达式" },
+    { name: "browser_devtools", description: "查看网络请求、控制台日志与存储状态" },
   ],
 };
 
@@ -3225,9 +3226,9 @@ export const skills: SkillItem[] = [
     last_used: "2026-08-20T09:12:00Z",
   },
   {
-    name: "playwright-cli",
-    description: "用 Playwright 驱动浏览器做动态爬取与截图；需要渲染 JS 站点时使用。",
-    mcps: ["playwright"],
+    name: "stealthcdp",
+    description: "用 StealthCDP 低痕迹驱动浏览器做动态爬取、Shadow DOM 穿透与 Set-of-Marks 截图；需要渲染 JS 站点时使用。",
+    mcps: ["browser"],
     files: ["SKILL.md"],
     calls: 7,
     tasks: 3,

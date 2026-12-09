@@ -1,6 +1,5 @@
-"use client";
-
 import * as React from "react";
+import { useNavigate } from "react-router-dom";
 
 import { EllipsisVertical, KeyRound, LogOut } from "lucide-react";
 
@@ -28,14 +27,13 @@ export function NavUser({
     readonly avatar: string;
   };
 }) {
+  const navigate = useNavigate();
   const { isMobile } = useSidebar();
   const [pwOpen, setPwOpen] = React.useState(false);
 
   function handleLogout() {
     auth.clearToken();
-    // 硬跳转：让浏览器用已清除的 cookie 发起全新请求，
-    // middleware 才能正确读到空 token 并放行 /login
-    window.location.href = "/login";
+    void navigate("/login", { replace: true });
   }
 
   return (

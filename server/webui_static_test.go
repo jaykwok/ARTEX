@@ -10,11 +10,9 @@ import (
 
 func TestStaticUI(t *testing.T) {
 	h := staticUI(fstest.MapFS{
-		"index.html":          {Data: []byte("app shell")},
-		"assets/main-abc.js":  {Data: []byte("javascript")},
-		"logo.png":            {Data: []byte("logo")},
-		"archived/index.html": {Data: []byte("directory export")},
-		"settings.html":       {Data: []byte("file export")},
+		"index.html":         {Data: []byte("app shell")},
+		"assets/main-abc.js": {Data: []byte("javascript")},
+		"logo.png":           {Data: []byte("logo")},
 	})
 	for _, tc := range []struct {
 		method, url string
@@ -24,13 +22,11 @@ func TestStaticUI(t *testing.T) {
 		{"GET", "/", 200, "app shell", "no-cache"},
 		{"GET", "/function/tasks/detail?id=1&tab=intercept", 200, "app shell", "no-cache"},
 		{"HEAD", "/function/tasks", 200, "", "no-cache"},
-		{"GET", "/archived/", 200, "directory export", "no-cache"},
-		{"GET", "/settings", 200, "file export", "no-cache"},
 		{"GET", "/assets/main-abc.js", 200, "javascript", "public, max-age=31536000, immutable"},
 		{"GET", "/logo.png", 200, "logo", ""},
+		{"GET", "/assets", 404, "404 page not found", ""},
 		{"GET", "/assets/stale.js", 404, "404 page not found", ""},
 		{"GET", "/missing.ico", 404, "404 page not found", ""},
-		{"GET", "/_next/missing", 404, "404 page not found", ""},
 		{"POST", "/function/tasks", 405, "Method Not Allowed", ""},
 	} {
 		t.Run(tc.method+" "+tc.url, func(t *testing.T) {

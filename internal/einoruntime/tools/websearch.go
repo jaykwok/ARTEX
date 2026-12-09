@@ -63,6 +63,8 @@ func WebSearchProbe(ctx context.Context, ws WebSearchConfig, query string, maxRe
 // NewWebSearchTool creates ARTEX's 4-backend web_search Eino tool
 // (ddgs, brave-free, tavily, deepseek).
 func NewWebSearchTool(cfg Config) *FuncTool {
+	ws := cfg.WebSearch
+	sharedHC, sharedErr := buildProxyTLSHTTPClient(ws.Proxy, ws.CACert, ws.InsecureTLS, 30*time.Second)
 	schemaMap := map[string]any{
 		"type": "object",
 		"properties": map[string]any{
@@ -91,15 +93,14 @@ func NewWebSearchTool(cfg Config) *FuncTool {
 			if n > 10 {
 				n = 10
 			}
-			ws := cfg.WebSearch
 			backend := strings.ToLower(strings.TrimSpace(ws.Backend))
 			if backend == "" {
 				backend = "ddgs"
 			}
-			hc, err := buildProxyTLSHTTPClient(ws.Proxy, ws.CACert, ws.InsecureTLS, 30*time.Second)
-			if err != nil {
-				return fmt.Sprintf("Error building search HTTP client: %v", err), nil
+			if sharedErr != nil {
+				return fmt.Sprintf("Error building search HTTP client: %v", sharedErr), nil
 			}
+			hc := sharedHC
 			switch backend {
 			case "ddgs":
 				res, err := searchDDGS(ctx, hc, q, n)

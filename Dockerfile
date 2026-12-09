@@ -5,7 +5,7 @@
 # ① 默认（最后一个 stage `prebuilt`，CI 用）：不在镜像里编译，放入**预编译好的
 #    Linux 单二进制**。二进制由 CI 的 binaries job 交叉编译（纯 Go、无 QEMU），按目标
 #    架构放在构建上下文的 dist/<TARGETARCH>/artex。这样多架构构建时 arm64 只需模拟
-#    apt 层，不再模拟 Next/Go 编译，速度快得多。手动准备二进制：
+#    apt 层，不再模拟 Vite/Go 编译，速度快得多。手动准备二进制：
 #      cd web && npm run build:static && cd ..
 #      mkdir -p server/webui/dist && cp -R web/out/. server/webui/dist/
 #      CGO_ENABLED=0 GOARCH=amd64 go build -tags embedui -o dist/amd64/artex ./cmd/artex
@@ -40,23 +40,30 @@ RUN CGO_ENABLED=0 go build -tags embedui -trimpath \
 
 # ── 运行时基础层（两种方式共用）─────────────────────
 FROM python:3.12-slim-bookworm AS runtime
-# 常用工具：ripgrep / curl / vim，加一批 recon 常备件（按需增删）。
-# Node 从 NodeSource 装 22.x：bookworm 自带的 apt nodejs 是 18，Playwright 要求 >=20。
+# 常用工具：ripgrep / curl / vim + recon 常备件 + 系统 Chromium（供 StealthCDP 驱动）。
+# Node 从 NodeSource 装 24.x：stealthcdp 要求 Node.js >=24.22.0。
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates ripgrep curl wget vim git jq unzip \
+      ca-certificates ripgrep curl wget vim git jq unzip chromium \
       dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap \
-    && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+    && curl -fsSL https://deb.nodesource.com/setup_24.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*
-# 预装 Playwright MCP 与 CLI（全局），运行时不再 npx 联网下载。
-# @playwright/mcp：browser MCP 直接 `npx @playwright/mcp`（已全局装好，无需 -y/@latest）。
-# @playwright/cli：提供 playwright-cli，装完顺带 --help 验证可执行。
-# 再装 playwright（提供浏览器管理），装完用 --with-deps 预置 chromium 及其系统依赖，
-# 这样容器内 MCP/CLI 首次启动即可用，不再联网下载浏览器。
-RUN npm install -g @playwright/mcp@0.0.83 @playwright/cli@0.1.22 playwright@1.64.1 \
-    && playwright-cli --help \
-    && playwright install --with-deps chromium \
-    && rm -rf /var/lib/apt/lists/*
+# 容器内 Chromium 轻量包装：仅在容器 root 下追加 --no-sandbox，仅在开启 ARTEX MITM
+# 流量录制（NODE_EXTRA_CA_CERTS 非空）时忽略自签名代理证书错误；使用 exec 透明保留
+# StealthCDP pipe 传输所需的 fd 3/4。
+RUN printf '%s\n' \
+      '#!/bin/sh' \
+      'extra=""' \
+      'if [ "$(id -u)" = "0" ]; then extra="$extra --no-sandbox"; fi' \
+      'if [ -n "${NODE_EXTRA_CA_CERTS:-}" ]; then extra="$extra --ignore-certificate-errors"; fi' \
+      'exec /usr/bin/chromium $extra "$@"' \
+      > /usr/local/bin/artex-chromium \
+    && chmod +x /usr/local/bin/artex-chromium
+ENV CHROME_PATH=/usr/local/bin/artex-chromium
+# 预装 StealthCDP（全局提供 stealthcdp / stealthcdp-mcp 6 工具 MCP 服务与零 Token CLI），
+# 运行时直接命中全局二进制，不再联网下载。
+RUN npm install -g stealthcdp@0.1.2 \
+    && stealthcdp --help >/dev/null
 WORKDIR /app
 # 守护启动脚本：进程退出后按退出码决定是否重新拉起，页面一键更新靠它完成换装。
 # 它同时负责把 SIGTERM 转发给 artex —— docker stop 只把信号发给 PID 1，

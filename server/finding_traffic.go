@@ -13,9 +13,9 @@ import (
 	"strconv"
 	"unicode/utf8"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/evidence"
+	"github.com/jaykwok/artex/agent"
+	"github.com/jaykwok/artex/db"
+	"github.com/jaykwok/artex/evidence"
 	einotool "github.com/cloudwego/eino/components/tool"
 )
 

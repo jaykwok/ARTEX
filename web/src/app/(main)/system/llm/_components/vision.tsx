@@ -1,5 +1,3 @@
-"use client";
-
 import * as React from "react";
 import { EyeIcon, Loader2Icon, RefreshCwIcon, SaveIcon } from "lucide-react";
 import { toast } from "sonner";
@@ -39,7 +37,7 @@ export function VisionPanel({
       .visionConfig()
       .then((value) => {
         if (!Number.isSafeInteger(value.profile_id) || value.profile_id < 0)
-          throw new Error("视觉配置返回无效，请重试");
+          throw new Error("视觉兜底配置返回无效，请重试");
         if (active) {
           setId(String(value.profile_id));
           setSavedId(String(value.profile_id));
@@ -56,17 +54,27 @@ export function VisionPanel({
     };
   }, [revision]);
 
+  const textOnlyProfiles = React.useMemo(
+    () => profiles.filter((profile) => profile.supports_vision === false),
+    [profiles],
+  );
+  const visionCandidates = React.useMemo(
+    () => profiles.filter((profile) => profile.supports_vision !== false),
+    [profiles],
+  );
+
   const selected = profiles.find((profile) => String(profile.id) === id);
   const missing = id !== "0" && !selected;
   const dirty = savedId !== null && id !== savedId;
   const unavailable = loading || saving || savedId === null || !!error || profilesLoading || !!profilesError;
+
   async function save() {
     if (unavailable || !dirty || missing) return;
     setSaving(true);
     try {
       await api.saveVisionConfig(Number(id));
       setSavedId(id);
-      toast.success("视觉配置已保存，下次图片识别时生效");
+      toast.success(id === "0" ? "已关闭视觉兜底模型" : "视觉兜底配置已保存，纯文本模型下次识图时生效");
     } catch (error) {
       toast.error(error instanceof Error ? error.message : "保存失败，请重试");
     } finally {
@@ -79,10 +87,12 @@ export function VisionPanel({
       <Card className="xl:col-span-2">
         <CardHeader>
           <CardTitle className="flex flex-wrap items-center gap-2 text-base">
-            <EyeIcon className="size-4 text-muted-foreground" /> 独立视觉模型
-            {savedId !== null && <Badge variant="secondary">{savedId === "0" ? "未启用" : "已启用"}</Badge>}
+            <EyeIcon className="size-4 text-muted-foreground" /> 视觉兜底模型（纯文本模型专用）
+            {savedId !== null && <Badge variant="secondary">{savedId === "0" ? "默认未启用" : "已启用兜底"}</Badge>}
           </CardTitle>
-          <CardDescription>为图片识别单独指定模型，保存后从下一次识别开始生效。</CardDescription>
+          <CardDescription>
+            现代多模态主模型默认直接读图，无需启用本页；仅当你有已关闭「支持直接读图」的纯文本模型时，才需要在此绑定多模态兜底模型。
+          </CardDescription>
         </CardHeader>
         <CardContent className="space-y-5">
           {loading || profilesLoading ? (
@@ -109,20 +119,42 @@ export function VisionPanel({
               </Button>
             </div>
           ) : null}
+
+          {!loading && !profilesLoading && !error && !profilesError && textOnlyProfiles.length > 0 && savedId === "0" && (
+            <div
+              role="status"
+              className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-amber-700 text-xs leading-relaxed dark:text-amber-300"
+            >
+              检测到已关闭直接读图的纯文本配置（{textOnlyProfiles.map((p) => p.name).join("、")}
+              ）。如需让它们在运行中识别浏览器截图或上传图片，请在下方绑定一个多模态模型作为兜底。
+            </div>
+          )}
+
+          {!loading && !profilesLoading && !error && !profilesError && textOnlyProfiles.length === 0 && (
+            <div className="rounded-lg border border-dashed px-3.5 py-2.5 text-muted-foreground text-xs leading-relaxed">
+              当前所有模型配置均已开启直接读图（Read / MCP 截图 / 上传图片均直传主模型），默认保持「不启用」即可。
+            </div>
+          )}
+
           <div className="space-y-2">
-            <Label htmlFor="vision-profile">图片识别模型</Label>
+            <Label htmlFor="vision-profile">纯文本模型视觉兜底</Label>
             <Select value={id} onValueChange={setId} disabled={unavailable}>
               <SelectTrigger id="vision-profile" className="w-full" aria-describedby="vision-profile-help">
-                <SelectValue placeholder="选择模型配置" />
+                <SelectValue placeholder="选择多模态模型配置" />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="0">关闭图片识别</SelectItem>
+                <SelectItem value="0">不启用（默认）</SelectItem>
                 {missing && (
                   <SelectItem value={id} disabled>
                     配置 #{id} 不可用，请重新选择
                   </SelectItem>
                 )}
-                {profiles.map((profile) => (
+                {selected && selected.supports_vision === false && (
+                  <SelectItem value={String(selected.id)}>
+                    {selected.name} · {selected.model}（已标为纯文本）
+                  </SelectItem>
+                )}
+                {visionCandidates.map((profile) => (
                   <SelectItem key={profile.id} value={String(profile.id)}>
                     {profile.name} · {profile.model}
                   </SelectItem>
@@ -130,7 +162,8 @@ export function VisionPanel({
               </SelectContent>
             </Select>
             <p id="vision-profile-help" className="text-xs leading-relaxed text-muted-foreground">
-              请选择支持图片输入的模型。主对话模型和轮询配置不受此设置影响。
+              仅在当前会话/任务运行在已关闭「支持直接读图」的纯文本配置时才会挂载 <code className="font-mono">analyze_image</code>{" "}
+              工具；开启了直接读图的多模态主模型始终直接看图，不会绕道本设置。
             </p>
           </div>
           {!profilesLoading && !profilesError && profiles.length === 0 && (
@@ -143,7 +176,7 @@ export function VisionPanel({
           )}
           <div className="flex flex-wrap items-center gap-3 border-t pt-4">
             <Button size="sm" onClick={save} disabled={unavailable || !dirty || missing}>
-              {saving ? <Loader2Icon className="animate-spin" /> : <SaveIcon />} {saving ? "保存中…" : "保存视觉配置"}
+              {saving ? <Loader2Icon className="animate-spin" /> : <SaveIcon />} {saving ? "保存中…" : "保存兜底配置"}
             </Button>
             {dirty && (
               <Button variant="ghost" size="sm" disabled={saving} onClick={() => setId(savedId ?? "0")}>
@@ -158,12 +191,21 @@ export function VisionPanel({
       </Card>
       <Card className="gap-3">
         <CardHeader>
-          <CardTitle className="text-sm">使用说明</CardTitle>
+          <CardTitle className="text-sm">读图机制说明</CardTitle>
         </CardHeader>
         <CardContent className="space-y-3 text-sm leading-relaxed text-muted-foreground">
-          <p>图片只发送给此处选定的模型，主 Agent 接收文字摘要。</p>
-          <p>支持任务工作目录中的 PNG、JPEG 图片，单张最大 5 MiB。</p>
-          <p>选择“关闭图片识别”并保存后，Agent 将无法调用图片识别工具。</p>
+          <p>
+            <strong>默认直读</strong>：开启「支持直接读图」的模型可直接查看 <code className="font-mono">Read</code> 读取的本地截图、browser
+            MCP（StealthCDP）返回图片与对话上传图片，零转述失真。
+          </p>
+          <p>
+            <strong>自动控体积</strong>：支持 PNG / JPEG / GIF（单张最大 5 MiB），自动缩放压缩；会话历史仅保留最近 4
+            张原图，更早图片自动退回路径引用防止 Token 膨胀。
+          </p>
+          <p>
+            <strong>纯文本兜底</strong>：仅当模型明确不支持读图（关闭开关）且此处绑定了多模态配置时，才启用{" "}
+            <code className="font-mono">analyze_image</code> 工具返回文字分析。
+          </p>
         </CardContent>
       </Card>
     </div>

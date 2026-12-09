@@ -1,12 +1,12 @@
-// Real backend client. /api/* is proxied to the Go backend (next.config rewrites).
+// Real backend client. In dev, Vite proxies /api/* (including SSE streams) to
+// the Go backend; in production, Go serves both the SPA and /api/* on one port.
 // Returns the domain types in lib/types.ts. Shapes match the backend handlers;
 // a few fields the backend serializes differently (e.g. created_at as a unix int)
 // are passed through and formatted at the call site.
 
+import { auth } from "@/lib/auth";
 import type { ChatMention } from "@/lib/chat-mentions";
 import { eventStreamURL } from "@/lib/event-stream-url";
-import { MOCK } from "@/lib/mock/enabled";
-import { mockHandle } from "@/lib/mock/handler";
 import type {
   ActiveFindingRetest,
   Activity,
@@ -15,7 +15,6 @@ import type {
   AgentTrigger,
   ArchiveBatchItem,
   Asset,
-  Audit,
   BatchCategoryItem,
   BatchControlItem,
   ChatAttachment,
@@ -27,7 +26,6 @@ import type {
   ConvTokenSummary,
   CoverageAssetRefs,
   CoverageGraphData,
-  DailyTokenBucket,
   DeleteTaskOptions,
   DeleteTaskResult,
   Edge,
@@ -60,6 +58,7 @@ import type {
   LLMRetryOverride,
   LLMRetryPolicy,
   LLMTask,
+  LogLine,
   MCPServer,
   MCPTool,
   MissingSkill,
@@ -68,8 +67,6 @@ import type {
   NotificationDelivery,
   NotificationFilter,
   NotificationMeta,
-  PromptVar,
-  PromptVersion,
   SessionTokenUsage,
   Settings,
   Severity,
@@ -81,7 +78,6 @@ import type {
   Task,
   TaskArchive,
   TaskArchivePage,
-  TaskAssetMutation,
   TaskAssetScopeMutation,
   TaskCategory,
   TaskConstraint,
@@ -105,45 +101,85 @@ import type {
   WorkspaceListing,
 } from "@/lib/types";
 
-function getToken(): string | null {
-  if (typeof window === "undefined") return null;
-  return localStorage.getItem("artex_token");
+// Compile-time boolean injected by Vite define (`__ARTEX_MOCK__`) so production
+// builds completely tree-shake the 6,700-line mock dataset out of the bundle.
+const IS_MOCK = typeof __ARTEX_MOCK__ !== "undefined" ? __ARTEX_MOCK__ : false;
+
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
 }
 
-export async function http<T>(path: string, init?: RequestInit): Promise<T> {
-  if (MOCK) return mockHandle<T>(init?.method ?? "GET", path, init?.body ?? null);
-  const token = getToken();
+async function rawFetch(path: string, init?: RequestInit): Promise<Response> {
+  const token = auth.getToken();
+  const isFormData = typeof FormData !== "undefined" && init?.body instanceof FormData;
   const r = await fetch(`/api${path}`, {
     ...init,
     headers: {
-      ...(init?.body ? { "Content-Type": "application/json" } : {}),
+      ...(init?.body && !isFormData ? { "Content-Type": "application/json" } : {}),
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...(init?.headers as Record<string, string> | undefined),
     },
   });
-  if (r.status === 401) {
+  if (r.status === 401 && path !== "/auth/login") {
     if (typeof window !== "undefined") {
-      localStorage.removeItem("artex_token");
-      document.cookie = "artex_token=; path=/; max-age=0";
-      window.location.href = "/login";
+      auth.clearToken();
+      if (window.location.pathname !== "/login") {
+        window.location.href = "/login";
+      }
     }
-    throw new Error("未授权");
+    throw new ApiError(401, "未授权");
   }
   if (!r.ok) {
     const fallback = `${init?.method ?? "GET"} ${path}: ${r.status}`;
     let message = fallback;
     try {
-      const payload = (await r.json()) as { error?: unknown };
-      if (typeof payload.error === "string" && payload.error.trim()) {
-        message = payload.error.trim();
+      const text = await r.text();
+      if (text.trim()) {
+        try {
+          const payload = JSON.parse(text) as { error?: unknown };
+          message = typeof payload.error === "string" && payload.error.trim() ? payload.error.trim() : text.trim();
+        } catch {
+          message = text.trim();
+        }
       }
     } catch {
-      // Keep the status-based fallback for empty or non-JSON error responses.
+      // Keep status fallback on unreadable error bodies.
     }
-    throw new Error(message);
+    throw new ApiError(r.status, message);
   }
+  return r;
+}
+
+export async function http<T>(path: string, init?: RequestInit): Promise<T> {
+  if (IS_MOCK) {
+    const { mockHandle } = await import("@/lib/mock/handler");
+    return mockHandle<T>(init?.method ?? "GET", path, init?.body ?? null);
+  }
+  const r = await rawFetch(path, init);
   if (r.status === 204) return undefined as T;
   return r.json();
+}
+
+async function httpText(path: string, init?: RequestInit): Promise<string> {
+  const r = await rawFetch(path, init);
+  return r.text();
+}
+
+function downloadBlob(blob: Blob, filename: string): void {
+  const objUrl = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = objUrl;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(objUrl), 1000);
 }
 
 // mockReport returns a canned Markdown report for the demo.
@@ -170,12 +206,9 @@ function mockReport(_task?: string): string {
 }
 
 export function sseUrl(path: string): string {
-  const base =
-    process.env.NEXT_PUBLIC_SSE_BASE ??
-    (process.env.NODE_ENV !== "production" && typeof window !== "undefined"
-      ? `${window.location.protocol}//${window.location.hostname}:8787`
-      : "");
-  return eventStreamURL(base, path, typeof window === "undefined" ? "" : window.location.origin, getToken());
+  // Vite's dev proxy and Go's embedded server both stream same-origin SSE without
+  // buffering, reusing the artex_token session cookie instead of putting JWTs in URLs.
+  return eventStreamURL(path);
 }
 
 const get = <T>(p: string) => http<T>(p);
@@ -255,7 +288,6 @@ export const api = {
       coverage_enabled: input.coverageEnabled ?? true, // 默认开;false=关闭资产覆盖度功能
     }),
   taskCategories: () => get<{ categories: TaskCategory[] }>("/task-categories").then((r) => arr(r.categories)),
-  updateTask: (id: string, input: { name?: string; pinned?: boolean }) => patch<Task>(`/tasks/${id}`, input),
   renameTask: (id: string, name: string) => patch<Task>(`/tasks/${id}`, { name }),
   pinTask: (id: string, pinned: boolean) => patch<Task>(`/tasks/${id}`, { pinned }),
   createTaskCategory: (name: string) => post<TaskCategory>("/task-categories", { name }),
@@ -342,7 +374,6 @@ export const api = {
     post<{ id: string; reopened: number }>(`/tasks/${taskId}/intents/${intentId}/rerun`),
   // 批量重跑本任务全部 blocked 意图（一次网络/LLM 断连导致多条 blocked 时一键全部重试）。
   rerunBlocked: (taskId: string) => post<{ id: string; reopened: number }>(`/tasks/${taskId}/intents/rerun-blocked`),
-  setActive: (id: string) => post<{ active: string }>("/active", { id }),
   // ---- stats ----
   stats: (task?: string) => get<Stats>(`/stats${tq(task)}`),
   // 资产测试覆盖度(粗估，供参考)：范围内资产被 fact 碰过的占比 + 按类型的 总数/已测。
@@ -406,38 +437,17 @@ export const api = {
   workspaceMkdir: (path: string) => post<{ ok: boolean; path: string }>(`/workspace/mkdir`, { path }),
   workspaceDelete: (path: string) => del<{ ok: boolean }>(`/workspace/delete?path=${encodeURIComponent(path)}`),
   workspaceUpload: async (dir: string, files: File[]) => {
-    if (MOCK) return { uploaded: files.length };
+    if (IS_MOCK) return { uploaded: files.length };
     const fd = new FormData();
     for (const f of files) fd.append("file", f);
-    const token = getToken();
-    const r = await fetch(`/api/workspace/upload?path=${encodeURIComponent(dir)}`, {
-      method: "POST",
-      headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-      body: fd,
-    });
-    if (!r.ok) throw new Error(`上传失败: ${r.status}`);
+    const r = await rawFetch(`/workspace/upload?path=${encodeURIComponent(dir)}`, { method: "POST", body: fd });
     return r.json() as Promise<{ uploaded: number }>;
   },
   workspaceDownload: async (path: string) => {
-    let blob: Blob;
-    if (MOCK) {
-      blob = new Blob([`（demo）${path} 的下载内容示例。`], { type: "text/plain" });
-    } else {
-      const token = getToken();
-      const r = await fetch(`/api/workspace/download?path=${encodeURIComponent(path)}`, {
-        headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-      });
-      if (!r.ok) throw new Error(`下载失败: ${r.status}`);
-      blob = await r.blob();
-    }
-    const objUrl = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = objUrl;
-    a.download = path.split("/").pop() || "download";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(objUrl);
+    const blob = IS_MOCK
+      ? new Blob([`（demo）${path} 的下载内容示例。`], { type: "text/plain" })
+      : await (await rawFetch(`/workspace/download?path=${encodeURIComponent(path)}`)).blob();
+    downloadBlob(blob, path.split("/").pop() || "download");
   },
 
   // ---- assets ----
@@ -465,11 +475,6 @@ export const api = {
     get<{ count: number; total: number; assets: Asset[] }>(
       `/assets?task_id=${encodeURIComponent(taskId)}&dsl=${encodeURIComponent(dsl)}&type=${encodeURIComponent(type)}&limit=${limit}&offset=${offset}`,
     ).then((r) => ({ assets: r?.assets ?? [], total: r?.total ?? r?.count ?? 0 })),
-  attachTaskAssets: (taskId: string, assetIds: number[], sourceSummary: string) =>
-    post<TaskAssetMutation>(`/tasks/${taskId}/assets`, {
-      asset_ids: assetIds,
-      source_summary: sourceSummary,
-    }),
   registerTaskAssetScopes: (taskId: string, scope: CompanyScopeRule[]) =>
     post<TaskAssetScopeMutation>(`/tasks/${taskId}/assets`, { scope }),
   detachTaskAsset: (taskId: string, assetId: number) => del<{ detached: number }>(`/tasks/${taskId}/assets/${assetId}`),
@@ -504,7 +509,6 @@ export const api = {
     }),
 
   // ---- exploration (per task) ----
-  frontier: (task?: string) => get<TaskNode[]>(`/exploration/frontier${tq(task)}`).then(arr),
   findings: (task?: string) => get<Finding[]>(`/exploration/findings${tq(task)}`).then(arr),
   findingsPage: (q: FindingQuery) => {
     const p = findingFilterParams(q);
@@ -537,24 +541,12 @@ export const api = {
     } else if (opts.scope === "filtered" && opts.filters) {
       for (const [k, v] of findingFilterParams(opts.filters)) p.set(k, v);
     }
-    const token = getToken();
-    const r = await fetch(`/api/exploration/findings/export?${p.toString()}`, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-    });
-    if (!r.ok) throw new Error(`export: ${r.status}`);
+    const r = await rawFetch(`/exploration/findings/export?${p.toString()}`);
     const blob = await r.blob();
     // 文件名优先取后端 Content-Disposition,取不到则用默认名。
     const disp = r.headers.get("Content-Disposition") ?? "";
     const m = disp.match(/filename="?([^"]+)"?/);
-    const filename = m?.[1] ?? `findings-export`;
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    URL.revokeObjectURL(url);
+    downloadBlob(blob, m?.[1] ?? "findings-export");
   },
   getFinding: (id: string, contextTaskId?: string) =>
     get<Finding>(
@@ -610,22 +602,10 @@ export const api = {
     side: "request" | "response",
     contextTask?: string,
   ) => {
-    const token = getToken();
-    const response = await fetch(
-      `/api/exploration/findings/${id}/traffic/${bindingId}/body?side=${side}&download=1${contextTask ? `&context_task=${encodeURIComponent(contextTask)}` : ""}`,
-      { headers: token ? { Authorization: `Bearer ${token}` } : {} },
+    const r = await rawFetch(
+      `/exploration/findings/${id}/traffic/${bindingId}/body?side=${side}&download=1${contextTask ? `&context_task=${encodeURIComponent(contextTask)}` : ""}`,
     );
-    if (!response.ok) {
-      const error = await response.json().catch(() => ({ error: "下载失败" }));
-      throw new Error(error.error ?? "下载失败");
-    }
-    const blob = await response.blob();
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `evidence-${bindingId}-${side}.bin`;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    downloadBlob(await r.blob(), `evidence-${bindingId}-${side}.bin`);
   },
   // 漏洞链路:该漏洞节点回溯到任务初始节点的子图(节点 + 关系)。
   findingLineage: (id: string) => get<{ nodes: TaskNode[]; edges: Edge[] }>(`/exploration/findings/${id}/lineage`),
@@ -659,7 +639,6 @@ export const api = {
       sessions: arr(r.sessions),
       total: r.total,
     })),
-  tokenDaily: (days = 30) => get<DailyTokenBucket[]>(`/tokens/daily?days=${days}`).then(arr),
   conversationTokens: () =>
     get<ConvTokenSummary[]>("/tokens/conversations")
       .then(arr)
@@ -738,8 +717,7 @@ export const api = {
   newMainSession: (task: string) =>
     post<{ seq: number; created_at: string; current: number }>(`/exploration/main-session/new${tq(task)}`),
 
-  // ---- traffic / audit / report / chat ----
-  audit: (task?: string) => get<Audit>(`/audit${tq(task)}`),
+  // ---- traffic / report / chat ----
   traffic: (
     page = 0,
     size = 100,
@@ -830,15 +808,7 @@ export const api = {
     ).then((r) => ({ ...r, deliveries: arr(r.deliveries) }));
   },
   notifyRetryDelivery: (id: number) => post<{ ok: boolean }>(`/notify/deliveries/${id}/retry`),
-  report: async (task?: string) => {
-    if (MOCK) return mockReport(task);
-    const token = getToken();
-    const r = await fetch(`/api/report${tq(task)}`, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-    });
-    if (!r.ok) throw new Error(`report: ${r.status}`);
-    return r.text();
-  },
+  report: async (task?: string) => (IS_MOCK ? mockReport(task) : httpText(`/report${tq(task)}`)),
   chatMentions: (kind: string, query: string, signal?: AbortSignal, cursor = "") =>
     http<{ items: ChatMention[]; next_cursor?: string }>(
       `/chat/mentions?${new URLSearchParams({ kind, q: query, cursor })}`,
@@ -849,7 +819,7 @@ export const api = {
   chatStatus: (taskId: string) => get<{ running: boolean }>(`/tasks/${taskId}/chat/status`),
   // 方式1 文件上传:落到会话/任务工作目录 uploads/，返回可供 agent Read 的相对路径。
   chatUpload: async (scope: "task" | "session" | "staging", id: string, files: File[]) => {
-    if (MOCK)
+    if (IS_MOCK)
       return {
         attachments: files.map((f) => ({
           name: f.name,
@@ -860,43 +830,12 @@ export const api = {
       };
     const fd = new FormData();
     for (const f of files) fd.append("file", f);
-    const token = getToken();
-    const r = await fetch(`/api/chat/upload?scope=${scope}&id=${encodeURIComponent(id)}`, {
-      method: "POST",
-      headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
-      body: fd,
-    });
-    if (!r.ok) throw new Error(`上传失败: ${r.status} ${await r.text()}`);
+    const r = await rawFetch(`/chat/upload?scope=${scope}&id=${encodeURIComponent(id)}`, { method: "POST", body: fd });
     return r.json() as Promise<{ attachments: ChatAttachment[] }>;
   },
   stopChat: (taskId: string) => post<{ status: string }>(`/tasks/${taskId}/chat/stop`, {}),
-  gc: (ttl = 86400) => post<{ removed: number }>(`/gc?ttl=${ttl}`, {}),
 
   // ---- LLM ----
-  getLLM: () =>
-    get<{
-      configured: boolean;
-      provider: string;
-      model: string;
-      base_url: string;
-      proxy?: string;
-      key_set: boolean;
-      rate_per_second?: number;
-      rate_per_minute?: number;
-      context_window_k?: number;
-      thinking_type?: string;
-      reasoning_effort?: string;
-    }>("/llm"),
-  setLLM: (
-    provider: string,
-    model: string,
-    base_url: string,
-    api_key: string,
-    rate_per_second = 0,
-    rate_per_minute = 0,
-    proxy = "",
-    context_window_k = 0,
-  ) => post("/llm", { provider, model, base_url, proxy, api_key, rate_per_second, rate_per_minute, context_window_k }),
   testLLM: (
     provider: string,
     model: string,
@@ -941,6 +880,7 @@ export const api = {
     priority?: number; // 轮询顺位，越大越先用
     pool_exclude?: boolean; // true=不作为故障转移目标
     streaming?: boolean; // true(默认)=流式 | false=非流式
+    supports_vision?: boolean; // true(默认)=直接读图 | false=纯文本模型
     max_tokens?: number; // 单次回复输出上限；0=不发送，由服务端默认值决定
     max_tokens_field?: string; // ""=max_tokens(默认) | "max_completion_tokens"（仅 openai 格式）
     session_header_key?: string; // 非空=每次请求带该 HTTP 头，头值=当前会话 session id；""=不发送
@@ -968,16 +908,12 @@ export const api = {
   agents: () => get<{ agents: Agent[] }>("/agents").then((r) => arr(r.agents)),
   getAgent: (key: string) => get<AgentDetail>(`/agents/${key}`),
   createAgent: (key: string, name: string, description = "") => post<Agent>("/agents", { key, name, description }),
-  updateAgent: (key: string, name: string, description = "") =>
-    patch<{ ok: boolean }>(`/agents/${key}`, { name, description }),
   deleteAgent: (key: string) => del<{ deleted: string }>(`/agents/${key}`),
 
   // ---- conversations (chat page) ----
   conversations: () => get<{ conversations: Conversation[] }>("/conversations").then((r) => arr(r.conversations)),
   createConversation: (agent_key: string, title = "", llm_profile_id?: number | null) =>
     post<Conversation>("/conversations", { agent_key, title, llm_profile_id: llm_profile_id ?? null }),
-  updateConversation: (id: number, input: { title?: string; pinned?: boolean }) =>
-    patch<Conversation>(`/conversations/${id}`, input),
   renameConversation: (id: number, title: string) => patch<Conversation>(`/conversations/${id}`, { title }),
   pinConversation: (id: number, pinned: boolean) => patch<Conversation>(`/conversations/${id}`, { pinned }),
   updateConversationProfile: (id: number, llm_profile_id: number | null) =>
@@ -1042,13 +978,8 @@ export const api = {
       trigger_max_parallel?: number;
     },
   ) => put<{ ok: boolean }>(`/agents/${key}/config`, patch),
-  agentPromptVersions: (key: string) =>
-    get<{ versions: PromptVersion[] }>(`/agents/${key}/prompts`).then((r) => arr(r.versions)),
-  agentVariables: (key: string) =>
-    get<{ variables: PromptVar[] }>(`/agents/${key}/variables`).then((r) => arr(r.variables)),
   previewAgentPrompt: (key: string, template: string, sample?: Record<string, string>) =>
     post<{ rendered: string; error?: string }>(`/agents/${key}/prompt/preview`, { template, sample }),
-  getAgentVisibility: (key: string) => get<{ mcp: number[]; skill: string[] }>(`/agents/${key}/visibility`),
   setAgentVisibility: (key: string, mcp: number[], skill: string[]) =>
     put<{ ok: boolean }>(`/agents/${key}/visibility`, { mcp, skill }),
 
@@ -1119,18 +1050,11 @@ export const api = {
   // uploadSkill installs a skill from a .zip (multipart). Surfaces the backend
   // error text (e.g. 已存在 / 缺少 SKILL.md) so the UI can show a precise message.
   uploadSkill: async (file: File, overwrite = false): Promise<{ name: string; files: number }> => {
-    if (MOCK) return { name: file.name.replace(/\.zip$/i, ""), files: 1 };
+    if (IS_MOCK) return { name: file.name.replace(/\.zip$/i, ""), files: 1 };
     const fd = new FormData();
     fd.append("file", file);
-    const token = getToken();
-    const r = await fetch(`/api/skills/upload${overwrite ? "?overwrite=true" : ""}`, {
-      method: "POST",
-      body: fd,
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-    });
-    const body = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(body?.error || `上传失败(${r.status})`);
-    return body;
+    const r = await rawFetch(`/skills/upload${overwrite ? "?overwrite=true" : ""}`, { method: "POST", body: fd });
+    return r.json();
   },
   deleteSkill: (name: string) => del<{ deleted: string }>(`/skills/${name}`),
   updateSkillMeta: (
@@ -1138,7 +1062,6 @@ export const api = {
     meta: { mcps?: string[]; description?: string; license?: string; compatibility?: string },
   ) => put<{ ok: boolean }>(`/skills/${name}/meta`, meta),
   createSkillDir: (skill: string, path: string) => post<{ dir: string }>(`/skills/${skill}/dirs`, { path }),
-  skillFiles: (name: string) => get<{ files: string[] }>(`/skills/${name}/files`).then((r) => r.files),
   readSkillFile: (name: string, file: string) =>
     get<{ content: string; file: string }>(`/skills/${name}/files/${file}`).then((r) => r.content),
   writeSkillFile: (name: string, file: string, content: string) =>
@@ -1180,7 +1103,6 @@ export const api = {
       `/intercept/history/${id}/execution${conversationId ? `?conversation=${conversationId}` : ""}`,
     ),
   interceptDetail: (id: number) => get<InterceptDetail>(`/intercept/history/${id}`),
-  interceptHistory: () => get<{ items: InterceptApprovalRow[] }>("/intercept/history").then((r) => arr(r.items)),
   interceptHistoryPage: (page = 1, size = 20, filter: InterceptApprovalFilter = {}) =>
     get<{ items: InterceptApprovalRow[]; total?: number }>(
       `/intercept/history?${interceptPageQuery(page, size, filter)}`,
@@ -1199,27 +1121,11 @@ export const api = {
     })),
 
   // ---- intercept tool-config (全局工具拦截范围) ----
-  interceptGetToolConfig: async (): Promise<{ enabled_tools: string[] }> => {
-    if (MOCK) return { enabled_tools: ["bash"] };
-    const token = getToken();
-    const r = await fetch("/api/intercept/tool-config", {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-    });
-    if (!r.ok) throw new Error(await r.text());
-    return r.json();
-  },
+  interceptGetToolConfig: async (): Promise<{ enabled_tools: string[] }> =>
+    IS_MOCK ? { enabled_tools: ["bash"] } : get<{ enabled_tools: string[] }>("/intercept/tool-config"),
   interceptSetToolConfig: async (enabledTools: string[]): Promise<void> => {
-    if (MOCK) return;
-    const token = getToken();
-    const r = await fetch("/api/intercept/tool-config", {
-      method: "PUT",
-      headers: {
-        "Content-Type": "application/json",
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      },
-      body: JSON.stringify({ enabled_tools: enabledTools }),
-    });
-    if (!r.ok) throw new Error(await r.text());
+    if (IS_MOCK) return;
+    await put<void>("/intercept/tool-config", { enabled_tools: enabledTools });
   },
 
   // ---- intercept LLM judge (模型兜底审批,全局配置) ----
@@ -1272,4 +1178,9 @@ export const api = {
   // 202 即返回，实际下载在后台跑，进度走 /api/update/stream。
   applyUpdate: () => post<{ ok: boolean; target: string }>(`/update/apply`),
   rollbackUpdate: () => post<{ ok: boolean }>(`/update/rollback`),
+  logsHistory: (before?: number, limit = 200) => {
+    const sp = new URLSearchParams({ limit: String(limit) });
+    if (before && before > 0) sp.set("before", String(before));
+    return get<{ items: LogLine[]; has_more: boolean }>(`/logs/history?${sp}`);
+  },
 };

@@ -10,9 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/internal/einoruntime/checkpoint"
-	"github.com/Autumn-27/artex/sidequestion"
+	"github.com/jaykwok/artex/db"
+	"github.com/jaykwok/artex/internal/einoruntime/checkpoint"
+	"github.com/jaykwok/artex/sidequestion"
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
 )
@@ -78,12 +78,12 @@ func TestSideActualChatCheckpointToolResultAndSessionIsolation(t *testing.T) {
 			}
 			p := &sideAgentChatModel{path: file}
 			bound := sidequestion.Bind(p, sidequestion.Model{Model: "fixture", Streaming: streaming})
-			chat := NewChatAgent(bound, "fixture", dir, sessions, 100000)
+			chat := NewChatAgent(bound, dir, sessions, 100000)
 			chat.SetNonStreaming(func() bool { return !streaming })
 			var snapshots []sidequestion.Snapshot
 			var activities []db.Activity
 			ctx := sidequestion.WithPublisher(t.Context(), func(s sidequestion.Snapshot) { snapshots = append(snapshots, s) })
-			if _, err := chat.Chat(ctx, "mainagent", sessionID, "Read the local fixture", 5, time.Minute, false, func(a db.Activity) { activities = append(activities, a) }); err != nil {
+			if _, _, err := chat.Chat(ctx, "mainagent", sessionID, "Read the local fixture", 5, time.Minute, false, func(a db.Activity) { activities = append(activities, a) }); err != nil {
 				t.Fatal(err)
 			}
 			if len(snapshots) < 3 {

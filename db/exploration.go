@@ -322,8 +322,19 @@ func (s *ExplorationStore) DeleteGoal(id int64) error {
 // backend restart or crashed worker goroutine left it stuck) would otherwise spin
 // forever in the UI. Workers resume from their transcript, so reopening is safe.
 func (s *ExplorationStore) ResetRunningIntents() (int64, error) {
+	// A worker parked on a human approval is still state='running' but has
+	// released its goroutine; resetting it would make another worker claim the
+	// same intent (and invalidate the pending checkpoint). Leave those alone —
+	// the approval timeout sweeper or the user's decision resumes them.
 	res, err := s.db.Exec(`UPDATE exploration_nodes SET updated_at=now(), state='open', completed_at=NULL, blocked_reason=NULL
-WHERE exploration_id=$1 AND kind='intent' AND state='running'`, s.expID)
+WHERE exploration_id=$1 AND kind='intent' AND state='running'
+  AND NOT EXISTS (
+    SELECT 1 FROM intercept_pending p
+    JOIN eino_checkpoints c ON c.id=p.checkpoint_id
+    WHERE c.exploration_id=$1 AND c.runner_kind='worker'
+      AND c.runner_ref=printf('exp%d-worker-i%d',$1,exploration_nodes.id)
+      AND p.status='pending'
+  )`, s.expID)
 	if err != nil {
 		return 0, err
 	}
@@ -1211,6 +1222,19 @@ func (s *ExplorationStore) Stats() (map[string]int, error) {
 	return out, rows.Err()
 }
 
+// StateCounts returns running intent count and goal counts (total / met) for
+// this exploration in a single SQL aggregate query (avoiding loading full node rows).
+func (s *ExplorationStore) StateCounts() (runningIntents, totalGoals, metGoals int, err error) {
+	err = s.db.QueryRow(`
+SELECT
+	COUNT(*) FILTER (WHERE kind = 'intent' AND state = 'running'),
+	COUNT(*) FILTER (WHERE kind = 'goal'),
+	COUNT(*) FILTER (WHERE kind = 'goal' AND state = 'met')
+FROM exploration_nodes
+WHERE exploration_id = $1`, s.expID).Scan(&runningIntents, &totalGoals, &metGoals)
+	return
+}
+
 // --- activity (poll by global id cursor) ---
 
 // AppendActivity records one worker step and returns its id.
@@ -1255,30 +1279,6 @@ func (s *ExplorationStore) TokenTotal() (TokenUsage, error) {
 	FROM activity WHERE exploration_id=$1 AND kind='result'`, s.expID).
 		Scan(&u.InputTokens, &u.OutputTokens, &u.CacheReadTokens, &u.CacheWriteTokens)
 	return u, err
-}
-
-// TokenTotalsAll returns the whole-task token total for every exploration in one
-// query (exploration_id → total), so the task list can show per-task consumption
-// without a query per row.
-func (d *DB) TokenTotalsAll() (map[int64]TokenUsage, error) {
-	rows, err := d.Query(`SELECT exploration_id,
-		COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
-		COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_write_tokens),0)
-	FROM activity WHERE kind='result' GROUP BY exploration_id`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := map[int64]TokenUsage{}
-	for rows.Next() {
-		var eid int64
-		var u TokenUsage
-		if err := rows.Scan(&eid, &u.InputTokens, &u.OutputTokens, &u.CacheReadTokens, &u.CacheWriteTokens); err != nil {
-			return nil, err
-		}
-		out[eid] = u
-	}
-	return out, rows.Err()
 }
 
 // LastActivityAll returns the unix time of the most recent activity per
@@ -1369,32 +1369,6 @@ func (d *DB) TaskListMetricsAll() (map[int64]TaskListMetrics, error) {
 			return nil, err
 		}
 		out[explorationID] = metrics
-	}
-	return out, rows.Err()
-}
-
-// GoalCountsAll returns goal totals (total / met) per exploration id, one query
-// for all tasks — used by listTasks so the task list shows progress for every task.
-func (d *DB) GoalCountsAll() (map[int64]GoalCounts, error) {
-	rows, err := d.Query(`
-		SELECT exploration_id,
-		       COUNT(*) AS total,
-		       COUNT(*) FILTER (WHERE state = 'met') AS met
-		FROM exploration_nodes
-		WHERE kind = 'goal'
-		GROUP BY exploration_id`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := map[int64]GoalCounts{}
-	for rows.Next() {
-		var eid int64
-		var gc GoalCounts
-		if err := rows.Scan(&eid, &gc.Total, &gc.Met); err != nil {
-			return nil, err
-		}
-		out[eid] = gc
 	}
 	return out, rows.Err()
 }
@@ -1544,12 +1518,15 @@ type ActivitySessionFilter struct {
 	NodeID  *int64
 	Main    bool // main-agent session
 	MainSeg *int // segment for the main session (nil == current, resolved by caller; 0 == original)
+	System  bool // system audit events (worker='system' or kind in llm_switch/llm_failover)
 }
 
 func (f ActivitySessionFilter) cond(argStart int) (string, []any) {
 	switch {
 	case f.NodeID != nil:
 		return fmt.Sprintf(" AND node_id=$%d", argStart), []any{*f.NodeID}
+	case f.System:
+		return " AND (worker='system' OR kind IN ('llm_switch','llm_failover'))", nil
 	case f.Main:
 		seg := 0
 		if f.MainSeg != nil {

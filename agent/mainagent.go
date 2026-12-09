@@ -4,11 +4,12 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/guard"
-	"github.com/Autumn-27/artex/intercept"
-	"github.com/Autumn-27/artex/internal/einoruntime/checkpoint"
-	"github.com/Autumn-27/artex/internal/einoruntime/runner"
+	"github.com/jaykwok/artex/db"
+	"github.com/jaykwok/artex/guard"
+	"github.com/jaykwok/artex/intercept"
+	"github.com/jaykwok/artex/internal/einoruntime/checkpoint"
+	"github.com/jaykwok/artex/internal/einoruntime/middleware"
+	"github.com/jaykwok/artex/internal/einoruntime/runner"
 	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/components/model"
 )
@@ -19,10 +20,10 @@ import (
 type MainAgent struct {
 	findingRecorder FindingRecorder
 	prov            model.ToolCallingChatModel
-	model           string
 	sessions        *checkpoint.SessionStore
 	cpStore         adk.CheckPointStore
 	guard           *guard.Guard
+	hooks           *RuntimeHooks
 	window          int
 	windowFn        func() int
 	maxTurns        int
@@ -30,16 +31,20 @@ type MainAgent struct {
 	proxyCACert     string
 	webSearch       WebSearchOpts
 	workDir         string
-	steerWork       func(intentID int64, msg string) error
-	nonStreamingFn  func() bool
-	maxTokensFn     func() int
+	steerWork        func(intentID int64, msg string) error
+	nonStreamingFn   func() bool
+	maxTokensFn      func() int
+	supportsVisionFn func() bool
 }
 
+func (m *MainAgent) SetHooks(h *RuntimeHooks)                 { m.hooks = h }
 func (m *MainAgent) SetCheckPointStore(s adk.CheckPointStore) { m.cpStore = s }
 func (m *MainAgent) SetGuard(g *guard.Guard)                  { m.guard = g }
 func (m *MainAgent) SetNonStreaming(fn func() bool)           { m.nonStreamingFn = fn }
 func (m *MainAgent) nonStreaming() bool                       { return m.nonStreamingFn != nil && m.nonStreamingFn() }
 func (m *MainAgent) SetMaxTokens(fn func() int)               { m.maxTokensFn = fn }
+func (m *MainAgent) SetSupportsVision(fn func() bool)         { m.supportsVisionFn = fn }
+func (m *MainAgent) SupportsVision() bool                     { return m.supportsVisionFn == nil || m.supportsVisionFn() }
 
 func (m *MainAgent) maxTokens() int {
 	if m.maxTokensFn == nil {
@@ -48,8 +53,8 @@ func (m *MainAgent) maxTokens() int {
 	return m.maxTokensFn()
 }
 
-func NewMainAgent(prov model.ToolCallingChatModel, modelName, workDir string, sessions *checkpoint.SessionStore, window, maxTurns int) *MainAgent {
-	return &MainAgent{prov: prov, model: modelName, workDir: workDir, sessions: sessions, window: window, maxTurns: maxTurns}
+func NewMainAgent(prov model.ToolCallingChatModel, workDir string, sessions *checkpoint.SessionStore, window, maxTurns int) *MainAgent {
+	return &MainAgent{prov: prov, workDir: workDir, sessions: sessions, window: window, maxTurns: maxTurns}
 }
 
 func (m *MainAgent) SetCompactionWindowResolver(fn func() int) { m.windowFn = fn }
@@ -61,8 +66,8 @@ func (m *MainAgent) compactionWindow() int {
 	return m.window
 }
 
-func (m *MainAgent) SetProxy(addr, caCert string)                      { m.proxyAddr, m.proxyCACert = addr, caCert }
-func (m *MainAgent) SetWebSearch(o WebSearchOpts)                      { m.webSearch = o }
+func (m *MainAgent) SetProxy(addr, caCert string)                           { m.proxyAddr, m.proxyCACert = addr, caCert }
+func (m *MainAgent) SetWebSearch(o WebSearchOpts)                           { m.webSearch = o }
 func (m *MainAgent) SetSteerWork(fn func(intentID int64, msg string) error) { m.steerWork = fn }
 
 const mainAgentDefaultTmpl = `你是一个授权渗透测试系统的"主 agent"，是人类操作员的接口。你不亲自探索、也不自主连续生成意图（那是规划者的工作）。你的职责：
@@ -81,8 +86,8 @@ const mainAgentDefaultTmpl = `你是一个授权渗透测试系统的"主 agent"
 
 不要编造发现；只根据工具返回的真实数据回答。`
 
-func mainAgentSystem(goal, dataDir, workDir string) string {
-	body := renderSystem("mainagent", mainAgentDefaultTmpl, MainVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
+func mainAgentSystem(ctx context.Context, goal, dataDir, workDir string) string {
+	body := renderSystem(ctx, "mainagent", mainAgentDefaultTmpl, MainVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
 	return body + artifactSpec(workDir)
 }
 
@@ -95,6 +100,7 @@ func (m *MainAgent) Resume(ctx context.Context, taskID int64, mainSeg int, as *d
 }
 
 func (m *MainAgent) run(ctx context.Context, taskID int64, mainSeg int, as *db.AssetStore, ts *db.ExplorationStore, goal, message, checkpointID string, resumeParams *adk.ResumeParams, emit func(db.Activity), notify, resume func(), notifyGoal, notifyHint func([]string)) (string, error) {
+	ctx = WithSupportsVision(withCachedPolicy(attachHooks(ctx, m.hooks), "mainagent"), m.SupportsVision())
 	tsx := NewToolSet(ts, "human")
 	tsx.SetFindingRecorder(m.findingRecorder)
 	if as != nil {
@@ -119,7 +125,7 @@ func (m *MainAgent) run(ctx context.Context, taskID int64, mainSeg int, as *db.A
 	tools, def, cleanup := AugmentTools(ctx, "mainagent", base)
 	defer cleanup()
 
-	system, boundary := deferredSystem(mainAgentSystem(goal, m.workDir, mainDir), def)
+	system, boundary := deferredSystem(mainAgentSystem(ctx, goal, m.workDir, mainDir), def)
 
 	sessionID := fmt.Sprintf("exp%d-main", expID)
 	if mainSeg > 0 {
@@ -130,6 +136,18 @@ func (m *MainAgent) run(ctx context.Context, taskID int64, mainSeg int, as *db.A
 	if cpID == "" {
 		cpID = "main:" + sessionID
 	}
+
+	emitWrap := func(r db.Activity) {
+		if emit != nil {
+			r.Worker = "mainagent"
+			emit(r)
+		}
+	}
+	var guardEval middleware.GuardEvaluator
+	if m.guard != nil {
+		guardEval = m.guard
+	}
+	tools = append(tools, withSubagentTools(ctx, "mainagent", tools, m.prov, guardEval, emitWrap, m.nonStreaming(), m.maxTokens())...)
 
 	opts := runner.Options{
 		Name:            "mainagent",
@@ -144,8 +162,8 @@ func (m *MainAgent) run(ctx context.Context, taskID int64, mainSeg int, as *db.A
 		ServerTools:     def.ServerTools,
 		OnSkillInvoke:   def.OnSkillInvoke,
 		OnSkillAttempt:  def.OnSkillAttempt,
-		Compaction:      compactionConfig(m.compactionWindow(), m.prov),
-		Settlement:      wrapupSettlement("mainagent", nil, m.maxTurns, 0),
+		Compaction:      compactionConfig(m.compactionWindow(), m.prov, mainDir),
+		Settlement:      wrapupSettlement(ctx, "mainagent", nil, m.maxTurns, 0),
 		CheckPointStore: m.cpStore,
 		CheckPointID:    cpID,
 		CheckPointMeta: &checkpoint.Meta{
@@ -161,15 +179,10 @@ func (m *MainAgent) run(ctx context.Context, taskID int64, mainSeg int, as *db.A
 		MaxTokens:    m.maxTokens(),
 		ResumeParams: resumeParams,
 	}
-	if m.guard != nil {
-		opts.Guard = m.guard
+	if guardEval != nil {
+		opts.Guard = guardEval
 	}
 	ctx = attachSideCapture(ctx, &opts)
-	text, _, err := captureRun(ctx, opts, message, func(r db.Activity) {
-		if emit != nil {
-			r.Worker = "mainagent"
-			emit(r)
-		}
-	})
+	text, _, err := captureRun(ctx, opts, message, emitWrap)
 	return text, err
 }

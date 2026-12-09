@@ -1,8 +1,6 @@
-"use client";
-
 import * as React from "react";
 
-import Link from "next/link";
+import { Link } from "react-router-dom";
 
 import {
   ArrowUpRightIcon,
@@ -38,6 +36,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { useVisibleInterval } from "@/hooks/use-visible-interval";
 import { api } from "@/lib/api";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { statusMeta } from "@/lib/status";
@@ -529,27 +528,27 @@ export default function FindingsPage() {
 
   // 只轮询当前视图:平铺视图刷当前页,分组视图刷组头与每个已展开的组(其分页彼此独立)。
   // 资产视图只查一次(见下面的 return),它的左树是导航结构,没必要每 5 秒重算。
+  const refreshFindings = React.useCallback(() => {
+    if (view === "flat" || view === "asset") {
+      if (!flatStateRef.current.loading) void loadFlat();
+      return;
+    }
+    void refreshGroups();
+    for (const key of expandedGroupsRef.current) {
+      if (!visibleGroupKeysRef.current.has(key)) continue;
+      const state = groupFindingsRef.current[key];
+      if (state?.loaded && !state.loading) void loadGroup(key, state.page, state.pageSize);
+    }
+  }, [loadFlat, loadGroup, refreshGroups, view]);
+
   // 等偏好水合后再发首个请求,否则会先按默认视图/筛选白拉一次。
   React.useEffect(() => {
     if (!preferencesHydrated) return;
     void activeRetestFingerprint; // 包括不定时轮询的资产视图，也在复测结束后刷新处置状态。
-    const refresh = () => {
-      if (view === "flat" || view === "asset") {
-        if (!flatStateRef.current.loading) void loadFlat();
-        return;
-      }
-      void refreshGroups();
-      for (const key of expandedGroupsRef.current) {
-        if (!visibleGroupKeysRef.current.has(key)) continue;
-        const state = groupFindingsRef.current[key];
-        if (state?.loaded && !state.loading) void loadGroup(key, state.page, state.pageSize);
-      }
-    };
-    refresh();
-    if (view === "asset") return;
-    const timer = setInterval(refresh, 5000);
-    return () => clearInterval(timer);
-  }, [activeRetestFingerprint, loadFlat, loadGroup, preferencesHydrated, refreshGroups, view]);
+    refreshFindings();
+  }, [activeRetestFingerprint, preferencesHydrated, refreshFindings]);
+
+  useVisibleInterval(refreshFindings, 5000, { enabled: preferencesHydrated && view !== "asset" });
 
   React.useEffect(() => {
     const lastPage = Math.max(1, Math.ceil(groupTotal / pageSize));
@@ -564,28 +563,28 @@ export default function FindingsPage() {
 
   // Whole-table aggregates (stat cards + vuln-class options) — independent of the
   // current page, so they stay exact.
-  React.useEffect(() => {
-    let alive = true;
-    const load = () => {
-      api
-        .findingStats()
-        .then((s) => {
-          if (alive) {
-            setStats(s);
-            setStatsLoaded(true);
-          }
-        })
-        .catch(() => {
-          // Keep the previous aggregate snapshot until the next poll.
-        });
-    };
-    load();
-    const t = setInterval(load, 5000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-    };
+  const statsSeqRef = React.useRef(0);
+  const loadStats = React.useCallback(() => {
+    const seq = ++statsSeqRef.current;
+    api
+      .findingStats()
+      .then((s) => {
+        if (statsSeqRef.current === seq) {
+          setStats(s);
+          setStatsLoaded(true);
+        }
+      })
+      .catch(() => {
+        // Keep the previous aggregate snapshot until the next poll.
+      });
   }, []);
+  React.useEffect(() => {
+    loadStats();
+    return () => {
+      statsSeqRef.current++;
+    };
+  }, [loadStats]);
+  useVisibleInterval(loadStats, 5000);
 
   React.useEffect(() => {
     if (!statsLoaded) return;
@@ -1075,7 +1074,7 @@ export default function FindingsPage() {
                         {group.task_id !== null && (
                           <Button size="icon-sm" variant="ghost" asChild>
                             <Link
-                              href={`/function/tasks/detail?id=${group.task_id}`}
+                              to={`/function/tasks/detail?id=${group.task_id}`}
                               aria-label={`查看任务 #${group.task_id}`}
                             >
                               <ArrowUpRightIcon />

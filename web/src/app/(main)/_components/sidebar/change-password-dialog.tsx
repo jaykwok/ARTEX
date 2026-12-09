@@ -1,6 +1,5 @@
-"use client";
-
 import * as React from "react";
+import { useNavigate } from "react-router-dom";
 
 import { toast } from "sonner";
 
@@ -25,6 +24,7 @@ export function ChangePasswordDialog({
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
 }) {
+  const navigate = useNavigate();
   const [oldPassword, setOldPassword] = React.useState("");
   const [newPassword, setNewPassword] = React.useState("");
   const [confirmPassword, setConfirmPassword] = React.useState("");
@@ -55,7 +55,7 @@ export function ChangePasswordDialog({
       .then(() => {
         toast.success("密码已修改，请重新登录");
         auth.clearToken();
-        window.location.assign("/login");
+        void navigate("/login", { replace: true });
       })
       .catch((err) => toast.error(`修改失败：${(err as Error).message}`))
       .finally(() => setSaving(false));

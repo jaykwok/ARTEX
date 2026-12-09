@@ -11,9 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/internal/einoruntime/middleware"
+	"github.com/jaykwok/artex/agent"
+	"github.com/jaykwok/artex/db"
+	"github.com/jaykwok/artex/internal/einoruntime/middleware"
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
 )

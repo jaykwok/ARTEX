@@ -1,8 +1,6 @@
-"use client";
-
 import * as React from "react";
 
-import Link from "next/link";
+import { Link } from "react-router-dom";
 
 import { ArrowDownIcon, ArrowUpIcon, ArrowUpRightIcon, ChevronRightIcon } from "lucide-react";
 import { toast } from "sonner";
@@ -11,6 +9,7 @@ import { StatusBadge } from "@/components/status-badge";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger } from "@/components/ui/select";
+import { useVisibleInterval } from "@/hooks/use-visible-interval";
 import { api } from "@/lib/api";
 import { useStoredSortPreference } from "@/lib/sort-preference";
 import { statusMeta } from "@/lib/status";
@@ -112,7 +111,7 @@ function Row({
         </span>
         {f.finding_id && (
           <Link
-            href={
+            to={
               f.inherited
                 ? `/function/findings/detail?id=${f.finding_id}&context_task=${contextTaskId}`
                 : `/function/findings/detail?id=${f.finding_id}`
@@ -146,25 +145,25 @@ export function FindingsTab({ taskId }: { taskId: string }) {
     "desc",
   );
 
-  React.useEffect(() => {
-    let active = true;
-    const load = () => {
-      api
-        .findings(taskId)
-        .then((fs) => {
-          if (active) setFindings(fs);
-        })
-        .catch(() => {
-          // Keep the last successful snapshot during transient refresh failures.
-        });
-    };
-    load();
-    const t = setInterval(load, 3000);
-    return () => {
-      active = false;
-      clearInterval(t);
-    };
+  const findingsSeqRef = React.useRef(0);
+  const loadFindings = React.useCallback(() => {
+    const seq = ++findingsSeqRef.current;
+    api
+      .findings(taskId)
+      .then((fs) => {
+        if (findingsSeqRef.current === seq) setFindings(fs);
+      })
+      .catch(() => {
+        // Keep the last successful snapshot during transient refresh failures.
+      });
   }, [taskId]);
+  React.useEffect(() => {
+    loadFindings();
+    return () => {
+      findingsSeqRef.current++;
+    };
+  }, [loadFindings]);
+  useVisibleInterval(loadFindings, 3000);
 
   const onStatus = React.useCallback(async (f: Finding, next: FindingStatus) => {
     if (f.inherited || !f.finding_id || next === f.status) return;

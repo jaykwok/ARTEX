@@ -5,8 +5,10 @@ package model
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,7 +32,7 @@ const MaxTokensFieldCompletion = "max_completion_tokens"
 // Extra keys stored on schema.Message.Extra for wire-fidelity round-tripping.
 const (
 	ExtraKeyThinkingSignature = "thinking_signature"
-	ExtraKeyCacheControl      = "cache_control"
+	ExtraKeyToolIsError       = "is_error"
 )
 
 // RateLimit bounds the shared request rate across callers of a ChatModel.
@@ -78,6 +80,9 @@ type Config struct {
 	MaxTokens int
 	// NonStreaming makes Stream() call Generate() atomically and emit one frame.
 	NonStreaming bool
+	// DisableVision strips multimodal image blocks before sending requests to
+	// text-only endpoints (zero value = direct vision enabled).
+	DisableVision bool
 }
 
 func (c Config) effectiveRetries() int {
@@ -176,19 +181,64 @@ func SetThinkingSignature(msg *schema.Message, sig string) {
 	msg.Extra[ExtraKeyThinkingSignature] = sig
 }
 
+var fallbackHTTPStatusRE = regexp.MustCompile(`(?i)status\s*[=:]?\s*(\d{3})\b`)
+
+// StatusCode extracts the HTTP status from a typed *APIError, falling back to
+// matching "status <NNN>" only for non-APIError errors (such as wrapped test errors).
+func StatusCode(err error) int {
+	if err == nil {
+		return 0
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode
+	}
+	if m := fallbackHTTPStatusRE.FindStringSubmatch(err.Error()); m != nil {
+		code, _ := strconv.Atoi(m[1])
+		return code
+	}
+	return 0
+}
+
 // IsPromptTooLongError reports whether err indicates context window overflow.
 func IsPromptTooLongError(err error) bool {
 	if err == nil {
 		return false
 	}
+	if StatusCode(err) == http.StatusRequestEntityTooLarge {
+		return true
+	}
 	s := strings.ToLower(err.Error())
 	return strings.Contains(s, "prompt is too long") ||
+		strings.Contains(s, "input is too long") ||
 		strings.Contains(s, "too long") ||
 		strings.Contains(s, "context length") ||
 		strings.Contains(s, "context_length") ||
 		strings.Contains(s, "maximum context") ||
-		strings.Contains(s, "status 413") ||
+		strings.Contains(s, "context window") ||
 		strings.Contains(s, "request too large")
+}
+
+// IsQuotaExhausted reports whether err explicitly identifies account balance,
+// billing, credit, or quota exhaustion (excluding auth errors, ordinary rate
+// limits, and 5xx server failures).
+func IsQuotaExhausted(err error) bool {
+	if err == nil {
+		return false
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		if apiErr.StatusCode == http.StatusPaymentRequired {
+			return true
+		}
+		if apiErr.StatusCode == http.StatusUnauthorized ||
+			apiErr.StatusCode == http.StatusForbidden ||
+			apiErr.StatusCode >= 500 {
+			return false
+		}
+		return IsQuotaExhaustedMessage(apiErr.Body)
+	}
+	return IsQuotaExhaustedMessage(err.Error())
 }
 
 var (

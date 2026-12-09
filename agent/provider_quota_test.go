@@ -54,7 +54,7 @@ func TestIsQuotaExhaustedMessage(t *testing.T) {
 	}
 }
 
-func TestQuotaAwareTransportOnlyNormalizesExplicitQuota429(t *testing.T) {
+func TestCaptureTransportPreservesWireStatusForQuota429(t *testing.T) {
 	t.Parallel()
 	tests := []struct {
 		name       string
@@ -62,13 +62,13 @@ func TestQuotaAwareTransportOnlyNormalizesExplicitQuota429(t *testing.T) {
 		body       string
 		wantStatus int
 	}{
-		{name: "quota", status: http.StatusTooManyRequests, body: `{"code":"insufficient_quota"}`, wantStatus: http.StatusPaymentRequired},
+		{name: "quota", status: http.StatusTooManyRequests, body: `{"code":"insufficient_quota"}`, wantStatus: http.StatusTooManyRequests},
 		{name: "ordinary rate limit", status: http.StatusTooManyRequests, body: `{"message":"rate limit exceeded"}`, wantStatus: http.StatusTooManyRequests},
 		{name: "server error", status: http.StatusInternalServerError, body: `insufficient_quota`, wantStatus: http.StatusInternalServerError},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			transport := quotaAwareTransport{base: roundTripperFunc(func(*http.Request) (*http.Response, error) {
+			transport := captureTransport{base: roundTripperFunc(func(*http.Request) (*http.Response, error) {
 				return &http.Response{
 					StatusCode: tt.status,
 					Status:     http.StatusText(tt.status),

@@ -11,22 +11,20 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/internal/einoruntime/checkpoint"
-	"github.com/Autumn-27/artex/llmrec"
+	"github.com/jaykwok/artex/agent"
+	"github.com/jaykwok/artex/db"
+	"github.com/jaykwok/artex/internal/einoruntime/checkpoint"
+	einomodel "github.com/jaykwok/artex/internal/einoruntime/model"
+	"github.com/jaykwok/artex/llmrec"
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
 )
 
 type taskAgentBundle struct {
-	runtime        *taskLLMRuntime // goal decomposition runtime
-	plannerRuntime *taskLLMRuntime
-	workerRuntime  *taskLLMRuntime
-	mainRuntime    *taskLLMRuntime
-	pl             *agent.Planner
-	wk             *agent.Worker
-	main           *agent.MainAgent
+	runtime *taskLLMRuntime // goal decomposition runtime
+	pl      *agent.Planner
+	wk      *agent.Worker
+	main    *agent.MainAgent
 }
 
 type llmAuditProfile struct {
@@ -85,7 +83,7 @@ func isTaskLLMChainExhausted(err error) bool {
 // network failure, or 5xx does not rotate providers; the response must explicitly
 // identify quota, credits, billing balance, or payment exhaustion.
 func isQuotaExhaustedError(err error) bool {
-	return err != nil && agent.IsQuotaExhaustedMessage(err.Error())
+	return einomodel.IsQuotaExhausted(err)
 }
 
 type taskLLMSelection struct {
@@ -175,6 +173,11 @@ func (r *taskLLMRuntime) nonStreaming() bool {
 func (r *taskLLMRuntime) maxTokens() int {
 	cfg, _ := r.activeCfg()
 	return cfg.MaxTokens
+}
+
+func (r *taskLLMRuntime) supportsVision() bool {
+	cfg, ok := r.activeCfg()
+	return !ok || !cfg.DisableVision
 }
 
 func parseTaskID(id string) (int64, error) {
@@ -431,19 +434,13 @@ func isRetryableStreamError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if isQuotaExhaustedError(err) {
+	if einomodel.IsQuotaExhausted(err) || einomodel.IsPromptTooLongError(err) {
 		return false
 	}
-	s := strings.ToLower(err.Error())
-	if strings.Contains(s, "too long") || strings.Contains(s, "context length") ||
-		strings.Contains(s, "context_length") || strings.Contains(s, "maximum context") ||
-		strings.Contains(s, "status 413") {
+	// HTTP 4xx errors are deterministic and 429/5xx APIErrors already exhausted
+	// ConnectAttempts retries in einomodel/retry.go; only transport/stream drops retry here.
+	if code := einomodel.StatusCode(err); code >= 400 {
 		return false
-	}
-	for _, code := range []string{"status 400", "status 401", "status 403", "status 404", "status 422"} {
-		if strings.Contains(s, code) {
-			return false
-		}
 	}
 	return true
 }
@@ -546,42 +543,71 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	cpStore := checkpoint.NewSQLiteCheckPointStore(s.m.pg)
 	window := workerRuntime.CompactionWindow()
 
-	wk := agent.NewWorker(workerRuntime, "task-router", s.m.dir, sessions, window, s.agentMaxTurns("worker"))
+	wk := agent.NewWorker(workerRuntime, s.m.dir, sessions, window, s.agentMaxTurns("worker"))
+	wk.SetHooks(s.agentHooks)
 	wk.SetCheckPointStore(cpStore)
 	wk.SetFindingRecorder(s.evidenceStore())
 	wk.SetCompactionWindowResolver(workerRuntime.CompactionWindow)
 	wk.SetNonStreaming(workerRuntime.nonStreaming)
 	wk.SetMaxTokens(workerRuntime.maxTokens)
+	wk.SetSupportsVision(workerRuntime.supportsVision)
 	wk.SetRunTimeout(time.Duration(s.agentRunSeconds("worker")) * time.Second)
 	wk.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	wk.SetWebSearch(s.webSearchFor("worker"))
 	wk.SetConstraintInject(s.constraintInjectWorker)
 
-	pl := agent.NewPlanner(plannerRuntime, "task-router", s.m.dir, sessions, plannerRuntime.CompactionWindow(), s.agentMaxTurns("planner"))
+	pl := agent.NewPlanner(plannerRuntime, s.m.dir, plannerRuntime.CompactionWindow(), s.agentMaxTurns("planner"))
+	pl.SetHooks(s.agentHooks)
 	pl.SetFindingRecorder(s.evidenceStore())
 	pl.SetCompactionWindowResolver(plannerRuntime.CompactionWindow)
 	pl.SetNonStreaming(plannerRuntime.nonStreaming)
 	pl.SetMaxTokens(plannerRuntime.maxTokens)
+	pl.SetSupportsVision(plannerRuntime.supportsVision)
 	pl.SetKillWork(s.engine.KillWork)
 	pl.SetSteerWork(s.engine.SteerWork)
 	pl.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	pl.SetWebSearch(s.webSearchFor("planner"))
 	pl.SetConstraintInject(s.constraintInjectPlanner)
-	pl.SetCompactor(agent.NewCompactor(plannerRuntime, "task-router"))
+	if s.taskCompactors == nil {
+		s.taskCompactors = map[string]*agent.Compactor{}
+	}
+	comp := s.taskCompactors[t.ID]
+	if comp == nil {
+		comp = agent.NewCompactor(plannerRuntime, "")
+		s.taskCompactors[t.ID] = comp
+	} else {
+		comp.SetProvider(plannerRuntime)
+	}
+	taskIDForComp := t.ID
+	comp.SetLifecycle(
+		func() context.Context { return s.engine.taskContext(taskIDForComp) },
+		func() (func(), bool) {
+			if s.engine == nil {
+				return func() {}, true
+			}
+			if !s.engine.beginTaskOperation(taskIDForComp) {
+				return nil, false
+			}
+			return func() { s.engine.decInflight(taskIDForComp) }, true
+		},
+	)
+	pl.SetCompactor(comp)
 
-	main := agent.NewMainAgent(mainRuntime, "task-router", s.m.dir, sessions, mainRuntime.CompactionWindow(), s.agentMaxTurns("mainagent"))
+	main := agent.NewMainAgent(mainRuntime, s.m.dir, sessions, mainRuntime.CompactionWindow(), s.agentMaxTurns("mainagent"))
+	main.SetHooks(s.agentHooks)
 	main.SetCheckPointStore(cpStore)
 	main.SetFindingRecorder(s.evidenceStore())
 	main.SetCompactionWindowResolver(mainRuntime.CompactionWindow)
 	main.SetNonStreaming(mainRuntime.nonStreaming)
 	main.SetMaxTokens(mainRuntime.maxTokens)
+	main.SetSupportsVision(mainRuntime.supportsVision)
 	main.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	main.SetWebSearch(s.webSearchFor("mainagent"))
+	main.SetGuard(t.Guard)
 	main.SetSteerWork(s.engine.SteerWork)
 
 	bundle := &taskAgentBundle{
-		runtime: goalRuntime, plannerRuntime: plannerRuntime, workerRuntime: workerRuntime,
-		mainRuntime: mainRuntime, pl: pl, wk: wk, main: main,
+		runtime: goalRuntime, pl: pl, wk: wk, main: main,
 	}
 	s.taskAgents[t.ID] = bundle
 	return bundle

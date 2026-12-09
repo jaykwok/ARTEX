@@ -18,8 +18,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/traffic"
+	"github.com/jaykwok/artex/db"
+	"github.com/jaykwok/artex/traffic"
 )
 
 type Store struct {

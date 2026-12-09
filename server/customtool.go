@@ -17,8 +17,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
-	einotools "github.com/Autumn-27/artex/internal/einoruntime/tools"
+	"github.com/jaykwok/artex/db"
+	einotools "github.com/jaykwok/artex/internal/einoruntime/tools"
 	einotool "github.com/cloudwego/eino/components/tool"
 )
 
@@ -243,13 +243,14 @@ func timeoutOr(ms, def int) time.Duration {
 
 // ---------- 通用工具构造 ----------
 
-// customTools builds Eino BaseTools for every user-defined (system=false) tool row.
+// customTools builds Eino BaseTools for every user-defined (system=false) tool row
+// and returns the raw DB rows so callers don't repeat ListCustomTools().
 // shell-kind tools are environment hints only — they surface in the Bash tool
 // description via ToolResolve and do NOT create callable tool entries here.
-func (s *Server) customTools() ([]einotool.BaseTool, error) {
+func (s *Server) customTools() ([]einotool.BaseTool, []*db.Tool, error) {
 	rows, err := s.m.pg.ListCustomTools()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	out := make([]einotool.BaseTool, 0, len(rows))
 	for _, t := range rows {
@@ -258,7 +259,7 @@ func (s *Server) customTools() ([]einotool.BaseTool, error) {
 		}
 		out = append(out, s.buildCustomTool(t))
 	}
-	return out, nil
+	return out, rows, nil
 }
 
 // buildCustomTool turns one custom-tool row into an Eino InvokableTool. Empty schema -> a thin
@@ -336,17 +337,8 @@ func (s *Server) runCommandTool(ctx context.Context, execRaw json.RawMessage, pa
 		return "command 为空", true
 	}
 	cmd := renderTemplate(spec.Command, params, shellQuote)
-	bashIn, _ := json.Marshal(map[string]any{"command": cmd})
-	if spec.TimeoutMs > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, timeoutOr(spec.TimeoutMs, 120000))
-		defer cancel()
-	}
-	out, err := einotools.NewBashTool(einotools.Config{}).InvokableRun(ctx, string(bashIn))
-	if err != nil {
-		return err.Error(), true
-	}
-	return out, strings.HasPrefix(out, "Error")
+	timeout := timeoutOr(spec.TimeoutMs, 120000)
+	return einotools.RunBash(ctx, einotools.Config{}, cmd, timeout)
 }
 
 // ---------- script(仅 Python):临时文件 + stdin JSON + env ----------

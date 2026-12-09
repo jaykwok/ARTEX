@@ -1,7 +1,6 @@
-"use client";
-
 import * as React from "react";
 import { useQueryTab } from "@/hooks/use-query-tab";
+import { useVisibleInterval } from "@/hooks/use-visible-interval";
 
 import {
   Loader2Icon,
@@ -119,11 +118,8 @@ function PoolSheet({
   const [busy, setBusy] = React.useState(false);
 
   // 冷却倒计时是后端算出的剩余秒数——抽屉开着且有配置不正常时才定时拉，让它走起来。
-  React.useEffect(() => {
-    if (!open || !pool?.enabled || !pool.chain.some((m) => m.state !== "ok")) return;
-    const t = setInterval(() => void onReload(), 10_000);
-    return () => clearInterval(t);
-  }, [open, pool, onReload]);
+  const shouldPollCooldown = Boolean(open && pool?.enabled && pool.chain.some((m) => m.state !== "ok"));
+  useVisibleInterval(() => void onReload(), 10_000, { enabled: shouldPollCooldown });
 
   async function toggle(patch: { llm_pool_enabled?: boolean; llm_pool_bind_fallback?: boolean }) {
     if (busy) return;
@@ -327,6 +323,7 @@ function ProfileSheet({
   const [priority, setPriority] = React.useState("0"); // 轮询顺位;越大越先
   const [poolExclude, setPoolExclude] = React.useState(false);
   const [streaming, setStreaming] = React.useState(true); // true=流式(默认);false=非流式
+  const [supportsVision, setSupportsVision] = React.useState(true); // true=直接读图(默认);false=纯文本模型
   const [maxTokens, setMaxTokens] = React.useState("0"); // 单次回复输出上限;0=不发送
   const [maxTokensField, setMaxTokensField] = React.useState(NONE); // 上限用哪个字段名;NONE=max_tokens
   const [sessionHeaderKey, setSessionHeaderKey] = React.useState(""); // 自定义会话头名;空=不发送
@@ -354,6 +351,7 @@ function ProfileSheet({
     setPriority(String(profile?.priority ?? 0));
     setPoolExclude(profile?.pool_exclude ?? false);
     setStreaming(profile?.streaming ?? true);
+    setSupportsVision(profile?.supports_vision ?? true);
     setMaxTokens(String(profile?.max_tokens ?? 0));
     setMaxTokensField(fromStore(profile?.max_tokens_field));
     setSessionHeaderKey(profile?.session_header_key ?? "");
@@ -441,6 +439,7 @@ function ProfileSheet({
         priority: Number(priority) || 0,
         pool_exclude: poolExclude,
         streaming,
+        supports_vision: supportsVision,
         max_tokens: Math.max(0, Number(maxTokens) || 0),
         // 字段名开关只对 openai(Chat Completions) 有意义，其它格式一律回落到默认；
         // 后端也会再做一次同样的归一化，这里只是别让 UI 送出自相矛盾的值。
@@ -673,6 +672,23 @@ function ProfileSheet({
               </div>
               <Switch checked={streaming} onCheckedChange={setStreaming} aria-label="流式输出" />
             </div>
+            <div className="grid gap-2 border-t pt-3">
+              <div className="flex items-center justify-between gap-4">
+                <div className="grid gap-0.5">
+                  <Label className="text-sm">支持直接读图 · supports_vision</Label>
+                  <p className="text-muted-foreground text-xs">
+                    开启（默认）后模型直接读取浏览器截图、上传图片和 MCP 返回图片，避免二次转述失真。 若使用 DeepSeek
+                    R1 等纯文本模型请关闭此开关。
+                  </p>
+                </div>
+                <Switch checked={supportsVision} onCheckedChange={setSupportsVision} aria-label="支持直接读图" />
+              </div>
+              {!supportsVision && (
+                <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-amber-700 text-xs leading-relaxed dark:text-amber-300">
+                  已切换为纯文本模式：运行中不会向该模型发送图片块。如仍需识别页面截图或上传图片，请前往「视觉兜底」页签绑定一个多模态模型（默认不启用）。
+                </p>
+              )}
+            </div>
           </div>
 
           <div className="grid gap-3 rounded-lg border p-3">
@@ -867,7 +883,7 @@ function LLMPageContent() {
         <div>
           <h1 className="font-semibold text-xl tracking-tight">LLM 模型</h1>
           <p className="text-muted-foreground text-sm">
-            管理模型连接、重试策略和独立视觉模型。星标为当前激活配置。
+            管理模型连接、重试策略与纯文本模型视觉兜底。多模态模型默认直接读图，星标为当前激活配置。
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -889,7 +905,7 @@ function LLMPageContent() {
         <TabsList>
           <TabsTrigger value="profiles">模型配置</TabsTrigger>
           <TabsTrigger value="retry">重试与退避</TabsTrigger>
-          <TabsTrigger value="vision">视觉模型</TabsTrigger>
+          <TabsTrigger value="vision">视觉兜底</TabsTrigger>
         </TabsList>
 
         <TabsContent value="vision" className="mt-4">
@@ -950,6 +966,9 @@ function LLMPageContent() {
                       {p.proxy && <span className="truncate">代理 {p.proxy}</span>}
                       {p.reasoning_effort && (
                         <span>思考 {p.reasoning_effort === "off" ? "关" : p.reasoning_effort}</span>
+                      )}
+                      {p.supports_vision === false && (
+                        <span className="text-amber-600 dark:text-amber-400">纯文本</span>
                       )}
                       {/* 轮询相关的两个字段只在轮询开着时才有意义，关着时不占版面 */}
                       {poolOn &&

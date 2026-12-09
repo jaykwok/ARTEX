@@ -1,8 +1,6 @@
-"use client";
-
 import { useEffect, useState } from "react";
 
-import { useRouter } from "next/navigation";
+import { useNavigate } from "react-router-dom";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -11,30 +9,27 @@ import { api } from "@/lib/api";
 import { auth } from "@/lib/auth";
 
 export default function LoginPage() {
-  const router = useRouter();
+  const navigate = useNavigate();
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const [checking, setChecking] = useState(true);
 
   useEffect(() => {
-    // 已登录直接进主界面（静态导出下无 middleware 代劳这层跳转）。
     const token = auth.getToken();
     if (token) {
-      // localStorage 可能仍有凭据但 cookie 已丢失。先同步，再发起全新请求，
-      // 避免服务端守卫或路由缓存把跳转送回仍处于 checking 状态的登录页。
       auth.setToken(token);
-      window.location.replace("/function/tasks");
+      void navigate("/function/tasks", { replace: true });
       return;
     }
     api
       .authStatus()
       .then(({ initialized }) => {
-        if (!initialized) router.replace("/setup");
+        if (!initialized) void navigate("/setup", { replace: true });
       })
       .catch(() => setError("无法连接到后端服务"))
       .finally(() => setChecking(false));
-  }, [router]);
+  }, [navigate]);
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -43,7 +38,7 @@ export default function LoginPage() {
     try {
       const { token } = await api.login("ARTEX", password);
       auth.setToken(token);
-      window.location.replace("/function/tasks");
+      void navigate("/function/tasks", { replace: true });
     } catch {
       setError("用户名或密码错误");
     } finally {
@@ -67,7 +62,6 @@ export default function LoginPage() {
           <div className="absolute size-80 rounded-full border border-primary-foreground/10" />
           <div className="absolute size-60 rounded-full border border-primary-foreground/15" />
           <div className="absolute size-40 rounded-full border border-primary-foreground/20" />
-          {/* eslint-disable-next-line @next/next/no-img-element */}
           <img src="/logo.png" alt="ARTEX" width={160} height={160} className="relative brightness-0 invert" />
         </div>
       </div>

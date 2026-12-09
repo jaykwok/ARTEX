@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
-	einomodel "github.com/Autumn-27/artex/internal/einoruntime/model"
+	"github.com/jaykwok/artex/db"
+	einomodel "github.com/jaykwok/artex/internal/einoruntime/model"
 	"github.com/cloudwego/eino/schema"
 	"github.com/google/uuid"
 )

@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Autumn-27/artex/selfupdate"
+	"github.com/jaykwok/artex/selfupdate"
 )
 
 // 页面一键更新的 HTTP 面。真正的下载/校验/换装逻辑全在 selfupdate 包里，
@@ -353,7 +353,8 @@ func (s *Server) updateStream(w http.ResponseWriter, r *http.Request) {
 	cur, _ := updHub.snapshot()
 	send(cur)
 
-	ctx := r.Context()
+	ctx, cancelAuth := s.streamAuthContext(r)
+	defer cancelAuth()
 	ping := time.NewTicker(20 * time.Second)
 	defer ping.Stop()
 	for {

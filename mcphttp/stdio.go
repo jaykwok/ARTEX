@@ -11,25 +11,27 @@ import (
 	"strings"
 	"sync"
 
-	einomodel "github.com/Autumn-27/artex/internal/einoruntime/model"
-	"github.com/Autumn-27/artex/internal/tooloutput"
+	einotools "github.com/jaykwok/artex/internal/einoruntime/tools"
+	"github.com/jaykwok/artex/internal/tooloutput"
 	einotool "github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
 )
 
 // StdioClient speaks MCP JSON-RPC 2.0 over newline-delimited stdin/stdout to a
-// local subprocess, replacing norma/mcp.NewStdioClient.
+// local subprocess.
 type StdioClient struct {
 	server string
 	cmd    *exec.Cmd
 	stdin  io.WriteCloser
 	cancel context.CancelFunc
 
-	mu      sync.Mutex
-	nextID  int
-	pending map[int]chan *rpcResponse
-	done    chan struct{}
-	readErr error
+	mu       sync.Mutex
+	nextID   int
+	pending  map[int]chan *rpcResponse
+	done     chan struct{}
+	readErr  error
+	modern   bool
+	protocol string
 }
 
 // NewStdio starts a local MCP server subprocess and completes the MCP
@@ -111,6 +113,16 @@ func (c *StdioClient) readLoop(r io.Reader) {
 
 func (c *StdioClient) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
 	c.mu.Lock()
+	modern := c.modern
+	c.mu.Unlock()
+	if modern {
+		params = withModernMeta(params)
+	}
+	return c.callRaw(ctx, method, params)
+}
+
+func (c *StdioClient) callRaw(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	c.mu.Lock()
 	c.nextID++
 	id := c.nextID
 	ch := make(chan *rpcResponse, 1)
@@ -161,16 +173,34 @@ func (c *StdioClient) notify(method string, params any) {
 }
 
 func (c *StdioClient) initialize(ctx context.Context) error {
-	_, err := c.call(ctx, "initialize", map[string]any{
-		"protocolVersion": protocolVersion,
-		"capabilities":    map[string]any{},
-		"clientInfo":      map[string]any{"name": "artex", "version": "1.0"},
-	})
-	if err != nil {
-		return fmt.Errorf("mcp stdio %s initialize: %w", c.server, err)
+	// Probe MCP 2026-07-28 first (stateless server/discover + per-request _meta).
+	if raw, err := c.callRaw(ctx, "server/discover", withModernMeta(nil)); err == nil && isValidDiscoverResult(raw) {
+		c.mu.Lock()
+		c.modern = true
+		c.protocol = protocolVersionModern
+		c.mu.Unlock()
+		return nil
 	}
-	c.notify("notifications/initialized", map[string]any{})
-	return nil
+
+	// Fallback to stateful 2025-11-25 → 2025-06-18 initialize handshake.
+	var initErr error
+	for _, ver := range []string{protocolVersionLegacy2025Nov, protocolVersion} {
+		raw, err := c.callRaw(ctx, "initialize", map[string]any{
+			"protocolVersion": ver,
+			"capabilities":    map[string]any{},
+			"clientInfo":      map[string]any{"name": mcpClientName, "version": mcpClientVersion},
+		})
+		if err == nil {
+			c.mu.Lock()
+			c.modern = false
+			c.protocol = parseNegotiatedProtocol(raw, ver)
+			c.mu.Unlock()
+			c.notify("notifications/initialized", map[string]any{})
+			return nil
+		}
+		initErr = err
+	}
+	return fmt.Errorf("mcp stdio %s initialize: %w", c.server, initErr)
 }
 
 // Close shuts down the MCP subprocess.
@@ -187,8 +217,8 @@ func (c *StdioClient) Close() error {
 	return nil
 }
 
-// Tools lists tools from the stdio MCP server as native Eino InvokableTools.
-func (c *StdioClient) Tools(ctx context.Context) ([]einotool.InvokableTool, error) {
+// Tools lists tools from the stdio MCP server as native Eino EnhancedInvokableTools.
+func (c *StdioClient) Tools(ctx context.Context) ([]einotool.EnhancedInvokableTool, error) {
 	raw, err := c.call(ctx, "tools/list", map[string]any{})
 	if err != nil {
 		return nil, err
@@ -203,21 +233,26 @@ func (c *StdioClient) Tools(ctx context.Context) ([]einotool.InvokableTool, erro
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return nil, err
 	}
-	out := make([]einotool.InvokableTool, 0, len(parsed.Tools))
+	out := make([]einotool.EnhancedInvokableTool, 0, len(parsed.Tools))
 	for _, t := range parsed.Tools {
 		toolName := t.Name
 		fullName := ToolName(c.server, toolName)
 		desc := t.Description
 		sc := t.InputSchema
-		out = append(out, &einoMCPTool{
-			fullName: fullName,
-			desc:     desc,
-			schema:   sc,
-			invoke: func(ctx context.Context, argsJSON string) (string, error) {
+		if sc == nil {
+			sc = map[string]any{"type": "object"}
+		}
+		out = append(out, einotools.NewEnhancedFuncTool(
+			fullName,
+			desc,
+			sc,
+			false,
+			false,
+			func(ctx context.Context, argsJSON string) (*schema.ToolResult, error) {
 				var args any = map[string]any{}
 				if strings.TrimSpace(argsJSON) != "" {
 					if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
-						return "Error: " + err.Error(), nil
+						return einotools.ToolResultFromText("Error: " + err.Error()), nil
 					}
 				}
 				resRaw, err := c.call(ctx, "tools/call", map[string]any{
@@ -225,53 +260,11 @@ func (c *StdioClient) Tools(ctx context.Context) ([]einotool.InvokableTool, erro
 					"arguments": args,
 				})
 				if err != nil {
-					return tooloutput.Capture(ctx, "Error: "+err.Error()), nil
+					return einotools.ToolResultFromText(tooloutput.Capture(ctx, "Error: "+err.Error())), nil
 				}
-				return tooloutput.Capture(ctx, flattenMCPCallResult(resRaw)), nil
+				return parseMCPToolResult(ctx, fullName, resRaw), nil
 			},
-		})
+		))
 	}
 	return out, nil
-}
-
-type einoMCPTool struct {
-	fullName string
-	desc     string
-	schema   map[string]any
-	invoke   func(ctx context.Context, argsJSON string) (string, error)
-}
-
-func (t *einoMCPTool) Info(_ context.Context) (*schema.ToolInfo, error) {
-	return einomodel.ToolInfoFromMap(t.fullName, t.desc, t.schema)
-}
-
-func (t *einoMCPTool) InvokableRun(ctx context.Context, argumentsInJSON string, _ ...einotool.Option) (string, error) {
-	return t.invoke(ctx, argumentsInJSON)
-}
-
-func flattenMCPCallResult(raw json.RawMessage) string {
-	var parsed struct {
-		IsError bool `json:"isError"`
-		Content []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		} `json:"content"`
-	}
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return string(raw)
-	}
-	var parts []string
-	for _, c := range parsed.Content {
-		if c.Text != "" {
-			parts = append(parts, c.Text)
-		}
-	}
-	out := strings.Join(parts, "\n")
-	if out == "" {
-		out = "(no output)"
-	}
-	if parsed.IsError && !strings.HasPrefix(out, "Error:") {
-		return "Error: " + out
-	}
-	return out
 }

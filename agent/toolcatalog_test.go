@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"testing"
 
-	einotools "github.com/Autumn-27/artex/internal/einoruntime/tools"
+	einotools "github.com/jaykwok/artex/internal/einoruntime/tools"
 	einotool "github.com/cloudwego/eino/components/tool"
 )
 

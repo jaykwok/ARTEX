@@ -1,5 +1,3 @@
-"use client";
-
 import * as React from "react";
 
 import { AtSignIcon, ChevronRightIcon, Loader2Icon, XIcon } from "lucide-react";

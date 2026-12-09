@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -56,13 +57,25 @@ func validatePassword(pw string) string {
 // key is generated and persisted.
 func loadOrCreateJWTKey(keyDir, dataDir string) ([]byte, error) {
 	path := filepath.Join(keyDir, jwtKeyFilename)
-	// one-time migration out of the old in-workspace location.
+	// Migrate legacy key out of the browsable workspace dir and verify removal
+	// on every startup so a prior transient delete failure never leaves a copy behind.
 	if legacy := filepath.Join(dataDir, jwtKeyFilename); legacy != path {
-		if _, err := os.Stat(path); os.IsNotExist(err) {
-			if data, rerr := os.ReadFile(legacy); rerr == nil {
-				if werr := os.WriteFile(path, data, 0o600); werr == nil {
-					_ = os.Remove(legacy)
-					log.Printf("[auth] JWT key 已从 %s 迁移到 %s（移出可浏览工作区）", legacy, path)
+		if _, legErr := os.Stat(legacy); legErr == nil {
+			if _, err := os.Stat(path); os.IsNotExist(err) {
+				if data, rerr := os.ReadFile(legacy); rerr == nil {
+					if werr := os.WriteFile(path, data, 0o600); werr != nil {
+						log.Printf("[auth] WARNING: 迁移 JWT key 到 %s 失败: %v", path, werr)
+					} else if rmErr := os.Remove(legacy); rmErr != nil {
+						log.Printf("[auth] WARNING: 已复制 JWT key 到 %s，但清理旧文件 %s 失败: %v（下次启动将继续清理）", path, legacy, rmErr)
+					} else {
+						log.Printf("[auth] JWT key 已从 %s 迁移到 %s（移出可浏览工作区）", legacy, path)
+					}
+				}
+			} else if err == nil {
+				if rmErr := os.Remove(legacy); rmErr != nil {
+					log.Printf("[auth] WARNING: 检测到残留旧 JWT key %s 且清理失败: %v", legacy, rmErr)
+				} else {
+					log.Printf("[auth] 已清理残留的旧 JWT key: %s", legacy)
 				}
 			}
 		}
@@ -105,8 +118,9 @@ func verifyJWT(tokenStr string, key []byte) bool {
 	return err == nil && t.Valid
 }
 
-// extractToken reads the JWT from Authorization: Bearer header,
-// artex_token cookie, or ?token= query param (for SSE connections).
+// extractToken reads the JWT from the Authorization: Bearer header or the
+// same-origin artex_token cookie. Query-string tokens are intentionally not
+// accepted so credentials never enter access logs or browser history.
 func extractToken(r *http.Request) string {
 	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
 		return strings.TrimPrefix(h, "Bearer ")
@@ -114,7 +128,83 @@ func extractToken(r *http.Request) string {
 	if c, err := r.Cookie("artex_token"); err == nil && c.Value != "" {
 		return c.Value
 	}
-	return r.URL.Query().Get("token")
+	return ""
+}
+
+// isTokenValid verifies tok against the current auth.password_hash in SQLite
+// (single PK lookup so an out-of-process `artex -reset-password` revokes old
+// JWTs immediately).
+func (s *Server) isTokenValid(tok string) (valid bool, dbErr error) {
+	if tok == "" || s == nil || s.m == nil || s.m.pg == nil {
+		return false, nil
+	}
+	hash, _, err := s.m.pg.GetSetting(authPassKey)
+	if err != nil {
+		return false, err
+	}
+	return hash != "" && verifyJWT(tok, s.sessionKey(hash)), nil
+}
+
+func (s *Server) authRevokeSignal() <-chan struct{} {
+	s.authRevokeMu.Lock()
+	defer s.authRevokeMu.Unlock()
+	if s.authRevokeCh == nil {
+		s.authRevokeCh = make(chan struct{})
+	}
+	return s.authRevokeCh
+}
+
+// notifyAuthRevoked closes the current revocation broadcast channel and installs
+// a fresh one, immediately cancelling every active SSE stream established before
+// the credential change.
+func (s *Server) notifyAuthRevoked() {
+	s.authRevokeMu.Lock()
+	if s.authRevokeCh != nil {
+		close(s.authRevokeCh)
+	}
+	s.authRevokeCh = make(chan struct{})
+	s.authRevokeMu.Unlock()
+}
+
+// streamAuthContext derives a per-SSE-connection context that cancels when:
+//  1. the HTTP client disconnects (r.Context()),
+//  2. credentials rotate in-process (notifyAuthRevoked), or
+//  3. the periodic DB check detects an out-of-process password reset.
+//
+// In unit tests where auth is unconfigured (jwtKey empty), it returns r.Context()
+// directly without spawning a watcher goroutine.
+func (s *Server) streamAuthContext(r *http.Request) (context.Context, func()) {
+	parent := r.Context()
+	if s == nil || len(s.jwtKey) == 0 {
+		return parent, func() {}
+	}
+	tok := extractToken(r)
+	revokeCh := s.authRevokeSignal()
+	ctx, cancel := context.WithCancel(parent)
+	interval := s.sseAuthCheckInterval
+	if interval <= 0 {
+		interval = 20 * time.Second
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-revokeCh:
+				cancel()
+				return
+			case <-ticker.C:
+				valid, err := s.isTokenValid(tok)
+				if err != nil || !valid {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	return ctx, cancel
 }
 
 // requireAuth wraps h with JWT validation.
@@ -131,12 +221,12 @@ func (s *Server) requireAuth(h http.Handler) http.Handler {
 			writeErr(w, 401, "未授权")
 			return
 		}
-		hash, _, err := s.m.pg.GetSetting(authPassKey)
+		valid, err := s.isTokenValid(tok)
 		if err != nil {
 			writeErr(w, 503, errDataSourceUnavailable)
 			return
 		}
-		if hash == "" || !verifyJWT(tok, s.sessionKey(hash)) {
+		if !valid {
 			writeErr(w, 401, "token 无效或已过期")
 			return
 		}
@@ -245,17 +335,8 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, msg)
 		return
 	}
-	hash, ok, err := pg.GetSetting(authPassKey)
-	if err != nil {
-		writeErr(w, 503, errDataSourceUnavailable)
-		return
-	}
-	if !ok || hash == "" {
-		writeErr(w, 403, "密码未初始化，请先设置密码")
-		return
-	}
-	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.OldPassword)); err != nil {
-		writeErr(w, 401, "当前密码错误")
+	if err := bcrypt.CompareHashAndPassword([]byte(sessionHash), []byte(req.OldPassword)); err != nil {
+		writeErr(w, 400, "当前密码错误")
 		return
 	}
 	newHash, err := bcrypt.GenerateFromPassword([]byte(req.NewPassword), bcrypt.DefaultCost)
@@ -263,10 +344,16 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "密码加密失败")
 		return
 	}
-	if err := pg.SetSetting(authPassKey, string(newHash)); err != nil {
+	updated, err := pg.CompareAndSetSetting(authPassKey, sessionHash, string(newHash))
+	if err != nil {
 		writeErr(w, 500, "保存失败: "+err.Error())
 		return
 	}
+	if !updated {
+		writeErr(w, 409, "密码已被其他操作更新，请重新登录后重试")
+		return
+	}
+	s.notifyAuthRevoked()
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 

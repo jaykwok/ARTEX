@@ -29,7 +29,7 @@ type anthropicContentBlock struct {
 	Name      string                 `json:"name,omitempty"`
 	Input     json.RawMessage        `json:"input,omitempty"`
 	ToolUseID string                 `json:"tool_use_id,omitempty"`
-	Content   string                 `json:"content,omitempty"`
+	Content   any                    `json:"content,omitempty"`
 	IsError   bool                   `json:"is_error,omitempty"`
 	Source    *anthropicImageSource  `json:"source,omitempty"`
 	CacheCtrl *anthropicCacheControl `json:"cache_control,omitempty"`
@@ -48,9 +48,10 @@ type anthropicMessage struct {
 }
 
 type anthropicTool struct {
-	Name        string         `json:"name"`
-	Description string         `json:"description,omitempty"`
-	InputSchema map[string]any `json:"input_schema"`
+	Name         string                 `json:"name"`
+	Description  string                 `json:"description,omitempty"`
+	InputSchema  map[string]any         `json:"input_schema"`
+	CacheControl *anthropicCacheControl `json:"cache_control,omitempty"`
 }
 
 type anthropicThinking struct {
@@ -133,6 +134,8 @@ func (m *ChatModel) buildAnthropicBody(input []*schema.Message, rc resolvedCall,
 				InputSchema: sm,
 			})
 		}
+		// Breakpoint #1: cache the tool definitions prefix (shared across turns).
+		req.Tools[len(req.Tools)-1].CacheControl = &anthropicCacheControl{Type: "ephemeral"}
 	}
 	if rc.toolChoice != nil {
 		switch *rc.toolChoice {
@@ -164,22 +167,19 @@ func buildAnthropicSystemBlocks(sysMsgs []*schema.Message, boundary int) []anthr
 		if text == "" {
 			continue
 		}
-		blk := anthropicSystemBlock{Type: "text", Text: text}
-		if sm.Extra != nil {
-			if cc, ok := sm.Extra[ExtraKeyCacheControl].(string); ok && cc != "" {
-				blk.CacheControl = &anthropicCacheControl{Type: cc}
-			}
-		}
-		blocks = append(blocks, blk)
+		blocks = append(blocks, anthropicSystemBlock{Type: "text", Text: text})
 	}
 	if len(blocks) == 0 {
 		return nil
 	}
-	if boundary > 0 {
-		idx := boundary - 1
-		if idx >= len(blocks) {
-			idx = len(blocks) - 1
-		}
+	// Cache the static system prompt even when there is no dynamic tail. Without
+	// this, agents with no deferred tools (boundary == 0) never send any
+	// cache_control breakpoint and Anthropic prompt caching is silently off.
+	idx := len(blocks) - 1
+	if boundary > 0 && boundary-1 < len(blocks) {
+		idx = boundary - 1
+	}
+	if blocks[idx].CacheControl == nil {
 		blocks[idx].CacheControl = &anthropicCacheControl{Type: "ephemeral"}
 	}
 	return blocks
@@ -208,43 +208,17 @@ func buildAnthropicMessages(msgs []*schema.Message, thinkingEnabled bool) []anth
 				appendBlocks("user", []anthropicContentBlock{{Type: "text", Text: text}})
 			}
 		case schema.User:
-			var blocks []anthropicContentBlock
-			if len(msg.UserInputMultiContent) > 0 {
-				for _, p := range msg.UserInputMultiContent {
-					switch p.Type {
-					case schema.ChatMessagePartTypeText:
-						if p.Text != "" {
-							blocks = append(blocks, anthropicContentBlock{Type: "text", Text: p.Text})
-						}
-					case schema.ChatMessagePartTypeImageURL:
-						if p.Image != nil {
-							if p.Image.Base64Data != nil && *p.Image.Base64Data != "" {
-								mt := p.Image.MIMEType
-								if mt == "" {
-									mt = "image/jpeg"
-								}
-								blocks = append(blocks, anthropicContentBlock{
-									Type:   "image",
-									Source: &anthropicImageSource{Type: "base64", MediaType: mt, Data: *p.Image.Base64Data},
-								})
-							} else if p.Image.URL != nil && *p.Image.URL != "" {
-								blocks = append(blocks, anthropicContentBlock{
-									Type:   "image",
-									Source: &anthropicImageSource{Type: "url", URL: *p.Image.URL},
-								})
-							}
-						}
-					}
-				}
-			} else if msg.Content != "" {
-				blocks = append(blocks, anthropicContentBlock{Type: "text", Text: msg.Content})
-			}
+			blocks := anthropicPartsFromMessage(msg)
 			appendBlocks("user", blocks)
 		case schema.Tool:
 			blk := anthropicContentBlock{
 				Type:      "tool_result",
 				ToolUseID: msg.ToolCallID,
-				Content:   messageText(msg),
+			}
+			if hasImageParts(msg) {
+				blk.Content = anthropicPartsFromMessage(msg)
+			} else {
+				blk.Content = messageText(msg)
 			}
 			if msg.Extra != nil {
 				if isErr, ok := msg.Extra["is_error"].(bool); ok {
@@ -254,7 +228,10 @@ func buildAnthropicMessages(msgs []*schema.Message, thinkingEnabled bool) []anth
 			appendBlocks("user", []anthropicContentBlock{blk})
 		case schema.Assistant:
 			var blocks []anthropicContentBlock
-			if thinkingEnabled && msg.ReasoningContent != "" {
+			// Anthropic rejects unsigned thinking blocks with HTTP 400 (e.g. after
+			// cross-provider failover from OpenAI/DeepSeek). Only replay thinking
+			// blocks that carry a valid Anthropic signature.
+			if thinkingEnabled && msg.ReasoningContent != "" && ThinkingSignature(msg) != "" {
 				blocks = append(blocks, anthropicContentBlock{
 					Type:      "thinking",
 					Thinking:  msg.ReasoningContent,
@@ -277,6 +254,27 @@ func buildAnthropicMessages(msgs []*schema.Message, thinkingEnabled bool) []anth
 				})
 			}
 			appendBlocks("assistant", blocks)
+		}
+	}
+	// Breakpoint #3: sliding conversation-tail breakpoint so multi-turn histories
+	// reuse the cached prefix instead of paying uncached O(N^2) input cost.
+	// Thinking blocks cannot carry cache_control, so scan backward for the last
+	// cacheable content block.
+	for i := len(out) - 1; i >= 0; i-- {
+		marked := false
+		for j := len(out[i].Content) - 1; j >= 0; j-- {
+			tp := out[i].Content[j].Type
+			if tp == "thinking" || tp == "redacted_thinking" {
+				continue
+			}
+			if out[i].Content[j].CacheCtrl == nil {
+				out[i].Content[j].CacheCtrl = &anthropicCacheControl{Type: "ephemeral"}
+			}
+			marked = true
+			break
+		}
+		if marked {
+			break
 		}
 	}
 	return out
@@ -361,16 +359,20 @@ func (m *ChatModel) generateAnthropic(ctx context.Context, input []*schema.Messa
 	if sigBuf.Len() > 0 {
 		SetThinkingSignature(msg, sigBuf.String())
 	}
+	// Anthropic's input_tokens EXCLUDES cache reads/writes. Eino's PromptTokens is
+	// the full prompt size, so fold both cache buckets back in (the UI derives its
+	// cache hit rate from cached/prompt).
+	promptTokens := parsed.Usage.InputTokens + parsed.Usage.CacheReadInputTokens + parsed.Usage.CacheCreationInputTokens
 	msg.ResponseMeta = &schema.ResponseMeta{
 		FinishReason: mapAnthropicStopReason(parsed.StopReason),
 		Usage: &schema.TokenUsage{
-			PromptTokens: parsed.Usage.InputTokens,
+			PromptTokens: promptTokens,
 			PromptTokenDetails: schema.PromptTokenDetails{
 				CachedTokens:     parsed.Usage.CacheReadInputTokens,
 				CacheWriteTokens: parsed.Usage.CacheCreationInputTokens,
 			},
 			CompletionTokens: parsed.Usage.OutputTokens,
-			TotalTokens:      parsed.Usage.InputTokens + parsed.Usage.OutputTokens,
+			TotalTokens:      promptTokens + parsed.Usage.OutputTokens,
 		},
 	}
 	return msg, nil
@@ -393,6 +395,7 @@ func (m *ChatModel) streamAnthropic(ctx context.Context, input []*schema.Message
 
 		var (
 			usage          schema.TokenUsage
+			inputBase      int // Anthropic input_tokens excluding cache reads/writes
 			blockToToolIdx = map[int]int{}
 			nextToolIdx    int
 		)
@@ -443,9 +446,10 @@ func (m *ChatModel) streamAnthropic(ctx context.Context, input []*schema.Message
 			case "message_start":
 				if frame.Message != nil {
 					u := frame.Message.Usage
-					usage.PromptTokens = u.InputTokens
+					inputBase = u.InputTokens
 					usage.PromptTokenDetails.CachedTokens = u.CacheReadInputTokens
 					usage.PromptTokenDetails.CacheWriteTokens = u.CacheCreationInputTokens
+					usage.PromptTokens = inputBase + u.CacheReadInputTokens + u.CacheCreationInputTokens
 					usage.CompletionTokens = u.OutputTokens
 					usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 					uCopy := usage
@@ -518,7 +522,7 @@ func (m *ChatModel) streamAnthropic(ctx context.Context, input []*schema.Message
 			case "message_delta":
 				if frame.Usage != nil {
 					if frame.Usage.InputTokens > 0 {
-						usage.PromptTokens = frame.Usage.InputTokens
+						inputBase = frame.Usage.InputTokens
 					}
 					if frame.Usage.CacheReadInputTokens > 0 {
 						usage.PromptTokenDetails.CachedTokens = frame.Usage.CacheReadInputTokens
@@ -529,6 +533,7 @@ func (m *ChatModel) streamAnthropic(ctx context.Context, input []*schema.Message
 					if frame.Usage.OutputTokens > 0 {
 						usage.CompletionTokens = frame.Usage.OutputTokens
 					}
+					usage.PromptTokens = inputBase + usage.PromptTokenDetails.CachedTokens + usage.PromptTokenDetails.CacheWriteTokens
 					usage.TotalTokens = usage.PromptTokens + usage.CompletionTokens
 				}
 				stopReason := ""
@@ -553,6 +558,49 @@ func (m *ChatModel) streamAnthropic(ctx context.Context, input []*schema.Message
 		}
 	}()
 	return sr, nil
+}
+
+func anthropicPartsFromMessage(msg *schema.Message) []anthropicContentBlock {
+	var blocks []anthropicContentBlock
+	if msg == nil {
+		return nil
+	}
+	if len(msg.UserInputMultiContent) > 0 {
+		if msg.Content != "" {
+			blocks = append(blocks, anthropicContentBlock{Type: "text", Text: msg.Content})
+		}
+		for _, p := range msg.UserInputMultiContent {
+			switch p.Type {
+			case schema.ChatMessagePartTypeText:
+				if p.Text != "" {
+					blocks = append(blocks, anthropicContentBlock{Type: "text", Text: p.Text})
+				}
+			case schema.ChatMessagePartTypeImageURL:
+				if p.Image != nil {
+					if p.Image.Base64Data != nil && *p.Image.Base64Data != "" {
+						mt := p.Image.MIMEType
+						if mt == "" {
+							mt = "image/jpeg"
+						}
+						blocks = append(blocks, anthropicContentBlock{
+							Type:   "image",
+							Source: &anthropicImageSource{Type: "base64", MediaType: mt, Data: *p.Image.Base64Data},
+						})
+					} else if p.Image.URL != nil && *p.Image.URL != "" {
+						blocks = append(blocks, anthropicContentBlock{
+							Type:   "image",
+							Source: &anthropicImageSource{Type: "url", URL: *p.Image.URL},
+						})
+					}
+				}
+			}
+		}
+		return blocks
+	}
+	if msg.Content != "" {
+		blocks = append(blocks, anthropicContentBlock{Type: "text", Text: msg.Content})
+	}
+	return blocks
 }
 
 func mapAnthropicStopReason(sr string) string {

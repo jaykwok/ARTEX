@@ -9,11 +9,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/config"
-	"github.com/Autumn-27/artex/db"
-	einotools "github.com/Autumn-27/artex/internal/einoruntime/tools"
-	"github.com/Autumn-27/artex/internal/recipes"
+	"github.com/jaykwok/artex/agent"
+	"github.com/jaykwok/artex/config"
+	"github.com/jaykwok/artex/db"
+	einotools "github.com/jaykwok/artex/internal/einoruntime/tools"
+	"github.com/jaykwok/artex/internal/recipes"
 	einotool "github.com/cloudwego/eino/components/tool"
 )
 
@@ -47,7 +47,7 @@ func (s *Server) hostTools() ([]einotool.BaseTool, map[string][]string) {
 	tools := append(s.m.HostTools(), s.orchestrationTools()...)
 	tools = append(tools, s.findingRetestTools()...)
 	tools = append(tools, s.platformTools()...) // 平台操作工具(建改 skill/工具/MCP，给 Auto 用)
-	custom, err := s.customTools()
+	custom, customRows, err := s.customTools()
 	if err != nil {
 		log.Printf("[custom-tool] 加载失败: %v", err)
 	}
@@ -67,10 +67,9 @@ func (s *Server) hostTools() ([]einotool.BaseTool, map[string][]string) {
 		deferred[einotools.ToolName(tool)] = agents
 	}
 	if s.visionProfileID() > 0 {
-		tools = append(tools, &visionScopedTool{s.visionTool()})
+		tools = append(tools, &visionScopedTool{ToolDecorator: einotools.ToolDecorator{Inner: s.visionTool()}})
 	}
-	rows, _ := s.m.pg.ListCustomTools()
-	for _, t := range rows {
+	for _, t := range customRows {
 		if t.Deferred && t.Enabled {
 			deferred[t.Key] = t.Agents
 		}
@@ -307,7 +306,7 @@ func (s *Server) toolSpawnTask() einotool.BaseTool {
 				pin = &id
 			} else if a.ParentRef != "" {
 				if pt, ok := s.m.Task(a.ParentRef); ok {
-					pin = pt.LLMProfileID
+					pin = pt.llmStateSnapshot().ProfileID
 				}
 			}
 			var llmIDs []int64
@@ -499,10 +498,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedWorkerReadbackRebind()  // 修复旧迁移误删：把 search_all_worker_traces/get_worker_trace/node_detail 补绑回 worker(一次性)
 	s.seedAutoReportFindingBinding()
 	s.unbindGoalMetDefault()
-	s.reseedGoalsPrompt()             // goals 提示词加入「抽操作约束」步 → 旧库追加一版新默认(一次性)
-	s.reseedMainAgentPrompt()         // mainagent 提示词加入「目标达成后 add_intent 反问是否建目标」(一次性)
-	s.reseedPlannerPrompt()           // planner 提示词:重写「0 意图」正当理由 + 加量化验收核对(一次性)
-	s.reseedWorkerPrompt()            // worker 提示词:加否定结论证据门槛(一次性)
+	s.reseedBuiltinPrompts()          // 一次性把旧库内置 agent 提示词刷成当前代码默认
 	s.seedReporterAgent()             // 预置「报告撰写」agent + 工具绑定 + finding 触发器(一次性)
 	s.upgradeReporterTriggerMessage() // 老库补迁移:让 reporter 回传 evidence_version(一次性)
 	s.seedFindingTrafficTools()       // 增加可选证据参数及只读证据工具，保留用户配置
@@ -568,125 +564,71 @@ func (s *Server) unbindGoalMetDefault() {
 	_ = s.m.pg.SetSetting(flag, "true")
 }
 
-// reseedGoalsPrompt 把 goals 目标拆解器的提示词刷成【当前代码默认】——因为默认正文新增了
-// 「先抽操作约束(set_constraints)再拆目标」这一步,而 SeedPromptIfEmpty 首插入only,旧库
-// 已有的 version 1 收不到这步。这里用版本管理【追加一个新版本】并切过去(ResetPromptToDefault),
-// 旧的版本仍保留在历史里,用户若自定义过可从版本记录找回。settings flag 守卫 → 只做一次;
-// 以后默认再变就 bump 这个 flag。全新库无需处理(SeedPromptIfEmpty 已 seed 最新默认)。
-func (s *Server) reseedGoalsPrompt() {
-	const flag = "goals_prompt_constraint_step_v1"
-	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
-		return
+// reseedBuiltinPrompts propagates code default prompt updates into existing DBs
+// ONCE per version flag via ResetPromptToDefault (appending a new version so user
+// edits stay in version history). Fresh DBs already match the code default and
+// simply mark the flag done; transient DB failures leave the flag unset so startup
+// can retry cleanly.
+func (s *Server) reseedBuiltinPrompts() {
+	seeds := agent.BuiltinPromptSeeds()
+	migrations := []struct {
+		key  string
+		flag string
+		note string
+	}{
+		{"goals", "goals_prompt_constraint_step_v1", "加入抽操作约束步"},
+		{"mainagent", "mainagent_prompt_goalless_intent_v1", "加入目标达成后反问建目标"},
+		{"planner", "planner_prompt_compact_realistic_v2", "精简重构+克制降级去重+深度优先+否定复核上界"},
+		{"worker", "worker_prompt_compact_v4", "查上下文段收敛为 list_assets/list_findings"},
 	}
-	defer func() { _ = s.m.pg.SetSetting(flag, "true") }() // 无论成功与否只尝试一次
-	a, err := s.m.pg.GetAgentByKey("goals")
-	if err != nil || a == nil {
-		return // 全新库尚未建 agent 行时,seedPrompts 会直接 seed 最新默认,无需此迁移
+	for _, m := range migrations {
+		s.reseedPromptOnce(m.key, m.flag, seeds[m.key], m.note)
 	}
-	tmpl := agent.BuiltinPromptSeeds()["goals"]
-	if tmpl == "" {
-		return
-	}
-	// 全新库 seedPrompts 已 seed 最新默认 → 当前版本已等于代码默认,不必再追加重复版本。
-	if cur, err := s.m.pg.CurrentPrompt(a.ID); err == nil && cur == tmpl {
-		return
-	}
-	if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
-		log.Printf("[prompts] goals 提示词重刷为新默认失败: %v", err)
-		return
-	}
-	log.Printf("[prompts] goals 提示词已追加新默认版本(加入抽操作约束步,一次性)")
 }
 
-// reseedMainAgentPrompt 把 mainagent 提示词刷成【当前代码默认】——默认正文新增了「目标全部
-// 达成后 add_intent 直投意图时,反问人是否登记为正式目标」这段引导,而 SeedPromptIfEmpty 首插入
-// only,旧库已有版本收不到。用版本管理【追加一个新版本】并切过去(ResetPromptToDefault),旧版本仍
-// 保留在历史里,用户若自定义过可从版本记录找回。settings flag 守卫 → 只做一次。全新库无需处理
-// (SeedPromptIfEmpty 已 seed 最新默认)。与 reseedGoalsPrompt 完全同构。
-func (s *Server) reseedMainAgentPrompt() {
-	const flag = "mainagent_prompt_goalless_intent_v1"
-	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
-		return
-	}
-	defer func() { _ = s.m.pg.SetSetting(flag, "true") }() // 无论成功与否只尝试一次
-	a, err := s.m.pg.GetAgentByKey("mainagent")
-	if err != nil || a == nil {
-		return // 全新库尚未建 agent 行时,seedPrompts 会直接 seed 最新默认,无需此迁移
-	}
-	tmpl := agent.BuiltinPromptSeeds()["mainagent"]
+func (s *Server) reseedPromptOnce(agentKey, flag, tmpl, note string) {
 	if tmpl == "" {
 		return
 	}
-	// 全新库 seedPrompts 已 seed 最新默认 → 当前版本已等于代码默认,不必再追加重复版本。
-	if cur, err := s.m.pg.CurrentPrompt(a.ID); err == nil && cur == tmpl {
+	v, _, err := s.m.pg.GetSetting(flag)
+	if err != nil {
+		log.Printf("[prompts] 读取迁移标记 %s 失败，跳过本次迁移: %v", flag, err)
+		return
+	}
+	if v == "true" {
+		return
+	}
+	a, err := s.m.pg.GetAgentByKey(agentKey)
+	if err != nil {
+		log.Printf("[prompts] 读取 agent %s 失败: %v", agentKey, err)
+		return
+	}
+	if a == nil {
+		// 全新库尚未建 agent 行时，seedPrompts 已直接 seed 最新默认。
+		if err := s.m.pg.SetSetting(flag, "true"); err != nil {
+			log.Printf("[prompts] 写入迁移标记 %s 失败: %v", flag, err)
+		}
+		return
+	}
+	cur, err := s.m.pg.CurrentPrompt(a.ID)
+	if err != nil {
+		log.Printf("[prompts] 读取 %s 当前提示词失败，跳过本次迁移: %v", agentKey, err)
+		return
+	}
+	if cur == tmpl {
+		if err := s.m.pg.SetSetting(flag, "true"); err != nil {
+			log.Printf("[prompts] 写入迁移标记 %s 失败: %v", flag, err)
+		}
 		return
 	}
 	if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
-		log.Printf("[prompts] mainagent 提示词重刷为新默认失败: %v", err)
+		log.Printf("[prompts] %s 提示词重刷为新默认失败: %v", agentKey, err)
 		return
 	}
-	log.Printf("[prompts] mainagent 提示词已追加新默认版本(加入目标达成后反问建目标,一次性)")
-}
-
-// reseedPlannerPrompt 把 planner 提示词刷成【当前代码默认】——默认正文做了精简重构,并把「克制」降级为
-// 仅去重、新增「深度优先于覆盖度」「硬底线:目标未达成且无在跑意图必须产出」、给否定结论复核加上界。
-// 每次默认有实质变更就 bump 下面的 flag(当前 v2)让存量旧库再刷一次。SeedPromptIfEmpty 首插入only,旧库已有版本收不到,故用版本管理
-// 【追加一个新版本】并切过去(ResetPromptToDefault),旧版本仍保留在历史里,用户若自定义过可从版本记录
-// 找回。settings flag 守卫 → 只做一次。全新库无需处理(SeedPromptIfEmpty 已 seed 最新默认)。与
-// reseedGoalsPrompt 完全同构。
-func (s *Server) reseedPlannerPrompt() {
-	const flag = "planner_prompt_compact_realistic_v2"
-	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
-		return
+	if err := s.m.pg.SetSetting(flag, "true"); err != nil {
+		log.Printf("[prompts] 写入迁移标记 %s 失败: %v", flag, err)
 	}
-	defer func() { _ = s.m.pg.SetSetting(flag, "true") }() // 无论成功与否只尝试一次
-	a, err := s.m.pg.GetAgentByKey("planner")
-	if err != nil || a == nil {
-		return // 全新库尚未建 agent 行时,seedPrompts 会直接 seed 最新默认,无需此迁移
-	}
-	tmpl := agent.BuiltinPromptSeeds()["planner"]
-	if tmpl == "" {
-		return
-	}
-	// 全新库 seedPrompts 已 seed 最新默认 → 当前版本已等于代码默认,不必再追加重复版本。
-	if cur, err := s.m.pg.CurrentPrompt(a.ID); err == nil && cur == tmpl {
-		return
-	}
-	if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
-		log.Printf("[prompts] planner 提示词重刷为新默认失败: %v", err)
-		return
-	}
-	log.Printf("[prompts] planner 提示词已追加新默认版本(精简重构+克制降级去重+深度优先+否定复核上界,一次性)")
-}
-
-// reseedWorkerPrompt 把 worker 提示词刷成【当前代码默认】——默认正文 record_fact 段删掉了「否定类结论
-// 写观察+试探性读法」整句、并把 confidence(observed/inferred)与「是否穷尽本意图手段」解耦(这些易误导规划者),
-// 同时把 facts 数组分条收紧为「彼此完全独立、无法归并」的极少数例外。bump flag 至 v3 让存量旧库再刷一次。
-// SeedPromptIfEmpty 首插入only,旧库已有版本收不到,故用版本管理【追加一个新版本】并切过去,旧版本仍保留在历史里可找回。
-// settings flag 守卫 → 只做一次。全新库无需处理。与 reseedGoalsPrompt 完全同构。
-func (s *Server) reseedWorkerPrompt() {
-	const flag = "worker_prompt_compact_v4"
-	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
-		return
-	}
-	defer func() { _ = s.m.pg.SetSetting(flag, "true") }() // 无论成功与否只尝试一次
-	a, err := s.m.pg.GetAgentByKey("worker")
-	if err != nil || a == nil {
-		return // 全新库尚未建 agent 行时,seedPrompts 会直接 seed 最新默认,无需此迁移
-	}
-	tmpl := agent.BuiltinPromptSeeds()["worker"]
-	if tmpl == "" {
-		return
-	}
-	// 全新库 seedPrompts 已 seed 最新默认 → 当前版本已等于代码默认,不必再追加重复版本。
-	if cur, err := s.m.pg.CurrentPrompt(a.ID); err == nil && cur == tmpl {
-		return
-	}
-	if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
-		log.Printf("[prompts] worker 提示词重刷为新默认失败: %v", err)
-		return
-	}
-	log.Printf("[prompts] worker 提示词已追加新默认版本(查上下文段收敛为 list_assets/list_findings,去掉 list_facts/node_detail/asset_neighbors,一次性)")
+	log.Printf("[prompts] %s 提示词已追加新默认版本(%s,一次性)", agentKey, note)
 }
 
 // reporterToolCallMessage 必须无条件要求先读一次 get_finding_traffic 再写报告。
@@ -714,7 +656,6 @@ func (s *Server) upgradeReporterTriggerMessage() {
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
-	defer func() { _ = s.m.pg.SetSetting(flag, "true") }() // 只尝试一次
 	triggers, err := s.m.pg.ListTriggersFor("reporter")
 	if err != nil {
 		log.Printf("[reporter] 读取触发器失败: %v", err)
@@ -731,6 +672,7 @@ func (s *Server) upgradeReporterTriggerMessage() {
 		}
 		log.Printf("[reporter] 触发消息已升级为读取并回传 evidence_version")
 	}
+	_ = s.m.pg.SetSetting(flag, "true")
 }
 
 // seedReporterAgent 预置一个「报告撰写」自定义 agent(builtin=false，可在 UI 编辑/删除)：
@@ -742,9 +684,12 @@ func (s *Server) seedReporterAgent() {
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
-	defer func() { _ = s.m.pg.SetSetting(flag, "true") }() // 无论成功与否只尝试一次
 
-	if exist, _ := s.m.pg.GetAgentByKey("reporter"); exist != nil {
+	if exist, err := s.m.pg.GetAgentByKey("reporter"); err != nil {
+		log.Printf("[reporter] 检查 agent 失败: %v", err)
+		return
+	} else if exist != nil {
+		_ = s.m.pg.SetSetting(flag, "true")
 		return // key 已被占用(用户手建过)——不覆盖
 	}
 	a, err := s.m.pg.CreateAgent("reporter", "报告撰写",
@@ -781,6 +726,7 @@ func (s *Server) seedReporterAgent() {
 	}); err != nil {
 		log.Printf("[reporter] 创建触发器失败: %v", err)
 	}
+	_ = s.m.pg.SetSetting(flag, "true")
 	log.Printf("[reporter] 已预置「报告撰写」agent + finding 触发器")
 }
 

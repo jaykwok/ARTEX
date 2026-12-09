@@ -5,13 +5,13 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/guard"
-	"github.com/Autumn-27/artex/intercept"
-	"github.com/Autumn-27/artex/internal/einoruntime/checkpoint"
-	"github.com/Autumn-27/artex/internal/einoruntime/middleware"
-	"github.com/Autumn-27/artex/internal/einoruntime/runner"
-	einotools "github.com/Autumn-27/artex/internal/einoruntime/tools"
+	"github.com/jaykwok/artex/db"
+	"github.com/jaykwok/artex/guard"
+	"github.com/jaykwok/artex/intercept"
+	"github.com/jaykwok/artex/internal/einoruntime/checkpoint"
+	"github.com/jaykwok/artex/internal/einoruntime/middleware"
+	"github.com/jaykwok/artex/internal/einoruntime/runner"
+	einotools "github.com/jaykwok/artex/internal/einoruntime/tools"
 	"github.com/cloudwego/eino/adk"
 	einotool "github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
@@ -143,7 +143,7 @@ func TestCaptureApprovalLifecycle(t *testing.T) {
 				}
 				opts.ResumeParams = &adk.ResumeParams{
 					Targets: map[string]any{
-						rec.InterruptID: checkpoint.GuardResumeDecision{Approved: approved},
+						rec.InterruptID: checkpoint.GuardResumeDecision{PendingID: rec.Info.PendingID, Approved: approved},
 					},
 				}
 				_, reason, err = captureRun(ctx, opts, "", nil)

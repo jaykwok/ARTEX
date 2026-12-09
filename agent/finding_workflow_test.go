@@ -10,24 +10,24 @@ import (
 )
 
 func TestFindingWorkflowSharedAssemblyAndSwitch(t *testing.T) {
-	oldPolicy, oldResolve, oldAugment := FindingTrafficBindingEnabled, ToolResolve, ToolAugment
-	t.Cleanup(func() { FindingTrafficBindingEnabled, ToolResolve, ToolAugment = oldPolicy, oldResolve, oldAugment })
-	ToolAugment = nil
 	on := false
-	FindingTrafficBindingEnabled = func() bool { return on }
 	ts := NewToolSet(nil, "fixture")
-	ToolResolve = func(_ context.Context, _ string, base []einotool.BaseTool) []einotool.BaseTool {
-		out := make([]einotool.BaseTool, len(base))
-		for i, tool := range base {
-			_, _, sc := ToolMeta(tool)
-			out[i] = DecorateTool(tool, "CUSTOM DESCRIPTION", sc)
-		}
-		return out
+	hooks := &RuntimeHooks{
+		FindingTrafficBinding: func() bool { return on },
+		ToolResolve: func(_ context.Context, _ string, base []einotool.BaseTool) []einotool.BaseTool {
+			out := make([]einotool.BaseTool, len(base))
+			for i, tool := range base {
+				_, _, sc := ToolMeta(tool)
+				out[i] = DecorateTool(tool, "CUSTOM DESCRIPTION", sc)
+			}
+			return out
+		},
 	}
+	ctx := WithRuntimeHooks(t.Context(), hooks)
 	for _, role := range []string{"worker", "planner", "mainagent", "auto", "pentest", "custom-agent"} {
 		for _, enabled := range []bool{false, true, false} {
 			on = enabled
-			out, def, cleanup := AugmentTools(t.Context(), role, []einotool.BaseTool{ts.addFinding(), ts.addHint()})
+			out, def, cleanup := AugmentTools(ctx, role, []einotool.BaseTool{ts.addFinding(), ts.addHint()})
 			cleanup()
 			system, _ := deferredSystem("USER CUSTOM PROMPT", def)
 			if !strings.HasPrefix(system[0], "USER CUSTOM PROMPT") {
@@ -61,8 +61,8 @@ func TestFindingWorkflowSharedAssemblyAndSwitch(t *testing.T) {
 		}
 	}
 	on = true
-	ToolResolve = func(context.Context, string, []einotool.BaseTool) []einotool.BaseTool { return nil }
-	out, def, cleanup := AugmentTools(t.Context(), "planner", []einotool.BaseTool{ts.addFinding()})
+	hooks.ToolResolve = func(context.Context, string, []einotool.BaseTool) []einotool.BaseTool { return nil }
+	out, def, cleanup := AugmentTools(ctx, "planner", []einotool.BaseTool{ts.addFinding()})
 	defer cleanup()
 	if len(out) != 0 || def.FindingGuidance != "" {
 		t.Fatal("reintroduced disabled tool or its guidance")

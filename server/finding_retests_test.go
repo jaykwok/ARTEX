@@ -13,10 +13,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/intercept"
-	einotools "github.com/Autumn-27/artex/internal/einoruntime/tools"
+	"github.com/jaykwok/artex/agent"
+	"github.com/jaykwok/artex/db"
+	"github.com/jaykwok/artex/guard"
+	"github.com/jaykwok/artex/intercept"
+	"github.com/jaykwok/artex/internal/einoruntime/checkpoint"
+	einotools "github.com/jaykwok/artex/internal/einoruntime/tools"
 	"github.com/cloudwego/eino/components/model"
 	einotool "github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
@@ -57,16 +59,17 @@ func newRetestServer(t *testing.T) (*Server, int64) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	oldAugment, oldResolve, oldPrompt := agent.ToolAugment, agent.ToolResolve, agent.PromptOverride
-	agent.ToolAugment = func(context.Context, string) ([]einotool.BaseTool, agent.DeferredInfo, func()) {
-		return s.findingRetestTools(), agent.DeferredInfo{}, func() {}
+	s.agentHooks = &agent.RuntimeHooks{
+		ToolAugment: func(context.Context, string) ([]einotool.BaseTool, agent.DeferredInfo, func()) {
+			return s.findingRetestTools(), agent.DeferredInfo{}, func() {}
+		},
+		AgentPolicy: func(string) agent.AgentPolicy {
+			return agent.AgentPolicy{Prompt: agent.RetesterDefaultPrompt}
+		},
 	}
-	agent.ToolResolve = nil
-	agent.PromptOverride = func(string) (string, bool) { return agent.RetesterDefaultPrompt, true }
 	t.Cleanup(func() {
 		cancel()
 		waitRetestIdle(t, s)
-		agent.ToolAugment, agent.ToolResolve, agent.PromptOverride = oldAugment, oldResolve, oldPrompt
 		_, _ = pg.Exec(`DELETE FROM conversations WHERE id IN (SELECT conversation_id FROM finding_retests WHERE finding_id=$1)`, fid)
 		_, _ = pg.DeleteFinding(fid)
 		pg.Close()
@@ -75,7 +78,8 @@ func newRetestServer(t *testing.T) (*Server, int64) {
 }
 
 func setRetestProvider(s *Server, p retestProvider) {
-	s.chatAgent = agent.NewChatAgent(p, "test", s.m.dir, nil, 10000)
+	s.chatAgent = agent.NewChatAgent(p, s.m.dir, nil, 10000)
+	s.chatAgent.SetHooks(s.agentHooks)
 	s.chatAgent.SetNonStreaming(func() bool { return true })
 }
 
@@ -341,4 +345,159 @@ func TestRetestValidationSeedingAndScope(t *testing.T) {
 		t.Fatal("seed overwrote prompt", prompt, err)
 	}
 	_, _ = s.m.pg.SavePrompt(a.ID, agent.RetesterDefaultPrompt, "restore", "test")
+}
+
+func TestRetestApprovalResumeSealsRunningRetest(t *testing.T) {
+	s, fid := newRetestServer(t)
+	ic := intercept.New(s.m.pg)
+	oldTools, _ := ic.GetEnabledTools()
+	if err := ic.SetEnabledTools([]string{"record_finding_retest_result"}); err != nil {
+		t.Fatal(err)
+	}
+	rule, err := s.m.pg.CreateInterceptRule("retest-ask-fixture", "tool_name", "string", "record_finding_retest_result", "ask", "confirm retest verdict", 1, true, false, 0, "deny")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = s.m.pg.Exec(`DELETE FROM intercept_rules WHERE id=$1`, rule.ID)
+		_ = ic.SetEnabledTools(oldTools)
+	})
+
+	var calls atomic.Int32
+	p := retestProvider{complete: func(context.Context, []*schema.Message) (*schema.Message, error) {
+		if calls.Add(1) == 1 {
+			return &schema.Message{
+				Role: schema.Assistant,
+				ToolCalls: []schema.ToolCall{{
+					ID:       "retest-approve-call",
+					Function: schema.FunctionCall{Name: "record_finding_retest_result", Arguments: `{"verdict":"fixed","summary":"审批后确认修复","evidence":"复测对照组有效"}`},
+				}},
+			}, nil
+		}
+		return schema.AssistantMessage("复测审批后完成", nil), nil
+	}}
+	s.chatAgent = agent.NewChatAgent(p, s.m.dir, checkpoint.NewSessionStore(s.m.pg), 10000)
+	s.chatAgent.SetHooks(s.agentHooks)
+	s.chatAgent.SetNonStreaming(func() bool { return true })
+	s.chatAgent.SetCheckPointStore(checkpoint.NewSQLiteCheckPointStore(s.m.pg))
+	s.chatAgent.SetGuard(guard.NewWithInterceptor(ic))
+
+	w := retestRequest(s.startFindingRetest, http.MethodPost, fid, `{}`)
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("startFindingRetest: %d %s", w.Code, w.Body)
+	}
+	waitRetestIdle(t, s)
+
+	// The retest must remain active ("running") while parked on approval.
+	rows, err := s.m.pg.ListFindingRetests(fid)
+	if err != nil || len(rows) != 1 || rows[0].Status != "running" {
+		t.Fatalf("expected running parked retest, got %+v err=%v", rows, err)
+	}
+	convID := rows[0].ConversationID
+	var pendingID int64
+	if err := s.m.pg.QueryRow(`SELECT id FROM intercept_pending WHERE conversation_id=$1 AND status='pending'`, convID).Scan(&pendingID); err != nil {
+		t.Fatalf("expected pending approval for conv %d: %v", convID, err)
+	}
+	meta, err := s.m.pg.GetInterceptCheckpointMeta(pendingID)
+	if err != nil || meta == nil || meta.CheckpointID == "" {
+		t.Fatalf("checkpoint meta=%+v err=%v", meta, err)
+	}
+	claimed, err := s.m.pg.ClaimInterceptDecision(pendingID, "allowed")
+	if err != nil || !claimed {
+		t.Fatalf("claim=%v err=%v", claimed, err)
+	}
+
+	s.resumeInterceptCheckpoint(meta, true, "", "approved")
+	waitRetestIdle(t, s)
+
+	rows, err = s.m.pg.ListFindingRetests(fid)
+	if err != nil || len(rows) != 1 || rows[0].Status != "completed" {
+		t.Fatalf("expected completed retest after approval resume, got %+v err=%v", rows, err)
+	}
+	f, err := s.m.pg.GetFinding(fid)
+	if err != nil || f.Status != db.FindingFixed {
+		t.Fatalf("expected finding fixed after approval resume, got %+v err=%v", f, err)
+	}
+}
+
+func TestStopConversationAndTaskChatRevokeParkedApprovals(t *testing.T) {
+	s, fid := newRetestServer(t)
+	ctx := context.Background()
+
+	// 1. Parked finding retest conversation (no goroutine in chatCancel).
+	rt, conv, _, err := s.m.pg.CreateFindingRetest(ctx, fid, "parked stop test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.m.pg.StartFindingRetest(ctx, rt.ID); err != nil {
+		t.Fatal(err)
+	}
+	convRef := s.convBusyKey(conv.ID)
+	convCP := "chat:" + convRef
+	if err := s.m.pg.SaveEinoCheckpoint(ctx, convCP, db.EinoOwner{ConversationID: conv.ID}, "chat", conv.AgentKey+":"+convRef, []byte("ckpt")); err != nil {
+		t.Fatal(err)
+	}
+	convPID, err := s.m.pg.CreateInterceptPending(0, conv.ID, "", conv.AgentKey, "Bash", []byte(`{}`), "ask")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.m.pg.AttachInterceptCheckpoint(convPID, convCP, "intr-stop-conv", "chat", convRef, "deny", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	w := retestRequest(s.pgStopConversation, http.MethodPost, conv.ID, "")
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"stopping"`) {
+		t.Fatalf("stop parked conv: %d %s", w.Code, w.Body)
+	}
+	if m, _ := s.m.pg.GetInterceptCheckpointMeta(convPID); m == nil || m.Status != "denied" {
+		t.Fatalf("conv pending not denied: %+v", m)
+	}
+	if _, ok, _ := s.m.pg.LoadEinoCheckpoint(ctx, convCP); ok {
+		t.Fatal("conv checkpoint survived stop")
+	}
+	if got, _ := s.m.pg.FindingRetestForConversation(ctx, conv.ID); got == nil || got.Status != "stopped" {
+		t.Fatalf("parked retest not sealed as stopped: %+v", got)
+	}
+	w = retestRequest(s.pgStopConversation, http.MethodPost, conv.ID, "")
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"idle"`) {
+		t.Fatalf("second stop should be idle: %d %s", w.Code, w.Body)
+	}
+
+	// 2. Parked task mainagent turn (no goroutine in chatCancel).
+	taskRow, err := s.m.pg.CreateTask("stop-main-parked", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskIDStr := strconv.FormatInt(taskRow.ID, 10)
+	t.Cleanup(func() {
+		_, _ = s.m.pg.Exec(`DELETE FROM tasks WHERE id=$1`, taskRow.ID)
+	})
+	s.m.tasks[taskIDStr] = &Task{ID: taskIDStr}
+	mainRef := "exp" + strconv.FormatInt(taskRow.ExplorationID, 10) + "-main"
+	mainCP := "main:" + mainRef
+	if err := s.m.pg.SaveEinoCheckpoint(ctx, mainCP, db.EinoOwner{TaskID: taskRow.ID, ExplorationID: taskRow.ExplorationID}, "mainagent", mainRef, []byte("mckpt")); err != nil {
+		t.Fatal(err)
+	}
+	mainPID, err := s.m.pg.CreateInterceptPending(0, 0, taskIDStr, "mainagent", "Bash", []byte(`{}`), "ask")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.m.pg.AttachInterceptCheckpoint(mainPID, mainCP, "intr-stop-main", "mainagent", mainRef, "deny", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	w = retestRequest(s.stopChat, http.MethodPost, taskRow.ID, "")
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"stopping"`) {
+		t.Fatalf("stop parked task chat: %d %s", w.Code, w.Body)
+	}
+	if m, _ := s.m.pg.GetInterceptCheckpointMeta(mainPID); m == nil || m.Status != "denied" {
+		t.Fatalf("mainagent pending not denied: %+v", m)
+	}
+	if _, ok, _ := s.m.pg.LoadEinoCheckpoint(ctx, mainCP); ok {
+		t.Fatal("mainagent checkpoint survived stopChat")
+	}
+	w = retestRequest(s.stopChat, http.MethodPost, taskRow.ID, "")
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"idle"`) {
+		t.Fatalf("second stopChat should be idle: %d %s", w.Code, w.Body)
+	}
 }

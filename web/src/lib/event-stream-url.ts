@@ -1,9 +1,7 @@
-// Same-origin EventSource requests already include the ARTEX session cookie.
-export function eventStreamURL(base: string, path: string, pageOrigin: string, token: string | null): string {
-  const url = base.replace(/\/$/, "") + path;
-  if (!base || !token || !pageOrigin) return url;
-  const target = new URL(url, pageOrigin);
-  if (target.origin === pageOrigin) return url;
-  target.searchParams.set("token", token);
-  return target.href;
+// All EventSource streams run on the same origin and authenticate via the
+// artex_token session cookie, so JWTs never appear in URLs or access logs.
+export function eventStreamURL(path: string): string {
+  const url = new URL(path, "http://same-origin.local");
+  url.searchParams.delete("token");
+  return `${url.pathname}${url.search}`;
 }

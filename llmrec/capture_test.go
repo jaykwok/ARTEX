@@ -66,8 +66,7 @@ func TestCaptureSingleAttemptKeepsBytesVerbatim(t *testing.T) {
 	}
 }
 
-// norma's doStream discards the bodies of retried attempts (retry.go closes them
-// unread), so the capture is the only place a 429 body survives.
+// Preserve the first error response when the retry ultimately succeeds.
 func TestCaptureRetriedAttemptsAreAllKept(t *testing.T) {
 	_, c := NewCapture(context.Background())
 

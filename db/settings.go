@@ -43,6 +43,23 @@ ON CONFLICT (key) DO NOTHING`, key, value)
 	return n > 0, nil
 }
 
+// CompareAndSetSetting atomically updates key to newValue only when its current
+// value still equals expectedValue. Returns updated=false if another writer
+// (e.g. an offline password reset) already replaced the value.
+func (d *DB) CompareAndSetSetting(key, expectedValue, newValue string) (updated bool, err error) {
+	res, err := d.Exec(`
+UPDATE settings SET value = $1, updated_at = now()
+WHERE key = $2 AND value = $3`, newValue, key, expectedValue)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
+}
+
 // GetBool returns the boolean setting, or def when unset/unparseable.
 func (d *DB) GetBool(key string, def bool) bool {
 	v, ok, err := d.GetSetting(key)

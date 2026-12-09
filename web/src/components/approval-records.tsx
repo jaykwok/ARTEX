@@ -1,6 +1,5 @@
-"use client";
-
 import * as React from "react";
+import { useNavigate } from "react-router-dom";
 
 import {
   BotIcon,
@@ -25,6 +24,7 @@ import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { useVisibleInterval } from "@/hooks/use-visible-interval";
 import { api } from "@/lib/api";
 import type {
   InterceptApprovalFilter,
@@ -34,7 +34,7 @@ import type {
   InterceptPending,
   InterceptReviewInput,
 } from "@/lib/types";
-import { cn } from "@/lib/utils";
+import { cn, copyText } from "@/lib/utils";
 
 function fmtTime(value?: string) {
   if (!value) return "—";
@@ -62,6 +62,7 @@ function originLabel(row: InterceptApprovalRow) {
 function ApprovalOrigin({ row, detail = false }: { row: InterceptApprovalRow; detail?: boolean }) {
   const [locating, setLocating] = React.useState(false);
   const label = detail && row.task_id ? `任务 ${row.task_id}` : originLabel(row);
+  const navigate = useNavigate();
   const query = new URLSearchParams({ approval: String(row.id) });
   let href: string | undefined;
   if (row.conversation_id) {
@@ -85,7 +86,7 @@ function ApprovalOrigin({ row, detail = false }: { row: InterceptApprovalRow; de
         setLocating(true);
         try {
           await api.interceptExecution(row.id, row.conversation_id ?? undefined);
-          window.location.assign(href);
+          void navigate(href);
         } catch (error) {
           toast.error((error as Error).message || "无法定位对应执行");
           setLocating(false);
@@ -131,10 +132,9 @@ function MatchCell({ row, showReason = true }: { row: InterceptApprovalRow; show
 
 function CodeBlock({ label, text, truncated = false }: { label: string; text: string; truncated?: boolean }) {
   async function copy() {
-    try {
-      await navigator.clipboard.writeText(text);
+    if (await copyText(text)) {
       toast.success("已复制");
-    } catch {
+    } else {
       toast.error("复制失败，请手动选择内容复制");
     }
   }
@@ -515,22 +515,40 @@ export function ApprovalDetail({
   );
 }
 
-// Hidden cells do not occupy table columns. Keep the detail span in sync so
-// expansion cannot create empty columns and leave a gap in the selected row.
-const approvalBreakpoints = ["(min-width: 40rem)", "(min-width: 48rem)", "(min-width: 64rem)", "(min-width: 80rem)"];
+// Single declarative column specification shared by <TableHeader> and detail row colSpan
+// so responsive visibility and expanded row span can never drift out of sync.
+const APPROVAL_COLUMNS: ReadonlyArray<{
+  key: string;
+  label: string;
+  srOnly?: boolean;
+  className?: string;
+  minWidth?: string;
+}> = [
+  { key: "expand", label: "展开详情", srOnly: true, className: "w-10" },
+  { key: "id", label: "#", className: "hidden w-14 sm:table-cell", minWidth: "(min-width: 40rem)" },
+  { key: "tool", label: "工具", className: "w-28" },
+  { key: "source", label: "来源", className: "hidden md:table-cell", minWidth: "(min-width: 48rem)" },
+  { key: "rule", label: "匹配规则", className: "hidden lg:table-cell", minWidth: "(min-width: 64rem)" },
+  { key: "input", label: "参数", className: "hidden xl:table-cell", minWidth: "(min-width: 80rem)" },
+  { key: "status", label: "状态", className: "w-24" },
+  { key: "created", label: "申请时间", className: "hidden w-36 lg:table-cell", minWidth: "(min-width: 64rem)" },
+  { key: "decided", label: "决定时间", className: "hidden w-36 xl:table-cell", minWidth: "(min-width: 80rem)" },
+];
+
+const APPROVAL_MEDIA_QUERIES = [...new Set(APPROVAL_COLUMNS.map((c) => c.minWidth).filter(Boolean) as string[])];
+
 function subscribeColumns(onChange: () => void) {
-  const queries = approvalBreakpoints.map((query) => window.matchMedia(query));
+  const queries = APPROVAL_MEDIA_QUERIES.map((query) => window.matchMedia(query));
   for (const query of queries) query.addEventListener("change", onChange);
   return () => {
     for (const query of queries) query.removeEventListener("change", onChange);
   };
 }
 function visibleColumnCount() {
-  const matches = approvalBreakpoints.map((query) => window.matchMedia(query).matches);
-  return 3 + Number(matches[0]) + Number(matches[1]) + 2 * Number(matches[2]) + 2 * Number(matches[3]);
+  return APPROVAL_COLUMNS.filter((col) => !col.minWidth || window.matchMedia(col.minWidth).matches).length;
 }
 function serverColumnCount() {
-  return 9;
+  return APPROVAL_COLUMNS.length;
 }
 
 function ApprovalTable({
@@ -561,17 +579,11 @@ function ApprovalTable({
     <Table className="table-fixed" aria-label={label}>
       <TableHeader>
         <TableRow>
-          <TableHead className="w-10">
-            <span className="sr-only">展开详情</span>
-          </TableHead>
-          <TableHead className="hidden w-14 sm:table-cell">#</TableHead>
-          <TableHead className="w-28">工具</TableHead>
-          <TableHead className="hidden md:table-cell">来源</TableHead>
-          <TableHead className="hidden lg:table-cell">匹配规则</TableHead>
-          <TableHead className="hidden xl:table-cell">参数</TableHead>
-          <TableHead className="w-24">状态</TableHead>
-          <TableHead className="hidden w-36 lg:table-cell">申请时间</TableHead>
-          <TableHead className="hidden w-36 xl:table-cell">决定时间</TableHead>
+          {APPROVAL_COLUMNS.map((col) => (
+            <TableHead key={col.key} className={col.className}>
+              {col.srOnly ? <span className="sr-only">{col.label}</span> : col.label}
+            </TableHead>
+          ))}
         </TableRow>
       </TableHeader>
       <TableBody>
@@ -715,12 +727,11 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
 
   React.useEffect(() => {
     void load();
-    const timer = setInterval(() => void load(), 5000);
     return () => {
       request.current++;
-      clearInterval(timer);
     };
   }, [load]);
+  useVisibleInterval(() => void load(), 5000);
 
   const changePageSize = (next: number) => {
     setPageSize(next);

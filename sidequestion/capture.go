@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	einomodel "github.com/Autumn-27/artex/internal/einoruntime/model"
+	einomodel "github.com/jaykwok/artex/internal/einoruntime/model"
 	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
@@ -256,6 +256,15 @@ func WithMainAttempt(ctx context.Context) context.Context {
 		return ctx
 	}
 	return context.WithValue(ctx, attemptKey{}, c)
+}
+
+// WithoutAttempt suppresses main-attempt capture for one auxiliary model call
+// (e.g. emergency compaction) so it cannot overwrite the side-question snapshot.
+func WithoutAttempt(ctx context.Context) context.Context {
+	if ctx == nil {
+		return nil
+	}
+	return context.WithValue(ctx, attemptKey{}, (*Capture)(nil))
 }
 
 type attemptMiddleware struct {

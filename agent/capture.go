@@ -6,21 +6,32 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/intercept"
-	"github.com/Autumn-27/artex/internal/einoruntime/middleware"
-	"github.com/Autumn-27/artex/internal/einoruntime/runner"
-	"github.com/Autumn-27/artex/sidequestion"
+	"github.com/jaykwok/artex/db"
+	"github.com/jaykwok/artex/intercept"
+	"github.com/jaykwok/artex/internal/einoruntime/middleware"
+	"github.com/jaykwok/artex/internal/einoruntime/runner"
+	einotools "github.com/jaykwok/artex/internal/einoruntime/tools"
+	"github.com/jaykwok/artex/sidequestion"
 	"github.com/cloudwego/eino/adk"
 	einotool "github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
 )
 
-type interruptHandlerKey struct{}
+type (
+	interruptHandlerKey struct{}
+	deltaSinkKey        struct{}
+	userInputPartsKey   struct{}
+	supportsVisionKey   struct{}
+)
 
 // InterruptHandler is invoked when an Eino agent run pauses on a human approval
 // StatefulInterrupt, carrying the persisted checkpoint ID and interrupt records.
 type InterruptHandler func(checkpointID string, records []runner.InterruptRecord)
+
+// DeltaSink receives transient token-level streaming deltas ("text" or "thinking")
+// emitted by Eino's MessageStream while captureRun buffers coalesced activities
+// for SQLite persistence.
+type DeltaSink func(kind, text string)
 
 // WithInterruptHandler attaches an InterruptHandler to ctx.
 func WithInterruptHandler(ctx context.Context, fn InterruptHandler) context.Context {
@@ -38,14 +49,76 @@ func interruptHandlerFrom(ctx context.Context) InterruptHandler {
 	return fn
 }
 
+// WithDeltaSink attaches a transient token-level DeltaSink to ctx.
+func WithDeltaSink(ctx context.Context, fn DeltaSink) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, deltaSinkKey{}, fn)
+}
+
+func deltaSinkFrom(ctx context.Context) DeltaSink {
+	if ctx == nil {
+		return nil
+	}
+	fn, _ := ctx.Value(deltaSinkKey{}).(DeltaSink)
+	return fn
+}
+
+// WithUserInputParts attaches multimodal user input parts (such as uploaded
+// images) to ctx for the initial turn of the upcoming agent run.
+func WithUserInputParts(ctx context.Context, parts []schema.MessageInputPart) context.Context {
+	if len(parts) == 0 {
+		return ctx
+	}
+	cp := append([]schema.MessageInputPart(nil), parts...)
+	return context.WithValue(ctx, userInputPartsKey{}, cp)
+}
+
+func userInputPartsFrom(ctx context.Context) []schema.MessageInputPart {
+	if ctx == nil {
+		return nil
+	}
+	parts, _ := ctx.Value(userInputPartsKey{}).([]schema.MessageInputPart)
+	return parts
+}
+
+// WithSupportsVision records whether the active LLM profile for this agent run
+// supports direct multimodal image input (defaults to true when unset).
+func WithSupportsVision(ctx context.Context, enabled bool) context.Context {
+	return context.WithValue(ctx, supportsVisionKey{}, enabled)
+}
+
+// SupportsVisionFrom reads the direct-vision capability flag from ctx,
+// defaulting to true when unset.
+func SupportsVisionFrom(ctx context.Context) bool {
+	if ctx == nil {
+		return true
+	}
+	v, ok := ctx.Value(supportsVisionKey{}).(bool)
+	if !ok {
+		return true
+	}
+	return v
+}
+
 // captureRun drives one Eino ChatModelAgent run (or checkpoint resume) to
 // completion and emits coalesced Activity records per execution step
 // (tool_use / tool_result / text / thinking / usage / result).
 func captureRun(ctx context.Context, opts runner.Options, input string, emit func(db.Activity)) (string, middleware.TerminalReason, error) {
 	var prior []*schema.Message
-	if opts.SessionStore != nil && opts.SessionID != "" {
+	if opts.InitialHistoryLoaded {
+		prior = opts.InitialHistory
+	} else if opts.SessionStore != nil && opts.SessionID != "" {
 		if loaded, err := opts.SessionStore.Load(ctx, opts.SessionID); err == nil {
 			prior = loaded
+			opts.InitialHistory = loaded
+			opts.InitialHistoryLoaded = true
+		}
+	}
+	if len(opts.UserInputParts) == 0 {
+		if parts := userInputPartsFrom(ctx); len(parts) > 0 {
+			opts.UserInputParts = parts
 		}
 	}
 	ctx, auditTrace := intercept.WithTrace(ctx, input, approvalHistory(prior))
@@ -78,6 +151,7 @@ func captureRun(ctx context.Context, opts runner.Options, input string, emit fun
 			rec(db.Activity{Kind: k, Summary: firstLine(s, 200), Detail: s})
 		}
 	}
+	deltaSink := deltaSinkFrom(ctx)
 	addDelta := func(kind, text string) {
 		if text == "" {
 			return
@@ -87,6 +161,9 @@ func captureRun(ctx context.Context, opts runner.Options, input string, emit fun
 		}
 		tkind = kind
 		tbuf.WriteString(text)
+		if deltaSink != nil {
+			deltaSink(kind, text)
+		}
 	}
 
 	lastTool := &runTrace{startedAt: time.Now()}
@@ -108,7 +185,7 @@ func captureRun(ctx context.Context, opts runner.Options, input string, emit fun
 			})
 		case runner.EventToolResult:
 			flush()
-			isErr := ev.IsError || strings.HasPrefix(ev.Text, "Error:") || strings.HasPrefix(ev.Text, "【ARTEX 平台管控")
+			isErr := ev.IsError || einotools.IsErrorOutput(ev.Text)
 			lastTool.done(ev.ToolUseID)
 			tName := ev.ToolName
 			if tName == "" {
@@ -253,8 +330,8 @@ func approvalHistory(messages []*schema.Message) []db.InterceptContextEntry {
 		}
 		switch m.Role {
 		case schema.User:
-			if m.Content != "" {
-				entries = append(entries, db.InterceptContextEntry{Kind: "user", Text: m.Content})
+			if text := einotools.MessageDisplayText(m); text != "" {
+				entries = append(entries, db.InterceptContextEntry{Kind: "user", Text: text})
 			}
 		case schema.Assistant:
 			if m.Content != "" {
@@ -269,12 +346,13 @@ func approvalHistory(messages []*schema.Message) []db.InterceptContextEntry {
 				})
 			}
 		case schema.Tool:
+			text := einotools.MessageDisplayText(m)
 			entries = append(entries, db.InterceptContextEntry{
 				Kind:      "tool_result",
 				Tool:      m.ToolName,
 				ToolUseID: m.ToolCallID,
-				Text:      m.Content,
-				IsError:   strings.HasPrefix(m.Content, "Error:") || strings.HasPrefix(m.Content, "【ARTEX 平台管控"),
+				Text:      text,
+				IsError:   einotools.IsErrorOutput(text),
 			})
 		}
 	}
@@ -316,7 +394,7 @@ func (m *auditTraceMiddleware) WrapInvokableToolCall(_ context.Context, endpoint
 	return func(ctx context.Context, args string, opts ...einotool.Option) (string, error) {
 		out, err := endpoint(ctx, args, opts...)
 		if err == nil {
-			isErr := strings.HasPrefix(out, "Error:") || strings.HasPrefix(out, "【ARTEX 平台管控")
+			isErr := einotools.IsErrorOutput(out)
 			m.trace.Complete(callID, out, isErr)
 			m.trace.Append(db.InterceptContextEntry{
 				Kind:      "tool_result",
@@ -327,5 +405,31 @@ func (m *auditTraceMiddleware) WrapInvokableToolCall(_ context.Context, endpoint
 			})
 		}
 		return out, err
+	}, nil
+}
+
+func (m *auditTraceMiddleware) WrapEnhancedInvokableToolCall(_ context.Context, endpoint adk.EnhancedInvokableToolCallEndpoint, tCtx *adk.ToolContext) (adk.EnhancedInvokableToolCallEndpoint, error) {
+	if m == nil || m.trace == nil {
+		return endpoint, nil
+	}
+	callID, toolName := "", ""
+	if tCtx != nil {
+		callID, toolName = tCtx.CallID, tCtx.Name
+	}
+	return func(ctx context.Context, arg *schema.ToolArgument, opts ...einotool.Option) (*schema.ToolResult, error) {
+		res, err := endpoint(ctx, arg, opts...)
+		if err == nil {
+			out := einotools.ToolResultText(res)
+			isErr := einotools.IsErrorOutput(out)
+			m.trace.Complete(callID, out, isErr)
+			m.trace.Append(db.InterceptContextEntry{
+				Kind:      "tool_result",
+				Tool:      toolName,
+				ToolUseID: callID,
+				Text:      out,
+				IsError:   isErr,
+			})
+		}
+		return res, err
 	}, nil
 }

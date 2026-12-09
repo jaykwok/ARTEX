@@ -1,5 +1,3 @@
-"use client";
-
 import * as React from "react";
 
 import {
@@ -98,9 +96,19 @@ export function UpdateCard() {
   }, []);
 
   // 订阅更新进度。SSE 不走 Next 的 /api 重写（那层会缓冲，事件推不出来）。
+  const streamRef = React.useRef<EventSource | null>(null);
+  React.useEffect(() => {
+    return () => {
+      streamRef.current?.close();
+      streamRef.current = null;
+    };
+  }, []);
+
   const openStream = React.useCallback(
     (fromVersion: string) => {
+      streamRef.current?.close();
       const es = new EventSource(sseUrl("/api/update/stream"));
+      streamRef.current = es;
       es.onmessage = (ev) => {
         let p: UpdateProgress;
         try {
@@ -111,12 +119,14 @@ export function UpdateCard() {
         setProgress(p);
         if (p.phase === "failed") {
           es.close();
+          if (streamRef.current === es) streamRef.current = null;
           setBusy(false);
           toast.error("更新失败：" + (p.error || p.message));
           return;
         }
         if (p.phase === "staged") {
           es.close();
+          if (streamRef.current === es) streamRef.current = null;
           void waitForNewVersion(fromVersion);
         }
       };
@@ -124,6 +134,7 @@ export function UpdateCard() {
         // 进程退出时 SSE 必然断开。如果已经进入等待重启，这属于正常现象，
         // 交给 /api/health 轮询继续判定即可。
         es.close();
+        if (streamRef.current === es) streamRef.current = null;
       };
       return es;
     },
@@ -137,7 +148,7 @@ export function UpdateCard() {
       `确定更新到 ${info.latest}？\n\n` +
         "更新会重启程序，正在运行的任务会被中断。\n" +
         (info.mode === "docker"
-          ? "\n注意：容器内更新只替换程序本身，不会更新镜像里的 playwright / nmap 等工具链；" +
+          ? "\n注意：容器内更新只替换程序本身，不会更新镜像里的 stealthcdp / chromium / nmap 等工具链；" +
             "若新版本依赖新工具，请改用 docker compose pull。"
           : ""),
     );
@@ -267,7 +278,7 @@ export function UpdateCard() {
 
         {info?.mode === "docker" && info.has_update && (
           <p className="text-xs text-muted-foreground">
-            Docker 下的更新只替换程序本身，不更新镜像里的 playwright / nmap 等工具链，且
+            Docker 下的更新只替换程序本身，不更新镜像里的 stealthcdp / chromium / nmap 等工具链，且
             <span className="font-mono"> docker compose up -d </span>
             重建容器后会退回镜像自带的版本。需要连镜像一起升级请执行
             <span className="font-mono"> docker compose pull artex &amp;&amp; docker compose up -d artex</span>。

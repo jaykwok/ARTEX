@@ -9,6 +9,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/cloudwego/eino/schema"
+	einotools "github.com/jaykwok/artex/internal/einoruntime/tools"
 )
 
 // TestHelperMCPStdioServer acts as a minimal stdio MCP JSON-RPC 2.0 server when
@@ -87,8 +90,8 @@ func TestStdioClientHandshakeListAndCall(t *testing.T) {
 	if err != nil || info.Name != "mcp__demo__ping" {
 		t.Fatalf("info=%+v err=%v", info, err)
 	}
-	out, err := ts[0].InvokableRun(ctx, `{"msg":"hello"}`)
-	if err != nil || out != "pong:hello" {
-		t.Fatalf("call out=%q err=%v", out, err)
+	out, err := ts[0].InvokableRun(ctx, &schema.ToolArgument{Text: `{"msg":"hello"}`})
+	if err != nil || einotools.ToolResultText(out) != "pong:hello" {
+		t.Fatalf("call out=%q err=%v", einotools.ToolResultText(out), err)
 	}
 }

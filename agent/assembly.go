@@ -8,10 +8,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Autumn-27/artex/config"
-	"github.com/Autumn-27/artex/internal/einoruntime/middleware"
-	einotools "github.com/Autumn-27/artex/internal/einoruntime/tools"
-	"github.com/Autumn-27/artex/internal/toolrun"
+	"github.com/jaykwok/artex/config"
+	"github.com/jaykwok/artex/internal/einoruntime/middleware"
+	einotools "github.com/jaykwok/artex/internal/einoruntime/tools"
+	"github.com/jaykwok/artex/internal/toolrun"
 	einotool "github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
 )
@@ -31,12 +31,6 @@ type DeferredInfo struct {
 	ShortDescriptions map[string]string // recipe summaries; full schema loads on tool_search
 }
 
-// ToolAugment, if set, returns the EXTRA tools an agent should see beyond its
-// built-in base set — host tools (e.g. PTY shells, orchestration, subagent) plus
-// DeferredInfo describing visible skills, deferred MCPs, and recipes. cleanup
-// releases any spawned MCP clients or shell managers.
-var ToolAugment func(ctx context.Context, agentKey string) (extra []einotool.BaseTool, def DeferredInfo, cleanup func())
-
 // AugmentTools returns base plus the agent's visible skill/MCP/host tools, the
 // DeferredInfo, and a cleanup func the caller must defer.
 func AugmentTools(ctx context.Context, agentKey string, base []einotool.BaseTool) ([]einotool.BaseTool, DeferredInfo, func()) {
@@ -44,11 +38,12 @@ func AugmentTools(ctx context.Context, agentKey string, base []einotool.BaseTool
 		def     DeferredInfo
 		cleanup = func() {}
 		out     = base
+		hooks   = RuntimeHooksFrom(ctx)
 	)
-	if ToolAugment != nil {
+	if hooks != nil && hooks.ToolAugment != nil {
 		var extra []einotool.BaseTool
 		var cl func()
-		extra, def, cl = ToolAugment(ctx, agentKey)
+		extra, def, cl = hooks.ToolAugment(ctx, agentKey)
 		if cl != nil {
 			cleanup = cl
 		}
@@ -59,10 +54,10 @@ func AugmentTools(ctx context.Context, agentKey string, base []einotool.BaseTool
 	// DB tools table has the final say on the built-in tools: drop the ones this
 	// agent isn't bound to (or that are disabled) and swap in overridden
 	// descriptions/schemas + default injection.
-	if ToolResolve != nil {
-		out = ToolResolve(ctx, agentKey, out)
+	if hooks != nil && hooks.ToolResolve != nil {
+		out = hooks.ToolResolve(ctx, agentKey, out)
 	}
-	out, def.FindingGuidance = findingWorkflowTools(agentKey, out)
+	out, def.FindingGuidance = findingWorkflowTools(ctx, agentKey, out)
 	manager := toolrun.New(ctx)
 	def.Executions = manager
 	hasAsync := false
@@ -118,6 +113,13 @@ func buildBuiltinTools(ctx context.Context, workDir, outputDir, proxyAddr, proxy
 		Tasks:  tasks,
 		Shells: shells,
 	}
+	visionDisabled := !SupportsVisionFrom(ctx)
+	visionFallback := false
+	if visionDisabled {
+		if h := RuntimeHooksFrom(ctx); h != nil && h.VisionFallbackAvailable != nil {
+			visionFallback = h.VisionFallbackAvailable()
+		}
+	}
 	rc := einotools.RunContext{
 		WorkingDir:     workDir,
 		OutputDir:      outputDir,
@@ -125,6 +127,8 @@ func buildBuiltinTools(ctx context.Context, workDir, outputDir, proxyAddr, proxy
 		Env:            env,
 		Tasks:          tasks,
 		Shells:         shells,
+		VisionDisabled: visionDisabled,
+		VisionFallback: visionFallback,
 	}
 	var list []einotool.BaseTool
 	if len(exclude) > 0 {
@@ -135,60 +139,55 @@ func buildBuiltinTools(ctx context.Context, workDir, outputDir, proxyAddr, proxy
 	return list, rc, func() { shells.Close(); tasks.Close() }
 }
 
-// guardPanic turns a panicking tool handler into an ordinary tool error string.
+// guardPanic turns a panicking tool handler into an ordinary tool error string
+// while preserving EnhancedInvokableTool vs InvokableTool dispatch.
 func guardPanic(t einotool.BaseTool) einotool.BaseTool {
+	if enh, ok := t.(einotool.EnhancedInvokableTool); ok {
+		return &guardedEnhancedTool{
+			EnhancedToolDecorator: einotools.EnhancedToolDecorator{Inner: enh},
+			name:                  einotools.ToolName(t),
+		}
+	}
 	inv, ok := t.(einotool.InvokableTool)
 	if !ok {
 		return t
 	}
-	return &guardedTool{inner: inv, name: einotools.ToolName(t)}
+	return &guardedTool{
+		ToolDecorator: einotools.ToolDecorator{Inner: inv},
+		name:          einotools.ToolName(t),
+	}
 }
 
 type guardedTool struct {
-	inner einotool.InvokableTool
-	name  string
+	einotools.ToolDecorator
+	name string
 }
 
 var _ einotool.InvokableTool = (*guardedTool)(nil)
-
-func (g *guardedTool) Info(ctx context.Context) (*schema.ToolInfo, error) {
-	return g.inner.Info(ctx)
-}
-
-func (g *guardedTool) ReadOnly() bool {
-	if ro, ok := g.inner.(einotools.ReadOnlyTool); ok {
-		return ro.ReadOnly()
-	}
-	return false
-}
-
-func (g *guardedTool) ConcurrencySafe() bool {
-	if cs, ok := g.inner.(einotools.ConcurrencySafeTool); ok {
-		return cs.ConcurrencySafe()
-	}
-	return false
-}
-
-func (g *guardedTool) ShortDescription() string {
-	if s, ok := g.inner.(interface{ ShortDescription() string }); ok {
-		return s.ShortDescription()
-	}
-	return ""
-}
-
-func (g *guardedTool) AllowedAgent(agent string) bool {
-	if a, ok := g.inner.(interface{ AllowedAgent(string) bool }); ok {
-		return a.AllowedAgent(agent)
-	}
-	return true
-}
 
 func (g *guardedTool) InvokableRun(ctx context.Context, in string, opts ...einotool.Option) (res string, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("[tools] %s panic: %v\n%s", g.name, r, debug.Stack())
-			res, err = fmt.Sprintf("工具 %s 内部错误：%v（本次调用已失败，可换个参数或改用别的工具）", g.name, r), nil
+			res, err = fmt.Sprintf("Error: 工具 %s 内部错误：%v（本次调用已失败，可换个参数或改用别的工具）", g.name, r), nil
 		}
 	}()
-	return g.inner.InvokableRun(ctx, in, opts...)
+	return g.Inner.InvokableRun(ctx, in, opts...)
+}
+
+type guardedEnhancedTool struct {
+	einotools.EnhancedToolDecorator
+	name string
+}
+
+var _ einotool.EnhancedInvokableTool = (*guardedEnhancedTool)(nil)
+
+func (g *guardedEnhancedTool) InvokableRun(ctx context.Context, arg *schema.ToolArgument, opts ...einotool.Option) (res *schema.ToolResult, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			log.Printf("[tools] %s panic: %v\n%s", g.name, r, debug.Stack())
+			res, err = einotools.ToolResultFromText(fmt.Sprintf("Error: 工具 %s 内部错误：%v（本次调用已失败，可换个参数或改用别的工具）", g.name, r)), nil
+		}
+	}()
+	return g.Inner.InvokableRun(ctx, arg, opts...)
 }

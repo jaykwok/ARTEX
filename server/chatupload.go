@@ -9,7 +9,9 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/cloudwego/eino/schema"
+	"github.com/jaykwok/artex/db"
+	"github.com/jaykwok/artex/internal/einoruntime/media"
 )
 
 // maxChatUpload caps a single chat-attachment upload request (memory + spill).
@@ -27,7 +29,7 @@ type chatAttachment struct {
 	Path string `json:"path"`
 	Size int64  `json:"size"`
 	// Abs 是落盘的绝对路径(m.dir 已是绝对)。建任务前暂存(scope=staging)时前端要用它把
-	// 提示词写进描述;task/session 走 composeAgentMessage 在后端拼路径,不依赖此字段。
+	// 提示词写进描述;task/session 走 composeAgentInput 在后端拼路径与多模态图片,不依赖此字段。
 	Abs string `json:"abs,omitempty"`
 }
 
@@ -123,21 +125,56 @@ func uniqueUploadPath(dir, name string) string {
 	}
 }
 
-// composeAgentMessage appends an attachment manifest to the user's message so the agent
-// knows which files were uploaded and where to Read them. baseDir is the agent's working
-// dir (its CWD); we emit ABSOLUTE paths (baseDir + relative) so the agent can Read/Bash
-// them unambiguously regardless of how it interprets relative paths.
-func composeAgentMessage(msg string, atts []chatAttachment, baseDir string) string {
+const maxUploadedImagesPerTurn = 4
+
+// composeAgentInput builds the agent text message (including an attachment path
+// manifest) plus any direct multimodal image parts for supported image uploads.
+// When supportsVision is false, images are never inlined and clear guidance is
+// appended instead.
+func composeAgentInput(msg string, atts []chatAttachment, baseDir string, supportsVision, fallbackAvailable bool) (string, []schema.MessageInputPart) {
 	if len(atts) == 0 {
-		return msg
+		return msg, nil
 	}
 	var b strings.Builder
 	b.WriteString(msg)
-	b.WriteString("\n\n【用户上传的附件】(绝对路径，需要时用 Read/Bash 查看)：")
+	b.WriteString("\n\n【用户上传的附件】(绝对路径，图片附件已按模型能力处理，其他文件可用 Read/Bash 查看)：")
+	var imageParts []schema.MessageInputPart
 	for _, a := range atts {
-		fmt.Fprintf(&b, "\n- %s（%s）", filepath.Join(baseDir, a.Path), humanBytes(a.Size))
+		absPath := filepath.Join(baseDir, a.Path)
+		if isSupportedImageFile(absPath) {
+			if supportsVision {
+				if len(imageParts) < maxUploadedImagesPerTurn {
+					if img, err := media.PrepareImageFile(absPath); err == nil {
+						imageParts = append(imageParts, img.ToMessageInputPart(absPath))
+						fmt.Fprintf(&b, "\n- %s（%s，已作为图片直接附给模型 %dx%d）", absPath, humanBytes(a.Size), img.Width, img.Height)
+						continue
+					}
+				}
+				fmt.Fprintf(&b, "\n- %s（%s，图片文件，如需查看请用 Read 读取）", absPath, humanBytes(a.Size))
+				continue
+			}
+			if fallbackAvailable {
+				fmt.Fprintf(&b, "\n- %s（%s，图片文件；当前主模型已关闭直接读图，请调用 analyze_image 识别）", absPath, humanBytes(a.Size))
+			} else {
+				fmt.Fprintf(&b, "\n- %s（%s，图片文件；当前主模型已关闭直接读图且未配置独立视觉兜底模型，如需看图请在「系统 → LLM 配置」开启「支持直接读图」或绑定视觉兜底）", absPath, humanBytes(a.Size))
+			}
+			continue
+		}
+		fmt.Fprintf(&b, "\n- %s（%s）", absPath, humanBytes(a.Size))
 	}
-	return b.String()
+	return b.String(), imageParts
+}
+
+func isSupportedImageFile(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var header [16]byte
+	n, _ := f.Read(header[:])
+	_, ok := media.DetectImageFormat(header[:n])
+	return ok
 }
 
 // userActivityWithAttachments builds the persisted 'user' activity. With attachments,

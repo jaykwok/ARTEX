@@ -1,5 +1,3 @@
-"use client";
-
 import * as React from "react";
 import { toast } from "sonner";
 import { PlusIcon, RefreshCwIcon, ServerIcon, Trash2Icon } from "lucide-react";
@@ -63,12 +61,12 @@ export default function MCPPage() {
       .mcpServers()
       .then((ss) => {
         setServers(ss);
-        ss.forEach((s) =>
-          api
+        for (const s of ss) {
+          void api
             .resourceVisibility("mcp", s.id)
             .then((ids) => setVisibility((v) => ({ ...v, [s.id]: ids })))
-            .catch((err: unknown) => toast.error(err instanceof Error ? err.message : "加载失败，请重试")),
-        );
+            .catch((err: unknown) => toast.error(err instanceof Error ? err.message : "加载失败，请重试"));
+        }
       })
       .catch((err: unknown) => toast.error(err instanceof Error ? err.message : "加载失败，请重试"));
   }, []);
@@ -120,7 +118,7 @@ export default function MCPPage() {
     });
     setTab("config");
     setOpen(true);
-    loadTools(s.id);
+    void loadTools(s.id);
   }
 
   async function loadTools(id: number) {
@@ -299,8 +297,9 @@ export default function MCPPage() {
               value={form.url}
               onChange={(e) => setF({ url: e.target.value })}
             />
-            <label className="flex items-center gap-2 text-sm">
+            <label htmlFor="m-insecure" className="flex items-center gap-2 text-sm">
               <Checkbox
+                id="m-insecure"
                 checked={form.insecure}
                 onCheckedChange={(v) => setF({ insecure: v === true })}
               />
@@ -379,7 +378,10 @@ export default function MCPPage() {
         {servers.map((s) => (
           <Card
             key={s.id}
-            onClick={() => openEdit(s)}
+            onClick={(e) => {
+              if ((e.target as HTMLElement).closest('button, input, label, [role="checkbox"], [role="switch"]')) return;
+              openEdit(s);
+            }}
             className="hover:border-primary/60 cursor-pointer gap-3 transition hover:shadow-sm"
           >
             <CardHeader>
@@ -389,7 +391,7 @@ export default function MCPPage() {
                 <Badge variant="outline" className="uppercase">
                   {s.transport}
                 </Badge>
-                <div className="ml-auto flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
+                <div className="ml-auto flex items-center gap-2">
                   <Switch
                     checked={s.enabled}
                     onCheckedChange={() => toggleEnabled(s)}
@@ -410,18 +412,22 @@ export default function MCPPage() {
               <p className="text-muted-foreground text-sm">
                 {s.tools && s.tools.length > 0 ? `${s.tools.length} 个工具` : "尚未发现工具"}
               </p>
-              <div className="grid gap-2" onClick={(e) => e.stopPropagation()}>
+              <div className="grid gap-2">
                 <span className="text-muted-foreground text-xs">可见性（按 Agent 授权）</span>
                 <div className="flex flex-wrap gap-x-4 gap-y-2">
-                  {agents.map((a) => (
-                    <label key={a.key} className="flex items-center gap-2 text-sm">
-                      <Checkbox
-                        checked={(visibility[s.id] ?? []).includes(a.id)}
-                        onCheckedChange={() => toggleVisibility(s.id, a.id, a.name)}
-                      />
-                      {a.name}
-                    </label>
-                  ))}
+                  {agents.map((a) => {
+                    const cbId = `mcp-${s.id}-agent-${a.key}`;
+                    return (
+                      <label key={a.key} htmlFor={cbId} className="flex items-center gap-2 text-sm">
+                        <Checkbox
+                          id={cbId}
+                          checked={(visibility[s.id] ?? []).includes(a.id)}
+                          onCheckedChange={() => toggleVisibility(s.id, a.id, a.name)}
+                        />
+                        {a.name}
+                      </label>
+                    );
+                  })}
                 </div>
               </div>
             </CardContent>

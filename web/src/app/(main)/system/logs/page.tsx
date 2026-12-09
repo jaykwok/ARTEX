@@ -1,9 +1,7 @@
-"use client";
-
 import * as React from "react";
 import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
-import { sseUrl } from "@/lib/api";
+import { api, sseUrl } from "@/lib/api";
 import { MOCK } from "@/lib/mock/enabled";
 import type { LogLine } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -69,7 +67,12 @@ export default function LogsPage() {
       if (pausedRef.current) return;
       try {
         const l = JSON.parse(e.data) as LogLine;
-        setLines((prev) => (prev.some((x) => x.seq === l.seq) ? prev : [...prev, l].slice(-3000)));
+        setLines((prev) => {
+          const dup = prev.some((x) =>
+            l.db_id && l.db_id > 0 && x.db_id && x.db_id > 0 ? x.db_id === l.db_id : x.seq === l.seq,
+          );
+          return dup ? prev : [...prev, l].slice(-3000);
+        });
       } catch {
         /* ignore malformed frame */
       }
@@ -86,27 +89,17 @@ export default function LogsPage() {
     if (loadingHistory) return;
     setLoadingHistory(true);
     try {
-      const params = minDbId > 0 ? `?before=${minDbId}&limit=200` : `?limit=200`;
-      const res = await fetch(`/api/logs/history${params}`);
-      if (!res.ok) return;
-      const data = await res.json() as { items: LogLine[]; has_more: boolean };
+      const data = await api.logsHistory(minDbId > 0 ? minDbId : undefined, 200);
       if (data.items?.length) {
-        // Assign synthetic seq numbers below current minimum to keep dedup working.
         setLines((prev) => {
-          const minSeq = prev.reduce((m, l) => Math.min(m, l.seq ?? 0), 0);
-          const older = data.items.map((l, i) => ({
-            ...l,
-            seq: minSeq - data.items.length + i,
-          }));
-          // Prepend, dedup by db_id, cap at 5000.
-          const merged = [...older, ...prev];
-          const seen = new Set<number>();
-          const deduped = merged.filter((l) => {
-            if (!l.db_id) return true;
-            if (seen.has(l.db_id)) return false;
-            seen.add(l.db_id);
-            return true;
-          });
+          const seen = new Set<string>();
+          const deduped: LogLine[] = [];
+          for (const line of [...data.items, ...prev]) {
+            const key = line.db_id && line.db_id > 0 ? `db:${line.db_id}` : `seq:${line.seq}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            deduped.push(line);
+          }
           return deduped.slice(-5000);
         });
       }
@@ -126,8 +119,8 @@ export default function LogsPage() {
   }, [lines, q, level]);
 
   React.useEffect(() => {
-    if (stick.current && !paused) bottom.current?.scrollIntoView();
-  }, [filtered, paused]);
+    if (filtered.length > 0 && stick.current && !paused) bottom.current?.scrollIntoView();
+  }, [filtered.length, paused]);
 
   const counts = React.useMemo(() => {
     let warn = 0,
@@ -213,7 +206,10 @@ export default function LogsPage() {
                   ? l.text.slice(l.tag.length + 2).trimStart()
                   : l.text;
               return (
-                <div key={l.seq} className="flex items-start gap-2 px-1 py-0.5 hover:bg-muted/40">
+                <div
+                  key={l.db_id && l.db_id > 0 ? `db-${l.db_id}` : `seq-${l.seq}`}
+                  className="flex items-start gap-2 px-1 py-0.5 hover:bg-muted/40"
+                >
                   <span className={cn("mt-1.5 size-1.5 shrink-0 rounded-full", levelDot[l.level])} />
                   <span className="shrink-0 tabular-nums text-muted-foreground">{fmtTime(l.ts)}</span>
                   {l.tag && (

@@ -6,22 +6,14 @@ import (
 	"log"
 	"strconv"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/internal/einoruntime/checkpoint"
-	"github.com/cloudwego/eino/compose"
+	"github.com/jaykwok/artex/agent"
+	"github.com/jaykwok/artex/db"
+	"github.com/jaykwok/artex/internal/einoruntime/trace"
 )
 
-const (
-	graphNodeGate           = "gate"
-	graphNodePlanner        = "planner"
-	graphNodeGoalVerify     = "goal_verify"
-	graphNodeWorkerDispatch = "worker_dispatch"
-)
-
-// TaskGraphState flows through the compiled Eino compose.Graph driving each
-// top-level planning & dispatch cycle while preserving per-intent worker
-// handles (ControlWork, KillWork, SteerWork, ExecuteWithMessage).
+// TaskGraphState holds the state for one top-level planning & dispatch cycle
+// while preserving per-intent worker handles (ControlWork, KillWork, SteerWork,
+// ExecuteWithMessage).
 type TaskGraphState struct {
 	Task          *Task
 	TriggerSource string // "edge" | "heartbeat" | "manual"
@@ -35,103 +27,41 @@ type TaskGraphState struct {
 	Dispatched    bool
 }
 
-// buildTaskGraph compiles ARTEX's top-level event-driven orchestration loop as
-// a native CloudWeGo Eino compose.Graph:
-//
-//	START -> gate --(skip)--> END
-//	              \-(plan)--> planner -> goal_verify --(complete)--> END
-//	                                                 \--(dispatch)--> worker_dispatch -> END
-func (e *Engine) buildTaskGraph() (compose.Runnable[*TaskGraphState, *TaskGraphState], error) {
-	g := compose.NewGraph[*TaskGraphState, *TaskGraphState]()
-
-	if err := g.AddLambdaNode(graphNodeGate, compose.InvokableLambda(e.graphGateNode)); err != nil {
-		return nil, err
-	}
-	if err := g.AddLambdaNode(graphNodePlanner, compose.InvokableLambda(e.graphPlannerNode)); err != nil {
-		return nil, err
-	}
-	if err := g.AddLambdaNode(graphNodeGoalVerify, compose.InvokableLambda(e.graphGoalVerifyNode)); err != nil {
-		return nil, err
-	}
-	if err := g.AddLambdaNode(graphNodeWorkerDispatch, compose.InvokableLambda(e.graphWorkerDispatchNode)); err != nil {
-		return nil, err
-	}
-
-	if err := g.AddEdge(compose.START, graphNodeGate); err != nil {
-		return nil, err
-	}
-	if err := g.AddBranch(graphNodeGate, compose.NewGraphBranch(
-		func(_ context.Context, st *TaskGraphState) (string, error) {
-			if st == nil || st.Skip {
-				return compose.END, nil
-			}
-			return graphNodePlanner, nil
-		},
-		map[string]bool{compose.END: true, graphNodePlanner: true},
-	)); err != nil {
-		return nil, err
-	}
-	if err := g.AddEdge(graphNodePlanner, graphNodeGoalVerify); err != nil {
-		return nil, err
-	}
-	if err := g.AddBranch(graphNodeGoalVerify, compose.NewGraphBranch(
-		func(_ context.Context, st *TaskGraphState) (string, error) {
-			if st == nil || st.GoalMet {
-				return compose.END, nil
-			}
-			return graphNodeWorkerDispatch, nil
-		},
-		map[string]bool{compose.END: true, graphNodeWorkerDispatch: true},
-	)); err != nil {
-		return nil, err
-	}
-	if err := g.AddEdge(graphNodeWorkerDispatch, compose.END); err != nil {
-		return nil, err
-	}
-
-	opts := []compose.GraphCompileOption{compose.WithGraphName("artex_task_engine")}
-	if e.m != nil && e.m.pg != nil {
-		opts = append(opts, compose.WithCheckPointStore(checkpoint.NewSQLiteCheckPointStore(e.m.pg)))
-	}
-	return g.Compile(context.Background(), opts...)
-}
-
-func (e *Engine) ensureTaskGraph() compose.Runnable[*TaskGraphState, *TaskGraphState] {
-	e.graphOnce.Do(func() {
-		r, err := e.buildTaskGraph()
-		if err != nil {
-			log.Printf("[engine] compile Eino task graph failed: %v", err)
-			return
-		}
-		e.taskGraph = r
-	})
-	return e.taskGraph
-}
-
 func (e *Engine) workWakeChan(taskID string) chan struct{} {
-	v, _ := e.workWake.LoadOrStore(taskID, make(chan struct{}, 1))
+	v, _ := e.workWake.LoadOrStore(taskID, make(chan struct{}, 16))
 	return v.(chan struct{})
 }
 
 func (e *Engine) wakeWorkers(taskID string) {
 	ch := e.workWakeChan(taskID)
-	select {
-	case ch <- struct{}{}:
-	default:
+	// Fill up to buffer capacity so all idle workers wake in parallel when
+	// planner dispatches multiple intents in one round.
+	for i := 0; i < cap(ch); i++ {
+		select {
+		case ch <- struct{}{}:
+		default:
+			return
+		}
 	}
 }
 
-// runPlanGraph invokes the compiled Eino compose.Graph for one planning &
-// dispatch round of task t.
+// runPlanGraph executes one planning & dispatch cycle for task t directly:
+// gate -> planner -> goal_verify -> worker_dispatch.
 func (e *Engine) runPlanGraph(ctx context.Context, t *Task, src string) (*TaskGraphState, error) {
-	g := e.ensureTaskGraph()
-	if g == nil {
-		return nil, fmt.Errorf("task graph unavailable")
-	}
-	return g.Invoke(ctx, &TaskGraphState{
+	st := &TaskGraphState{
 		Task:          t,
 		TriggerSource: src,
-	})
+	}
+	if _, err := e.graphGateNode(ctx, st); err != nil || st.Skip {
+		return st, err
+	}
+	if _, err := e.graphPlannerNode(ctx, st); err != nil || st.Skip {
+		return st, err
+	}
+	if _, err := e.graphGoalVerifyNode(ctx, st); err != nil || st.GoalMet {
+		return st, err
+	}
+	return e.graphWorkerDispatchNode(ctx, st)
 }
 
 func (e *Engine) graphGateNode(_ context.Context, st *TaskGraphState) (*TaskGraphState, error) {
@@ -203,6 +133,11 @@ func (e *Engine) graphPlannerNode(ctx context.Context, st *TaskGraphState) (*Tas
 		Summary: fmt.Sprintf("第 %d 轮规划", st.RoundNum)})
 	triggers := t.drainTriggers()
 	taskIDInt, _ := strconv.ParseInt(t.ID, 10, 64)
+
+	ectx = trace.WithRoot(ectx, trace.RootMeta{TaskID: t.ID, SessionID: "planner"})
+	ectx = agent.WithDeltaSink(ectx, func(kind, delta string) {
+		e.publishTaskDelta(t.ID, "planner", nil, nil, kind, delta)
+	})
 
 	e.BeginLLMCall(t.ID)
 	met, reason, err := st.Planner.Plan(ectx, taskIDInt, e.m.assets, t.Store, t.Goal, triggers, emit)

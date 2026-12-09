@@ -8,8 +8,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/Autumn-27/artex/internal/einoruntime/middleware"
-	"github.com/Autumn-27/artex/internal/einoruntime/runner"
+	"github.com/jaykwok/artex/internal/einoruntime/middleware"
+	"github.com/jaykwok/artex/internal/einoruntime/runner"
 )
 
 func TestReasonHintCoversEveryTerminalReason(t *testing.T) {

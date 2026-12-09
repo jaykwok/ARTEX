@@ -35,6 +35,7 @@ type GuardInterruptState struct {
 // approves, denies, edits arguments, or when the timeout sweeper resolves a
 // pending approval.
 type GuardResumeDecision struct {
+	PendingID   int64  `json:"pending_id"`
 	Approved    bool   `json:"approved"`
 	EditedInput string `json:"edited_input,omitempty"`
 	Reason      string `json:"reason,omitempty"`

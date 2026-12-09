@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -13,10 +14,13 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/intercept"
-	"github.com/Autumn-27/artex/sidequestion"
+	"github.com/jaykwok/artex/agent"
+	"github.com/jaykwok/artex/db"
+	"github.com/jaykwok/artex/intercept"
+	"github.com/jaykwok/artex/internal/einoruntime/middleware"
+	"github.com/jaykwok/artex/internal/einoruntime/trace"
+	"github.com/jaykwok/artex/sidequestion"
+	"github.com/cloudwego/eino/schema"
 )
 
 const (
@@ -43,8 +47,7 @@ func decodeConversationRequest(w http.ResponseWriter, r *http.Request, value any
 //
 // A conversation is a ChatGPT-style thread bound to an agent key, independent of
 // the pentest task graph. Turns run on ChatAgent; steps persist to
-// conversation_activities and the browser POLLS ?since=cursor for live updates
-// (no per-conversation SSE broadcaster needed).
+// conversation_activities and stream live over SSE (GET /api/conversations/{id}/stream).
 
 type conversationListItem struct {
 	*db.Conversation
@@ -298,7 +301,134 @@ func (s *Server) pgDeleteConversationsBatch(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
-func (s *Server) convBusyKey(id int64) string { return "conv-" + strconv.FormatInt(id, 10) }
+func (s *Server) convBusyKey(id int64) string   { return "conv-" + strconv.FormatInt(id, 10) }
+func (s *Server) convStreamKey(id int64) string { return "conv:" + strconv.FormatInt(id, 10) }
+
+func (s *Server) appendConvActivity(convID int64, a db.Activity) (int64, error) {
+	id, err := s.m.pg.AppendConvActivity(convID, a)
+	if err != nil {
+		return 0, err
+	}
+	a.ID = id
+	if a.CreatedAt.IsZero() {
+		a.CreatedAt = time.Now()
+	}
+	if s.engine != nil {
+		s.engine.Broadcaster().Publish(s.convStreamKey(convID), a)
+	}
+	return id, nil
+}
+
+func (s *Server) publishConvStatus(convID int64, running bool) {
+	if s.engine == nil {
+		return
+	}
+	s.engine.Broadcaster().PublishStatus(s.convStreamKey(convID), running)
+}
+
+func (s *Server) publishConvDelta(convID int64, worker, kind, delta string) {
+	if s.engine == nil || delta == "" {
+		return
+	}
+	s.engine.Broadcaster().PublishDelta(s.convStreamKey(convID), StreamDeltaPayload{
+		Worker: worker,
+		Kind:   kind,
+		Delta:  delta,
+	})
+}
+
+// pgStreamConversationMessages streams live conversation steps and running-state
+// transitions over SSE, replaying any DB backlog after ?since= (or Last-Event-ID).
+func (s *Server) pgStreamConversationMessages(w http.ResponseWriter, r *http.Request) {
+	pg, c, ok := s.convByID(w, r)
+	if !ok {
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeErr(w, 500, "streaming unsupported")
+		return
+	}
+	since := int64(atoiDefault(r.URL.Query().Get("since"), 0))
+	if le := r.Header.Get("Last-Event-ID"); le != "" {
+		if n, err := strconv.ParseInt(le, 10, 64); err == nil {
+			since = n
+		}
+	}
+
+	if s.engine == nil {
+		writeErr(w, 503, "stream unavailable")
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	ch, unsub := s.engine.Broadcaster().Subscribe(s.convStreamKey(c.ID))
+	defer unsub()
+
+	sendStep := func(a db.Activity) {
+		b, _ := json.Marshal(activityDTO(a))
+		fmt.Fprintf(w, "id: %d\ndata: %s\n\n", a.ID, b)
+		flusher.Flush()
+	}
+	sendStatus := func(running bool) {
+		fmt.Fprintf(w, "event: status\ndata: {\"running\":%t}\n\n", running)
+		flusher.Flush()
+	}
+
+	const replayBatch = 500
+	for {
+		items, cursor, err := pg.ConvActivityList(c.ID, since, replayBatch)
+		if err != nil {
+			log.Printf("[conv/stream] conv=%d replay since=%d: %v", c.ID, since, err)
+			return
+		}
+		for _, a := range items {
+			sendStep(a)
+		}
+		if cursor > since {
+			since = cursor
+		}
+		if len(items) < replayBatch {
+			break
+		}
+	}
+	s.chatMu.Lock()
+	running := s.chatBusy[s.convBusyKey(c.ID)]
+	s.chatMu.Unlock()
+	sendStatus(running)
+
+	ctx, cancelAuth := s.streamAuthContext(r)
+	defer cancelAuth()
+	ping := time.NewTicker(20 * time.Second)
+	defer ping.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ev, ok := <-ch:
+			if !ok {
+				return
+			}
+			switch ev.Kind {
+			case StreamStatus:
+				sendStatus(ev.Running)
+			case StreamDelta:
+				writeDeltaSSE(w, flusher, ev.Delta)
+			case StreamActivity:
+				if ev.Activity.ID <= since {
+					continue
+				}
+				since = ev.Activity.ID
+				sendStep(ev.Activity)
+			}
+		case <-ping.C:
+			fmt.Fprint(w, ": ping\n\n")
+			flusher.Flush()
+		}
+	}
+}
 
 // pgConversationMessages returns steps after ?since=cursor plus whether a turn is
 // still running (so the client knows to keep polling). Same item shape as the task
@@ -374,11 +504,22 @@ func (s *Server) pgStopConversation(w http.ResponseWriter, r *http.Request) {
 	s.chatMu.Lock()
 	cancel := s.chatCancel[busyKey]
 	s.chatMu.Unlock()
-	if cancel == nil {
-		writeJSON(w, 200, map[string]any{"status": "idle"}) // nothing running
+	if cancel != nil {
+		cancel(agent.AbortChatStoppedByUser)
+	}
+	// A turn parked on approval has already released its goroutine; cancel does
+	// not touch it. Always revoke pending decisions and checkpoints for this
+	// conversation so a stale resume can never restart a stopped conversation.
+	revoked, _ := s.m.pg.RevokeConversationApprovals(c.ID)
+	if revoked && c.AgentKey == db.FindingRetestAgentKey {
+		if rt, rErr := s.m.pg.FindingRetestForConversation(context.Background(), c.ID); rErr == nil && rt != nil && (rt.Status == "running" || rt.Status == "pending") {
+			s.finishRetest(rt.ID, "stopped", "复测已停止")
+		}
+	}
+	if cancel == nil && !revoked {
+		writeJSON(w, 200, map[string]any{"status": "idle"}) // nothing running or parked
 		return
 	}
-	cancel(agent.AbortChatStoppedByUser)
 	writeJSON(w, 200, map[string]any{"status": "stopping"})
 }
 
@@ -411,7 +552,8 @@ func (s *Server) pgSendConversationMessage(w http.ResponseWriter, r *http.Reques
 	// conversation's chosen profile before falling back to the global config, so a
 	// conversation that picked a valid LLM is not rejected just because no global
 	// config is active.
-	if s.resolveChatAgent(c) == nil {
+	ca := s.resolveChatAgent(c)
+	if ca == nil {
 		writeErr(w, 503, s.chatUnavailableReason())
 		return
 	}
@@ -437,7 +579,7 @@ func (s *Server) pgSendConversationMessage(w http.ResponseWriter, r *http.Reques
 	if ua.Detail == "" {
 		ua.Detail = msg
 	}
-	if _, err := pg.AppendConvActivity(c.ID, ua); err != nil {
+	if _, err := s.appendConvActivity(c.ID, ua); err != nil {
 		log.Printf("[conv %d] append user msg failed: %v", c.ID, err)
 	}
 	if c.Title == "" || c.Title == "新对话" {
@@ -450,11 +592,11 @@ func (s *Server) pgSendConversationMessage(w http.ResponseWriter, r *http.Reques
 	_ = pg.TouchConversation(c.ID)
 
 	// Append the uploaded files' ABSOLUTE paths so the ChatAgent opens them with its
-	// Read/Bash tools. baseDir = the agent's per-session CWD (<workDir>/sessions/
-	// conv-<id>/), matching chatUpload's landing dir and agent/chat.go's sessionWorkDir
-	// — busyKey == convBusyKey(c.ID) == "conv-<id>" == that session id.
+	// Read/Bash tools; image attachments are also attached directly when the model
+	// supports vision. baseDir = <workDir>/sessions/conv-<id>/.
 	baseDir := filepath.Join(s.m.dir, "sessions", busyKey)
-	s.runConversation(c, composeAgentMessage(agentMessage, req.Attachments, baseDir), busyKey, msg)
+	composedMsg, imageParts := composeAgentInput(agentMessage, req.Attachments, baseDir, ca.SupportsVision(), s.visionProfileID() > 0)
+	s.runConversationWithParts(c, composedMsg, busyKey, msg, imageParts)
 	writeJSON(w, 202, map[string]any{"status": "accepted"})
 }
 
@@ -463,11 +605,22 @@ func (s *Server) pgSendConversationMessage(w http.ResponseWriter, r *http.Reques
 // conversation_activities. Shared by the chat HTTP handler and the P3 scheduler.
 // busyKey clears when the run ends (best-effort in-flight marker).
 func (s *Server) runConversation(c *db.Conversation, msg, busyKey string, userMessage ...string) {
+	um := ""
+	if len(userMessage) == 1 {
+		um = userMessage[0]
+	}
+	s.runConversationWithParts(c, msg, busyKey, um, nil)
+}
+
+func (s *Server) runConversationWithParts(c *db.Conversation, msg, busyKey, userMessage string, parts []schema.MessageInputPart) {
 	ctx, cancel := s.conversationRunContext(c.ID, busyKey)
 	// Only the human-message handler supplies this field, before adding the
 	// attachment manifest. Scheduler/retest prompts must not be labelled as users.
-	if len(userMessage) == 1 {
-		ctx = intercept.WithReviewContext(ctx, "", intercept.ReviewBackground{Source: intercept.BackgroundUserMessage, Text: userMessage[0]})
+	if userMessage != "" {
+		ctx = intercept.WithReviewContext(ctx, "", intercept.ReviewBackground{Source: intercept.BackgroundUserMessage, Text: userMessage})
+	}
+	if len(parts) > 0 {
+		ctx = agent.WithUserInputParts(ctx, parts)
 	}
 	go s.runConversationTurn(ctx, cancel, c, msg, busyKey)
 }
@@ -490,6 +643,7 @@ func (s *Server) conversationRunContext(id int64, busyKey string) (context.Conte
 	s.chatMu.Lock()
 	s.chatCancel[busyKey] = cancel
 	s.chatMu.Unlock()
+	s.publishConvStatus(id, true)
 	return ctx, cancel
 }
 
@@ -500,10 +654,12 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 		delete(s.chatBusy, busyKey)
 		delete(s.chatCancel, busyKey)
 		s.chatMu.Unlock()
+		s.publishConvStatus(c.ID, false)
 	}()
 	// Only the first turn executes a historical retest. Follow-up conversation
 	// turns may explain the sealed result; the result tool refuses to overwrite it.
 	finishStatus, finishReason := "failed", "复测未能启动"
+	awaitingApproval := false
 	if c.AgentKey == db.FindingRetestAgentKey {
 		// Read without the run cancellation so an immediate stop still seals pending.
 		r, err := s.m.pg.FindingRetestForConversation(context.Background(), c.ID)
@@ -518,6 +674,11 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 		}
 		if r != nil && r.Status == "pending" {
 			defer func() {
+				if awaitingApproval {
+					// The run is parked on a human approval; resume decides the
+					// final status. Do NOT seal the retest as completed now.
+					return
+				}
 				if ctx.Err() != nil {
 					finishStatus, finishReason = "stopped", "复测已停止或服务已关闭"
 				}
@@ -554,20 +715,34 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 	}
 	sessionID := s.convBusyKey(c.ID) // "conv-<id>" transcript session
 	emit := func(rec db.Activity) {
-		if _, err := pg.AppendConvActivity(c.ID, rec); err != nil {
+		if rec.Worker == "" {
+			rec.Worker = c.AgentKey
+		}
+		if _, err := s.appendConvActivity(c.ID, rec); err != nil {
 			log.Printf("[conv %d] append activity failed: %v", c.ID, err)
 		}
 	}
+	ctx = intercept.WithTaskContext(ctx, "", c.AgentKey, emit)
 	ctx = s.attachInterruptHandler(ctx)
+	ctx = trace.WithRoot(ctx, trace.RootMeta{SessionID: sessionID})
+	ctx = agent.WithDeltaSink(ctx, func(kind, delta string) {
+		s.publishConvDelta(c.ID, c.AgentKey, kind, delta)
+	})
 	// On a manual stop ctx is cancelled; Chat already emits a clean "已手动停止"
 	// step, so skip the raw-error entry — only surface genuine failures.
-	if _, err := ca.Chat(ctx, c.AgentKey, sessionID, msg, maxTurns, maxDuration, webSearch, emit); err != nil {
+	_, reason, err := ca.Chat(ctx, c.AgentKey, sessionID, msg, maxTurns, maxDuration, webSearch, emit)
+	switch {
+	case reason == middleware.ReasonInterrupted:
+		// Parked on approval; the resume path below (server/intercept.go) seals
+		// the retest once the run actually finishes.
+		awaitingApproval = true
+	case err != nil:
 		finishReason = err.Error()
 		if ctx.Err() == nil {
-			_, _ = pg.AppendConvActivity(c.ID, db.Activity{Worker: c.AgentKey, Kind: "text", IsError: true,
+			_, _ = s.appendConvActivity(c.ID, db.Activity{Worker: c.AgentKey, Kind: "text", IsError: true,
 				Summary: "（出错：" + err.Error() + "）", Detail: err.Error()})
 		}
-	} else {
+	default:
 		finishStatus, finishReason = "completed", ""
 	}
 	_ = pg.TouchConversation(c.ID)
@@ -609,7 +784,7 @@ func (s *Server) readTriggerBehavior(agentKey string) triggerBehavior {
 // merging by task / all / none); parallel → run each fire in its own concurrent
 // conversation up to trigger_max_parallel. Distinct agents always run concurrently.
 func (s *Server) StartTriggeredRun(agentKey, title, message string, taskID int64, mergeable bool, taskDesc, taskGoal string) {
-	if s.m.pg == nil || s.chatAgentRef() == nil {
+	if s.m.pg == nil || s.resolveChatAgent(&db.Conversation{AgentKey: agentKey}) == nil {
 		return
 	}
 	cfg := s.readTriggerBehavior(agentKey) // DB read BEFORE the lock (never under queueMu)
@@ -809,7 +984,7 @@ func (s *Server) runTriggeredRun(item triggeredRun) {
 		return
 	}
 	msg := finalTriggerMessage(item) // prepend the task-context header for single (non-merged) fires
-	if _, err := pg.AppendConvActivity(c.ID, db.Activity{Worker: item.agentKey, Kind: "user", Summary: firstLine(msg, 200), Detail: msg}); err != nil {
+	if _, err := s.appendConvActivity(c.ID, db.Activity{Worker: item.agentKey, Kind: "user", Summary: firstLine(msg, 200), Detail: msg}); err != nil {
 		log.Printf("[trigger] append msg failed: %v", err)
 	}
 	busyKey := s.convBusyKey(c.ID)

@@ -103,7 +103,7 @@ func ShellSessionTools(cfg Config) []einotool.BaseTool {
 			id := "sh-" + uuid.NewString()[:8]
 			sess, err := startPTYSession(mgr.ctx, id, in.Command, c.WorkingDir, c.BashEnv, in.Cols, in.Rows)
 			if err != nil {
-				return fmt.Sprintf("Error opening shell: %v", err), nil
+				return fmt.Sprintf("Error: opening shell: %v", err), nil
 			}
 			mgr.mu.Lock()
 			mgr.sessions[id] = sess
@@ -149,7 +149,7 @@ func ShellSessionTools(cfg Config) []einotool.BaseTool {
 				payload += "\n"
 			}
 			if err := sess.write(payload); err != nil {
-				return fmt.Sprintf("Error sending to %s: %v", in.SessionID, err), nil
+				return fmt.Sprintf("Error: sending to %s: %v", in.SessionID, err), nil
 			}
 			waitMS := in.WaitMS
 			if waitMS <= 0 {

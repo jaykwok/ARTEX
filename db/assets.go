@@ -60,23 +60,6 @@ type Asset struct {
 	TaskSourceNodeID  *int64         `json:"task_source_node_id,omitempty"`
 }
 
-// AuthItem is one entry in the auth array.
-type AuthItem struct {
-	Type        string `json:"type,omitempty"`
-	Username    string `json:"username,omitempty"`
-	Password    string `json:"password,omitempty"`
-	Token       string `json:"token,omitempty"`
-	Description string `json:"description,omitempty"`
-}
-
-// ParamItem is one entry in the params array.
-type ParamItem struct {
-	Location string `json:"location"`
-	Name     string `json:"name"`
-	Value    string `json:"value,omitempty"`
-	Type     string `json:"type,omitempty"`
-}
-
 // PortService is one entry in open_ports: {"port":22,"service":"ssh"}.
 type PortService struct {
 	Port    int    `json:"port"`
@@ -387,18 +370,6 @@ func (s *AssetStore) AppendIPPort(ipStr string, port int, serviceName string) er
 UPDATE assets SET updated_at=now(), open_ports = json_merge_ports(open_ports, json_array(json($1))),
     last_seen = now()
 WHERE type = 'ip' AND ip = $2`, string(entry), ipStr)
-	return err
-}
-
-// AppendIPBoundDomain appends a domain to an existing IP asset's bound_domains.
-func (s *AssetStore) AppendIPBoundDomain(ipStr, domain string) error {
-	if ipStr == "" || domain == "" {
-		return nil
-	}
-	_, err := s.db.Exec(`
-UPDATE assets SET updated_at=now(), bound_domains = json_array_union(bound_domains, json_array(CAST($1 AS TEXT))),
-    last_seen = now()
-WHERE type = 'ip' AND ip = $2`, domain, ipStr)
 	return err
 }
 
@@ -1334,15 +1305,6 @@ func (s *AssetStore) GetByIDs(ids []int64) ([]*Asset, error) {
 	}
 	defer rows.Close()
 	return scanAssets(rows)
-}
-
-// DeleteByCompanyID hard-deletes all assets belonging to a company. Returns rows deleted.
-func (s *AssetStore) DeleteByCompanyID(companyID int64) (int64, error) {
-	res, err := s.db.Exec(`DELETE FROM assets WHERE company_id = $1`, companyID)
-	if err != nil {
-		return 0, err
-	}
-	return res.RowsAffected()
 }
 
 // DeleteByHost hard-deletes every asset whose host exactly matches the given value:

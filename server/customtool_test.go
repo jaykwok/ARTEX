@@ -171,9 +171,7 @@ func TestDetectPython(t *testing.T) {
 	}
 }
 
-// The http tool must truncate an oversized response through norma's Capture, the
-// same valve every other tool uses — a session with no OutputDir falls back to a
-// head+tail cut, so a body far past the default cap comes back shortened.
+// Without an output directory the HTTP tool must still truncate large responses.
 func TestHTTPToolTruncatesLargeBody(t *testing.T) {
 	big := strings.Repeat("x", 40000) // past Capture's 30000 default
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

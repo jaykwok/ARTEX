@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/jaykwok/artex/db"
 	einotool "github.com/cloudwego/eino/components/tool"
 )
 
@@ -302,6 +302,7 @@ func (s *Server) toolCreateMCP() einotool.BaseTool {
 			if err != nil {
 				return toolErr(err.Error())
 			}
+			s.mcpSchemas.Invalidate(id)
 			return fmt.Sprintf("mcp created: id=%d name=%s", id, a.Name), nil
 		})
 }
@@ -318,6 +319,7 @@ func (s *Server) toolUpdateMCP() einotool.BaseTool {
 			if _, err := s.m.pg.SaveMCP(a.toDB()); err != nil {
 				return toolErr(err.Error())
 			}
+			s.mcpSchemas.Invalidate(a.ID)
 			return fmt.Sprintf("mcp updated: id=%d", a.ID), nil
 		})
 }

@@ -10,14 +10,17 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func prepareCommand(cmd *exec.Cmd) {
+// PrepareCommand configures process-group isolation and hides console windows on Windows.
+func PrepareCommand(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		CreationFlags: windows.CREATE_NEW_PROCESS_GROUP,
 		HideWindow:    true,
 	}
 }
 
-func containCommand(cmd *exec.Cmd) (func(), error) {
+// ContainCommand binds cmd into a Windows Job Object with kill-on-close, process,
+// and memory limits. The returned cleanup closes the Job handle.
+func ContainCommand(cmd *exec.Cmd) (func(), error) {
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
 		return nil, err
@@ -44,7 +47,8 @@ func containCommand(cmd *exec.Cmd) (func(), error) {
 	return func() { _ = windows.CloseHandle(job) }, nil
 }
 
-func killCommand(cmd *exec.Cmd) {
+// KillCommand terminates cmd's process if it is still running.
+func KillCommand(cmd *exec.Cmd) {
 	if cmd != nil && cmd.Process != nil {
 		_ = cmd.Process.Kill()
 	}

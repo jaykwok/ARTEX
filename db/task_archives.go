@@ -16,9 +16,10 @@ import (
 )
 
 const (
-	TaskArchiveFormatVersion       = 3
+	TaskArchiveFormatVersion       = 4
 	TaskArchiveLegacyFormatVersion = 1
 	TaskArchiveLLMRecordsPath      = "database/llm_records.ndjson"
+	TaskArchiveEinoSessionsPath    = "database/eino_sessions.ndjson"
 )
 
 func IsTaskArchiveFormatSupported(version int) bool {
@@ -112,8 +113,8 @@ type TaskArchivePage struct {
 }
 
 // TaskArchiveSnapshot is serialized into manifest.json inside the cold package.
-// Small tables remain JSON arrays in Tables. Large v2 tables are streamed to
-// package files listed in StreamedTables so their size is not bounded by memory.
+// Small tables remain JSON arrays in Tables. LLM records (v2+) and session
+// histories (v4+) can be read one record at a time from StreamedTables.
 type TaskArchiveSnapshot struct {
 	FormatVersion     int                        `json:"format_version"`
 	CreatedAt         time.Time                  `json:"created_at"`
@@ -525,7 +526,7 @@ UNION SELECT CAST(item.value AS INTEGER) FROM findings finding
 // writes are already quiescent at the server barrier; repeatable-read also keeps
 // the asset and accounting views mutually consistent during serialization.
 func (d *DB) SnapshotTaskArchive(taskID int64) (*TaskArchiveSnapshot, error) {
-	return d.snapshotTaskArchive(taskID, nil)
+	return d.snapshotTaskArchive(taskID, nil, nil)
 }
 
 // SnapshotTaskArchiveWithLLMRecords streams the heavyweight record history to
@@ -535,10 +536,18 @@ func (d *DB) SnapshotTaskArchiveWithLLMRecords(taskID int64, llmRecords io.Write
 	if llmRecords == nil {
 		return nil, errors.New("nil LLM record archive writer")
 	}
-	return d.snapshotTaskArchive(taskID, llmRecords)
+	return d.snapshotTaskArchive(taskID, llmRecords, nil)
 }
 
-func (d *DB) snapshotTaskArchive(taskID int64, llmRecords io.Writer) (*TaskArchiveSnapshot, error) {
+// SnapshotTaskArchiveWithStreams writes the two v4 streams from a single SQLite snapshot.
+func (d *DB) SnapshotTaskArchiveWithStreams(taskID int64, llmRecords, sessions io.Writer) (*TaskArchiveSnapshot, error) {
+	if llmRecords == nil || sessions == nil {
+		return nil, errors.New("missing v4 archive writer")
+	}
+	return d.snapshotTaskArchive(taskID, llmRecords, sessions)
+}
+
+func (d *DB) snapshotTaskArchive(taskID int64, llmRecords, sessions io.Writer) (*TaskArchiveSnapshot, error) {
 	tx, err := d.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, err
@@ -584,6 +593,15 @@ func (d *DB) snapshotTaskArchive(taskID int64, llmRecords io.Writer) (*TaskArchi
 	counts := make(map[string]int64, len(queries))
 	streamedTables := map[string]string{}
 	for _, query := range queries {
+		if query.name == "eino_sessions" && sessions != nil {
+			count, err := writeSessionArchive(tx, sessions, taskID, expID)
+			if err != nil {
+				return nil, fmt.Errorf("snapshot eino_sessions: %w", err)
+			}
+			counts[query.name] = count
+			streamedTables[query.name] = TaskArchiveEinoSessionsPath
+			continue
+		}
 		if query.name == "llm_records" && llmRecords != nil {
 			count, err := streamArchiveRows(tx, llmRecords, query.query, query.args...)
 			if err != nil {
@@ -627,8 +645,12 @@ func (d *DB) snapshotTaskArchive(taskID int64, llmRecords io.Writer) (*TaskArchi
 	if err != nil {
 		return nil, err
 	}
+	version := TaskArchiveFormatVersion
+	if sessions == nil {
+		version = 3 // Compatibility helpers retain the original inline session layout.
+	}
 	snapshot := &TaskArchiveSnapshot{
-		FormatVersion: TaskArchiveFormatVersion, CreatedAt: time.Now().UTC(), TaskID: taskID,
+		FormatVersion: version, CreatedAt: time.Now().UTC(), TaskID: taskID,
 		ExplorationID: expID, SourceTaskIDs: sources, Hosts: hosts, ExclusiveHosts: exclusiveHosts,
 		ExclusiveAssetIDs: exclusiveAssetIDs, Tables: tables, StreamedTables: streamedTables,
 		DataCounts: counts, AggregateStats: stats,

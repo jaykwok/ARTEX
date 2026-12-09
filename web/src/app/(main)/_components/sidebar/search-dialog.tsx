@@ -1,8 +1,6 @@
-"use client";
-
 import * as React from "react";
 
-import { useRouter } from "next/navigation";
+import { useNavigate } from "react-router-dom";
 
 import { Brain, Search, ShieldAlert } from "lucide-react";
 
@@ -69,7 +67,7 @@ function getAvailableItems(items: SearchItem[]) {
 
 const recommendations = getAvailableItems(searchItems);
 const settingItems: SearchItem[] = [
-  { id: "vision", group: "常用设置", label: "视觉模型 · 图片识别", url: "/system/llm?tab=vision", icon: Brain },
+  { id: "vision", group: "常用设置", label: "视觉兜底 · 纯文本识图", url: "/system/llm?tab=vision", icon: Brain },
   { id: "retry", group: "常用设置", label: "模型重试与退避", url: "/system/llm?tab=retry", icon: Brain },
   { id: "judge", group: "常用设置", label: "模型审批 · 审计改参", url: "/system/intercept?tab=judge", icon: ShieldAlert },
 ];
@@ -86,7 +84,7 @@ export function SearchDialog() {
   const [open, setOpen] = React.useState(false);
   const [query, setQuery] = React.useState("");
   const [shortcut, setShortcut] = React.useState("Ctrl J");
-  const router = useRouter();
+  const navigate = useNavigate();
 
   React.useEffect(() => {
     setShortcut(/Mac|iPhone|iPad/.test(navigator.platform) ? "⌘ J" : "Ctrl J");
@@ -111,7 +109,7 @@ export function SearchDialog() {
     if (item.newTab) {
       window.open(item.url, "_blank", "noopener,noreferrer");
     } else {
-      router.push(item.url);
+      void navigate(item.url);
     }
   };
 
@@ -152,7 +150,7 @@ export function SearchDialog() {
       </Button>
       <CommandDialog title="搜索页面与设置" description="输入页面或设置名称，使用方向键选择，回车打开。" open={open} onOpenChange={handleOpenChange}>
         <Command>
-          <CommandInput aria-label="搜索页面与设置" placeholder="搜索任务、视觉模型、审批等页面…" value={query} onValueChange={setQuery} />
+          <CommandInput aria-label="搜索页面与设置" placeholder="搜索任务、模型、审批等页面…" value={query} onValueChange={setQuery} />
           <CommandList>
             <CommandEmpty>没有匹配的页面，试试“模型”或“任务”。</CommandEmpty>
             {renderGroups(query ? [...recommendations, ...settingItems] : [...settingItems, ...recommendations])}

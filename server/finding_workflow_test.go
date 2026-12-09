@@ -8,9 +8,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
-	einotools "github.com/Autumn-27/artex/internal/einoruntime/tools"
+	"github.com/jaykwok/artex/agent"
+	"github.com/jaykwok/artex/db"
+	einotools "github.com/jaykwok/artex/internal/einoruntime/tools"
 	einotool "github.com/cloudwego/eino/components/tool"
 )
 
@@ -46,7 +46,7 @@ func workflowTool(t *testing.T, tools []einotool.BaseTool, name string) einotool
 func TestFindingWorkflowAutoHintToPlannerAndSetting(t *testing.T) {
 	s, initial, request := trafficEvidenceServer(t)
 	pg := s.m.pg
-	ctx := context.Background()
+	ctx := agent.WithRuntimeHooks(context.Background(), s.agentHooks)
 	if _, err := pg.Exec(`DELETE FROM settings WHERE key=$1`, settingAgentTrafficBinding); err != nil {
 		t.Fatal(err)
 	}
@@ -271,7 +271,7 @@ func TestFindingWorkflowMigrationPreservesUserConfiguration(t *testing.T) {
 func TestFindingWorkflowReporterBindsBeforeWritingReport(t *testing.T) {
 	s, f, request := trafficEvidenceServer(t)
 	pg := s.m.pg
-	ctx := context.Background()
+	ctx := agent.WithRuntimeHooks(context.Background(), s.agentHooks)
 	if err := pg.SetBool(settingAgentTrafficBinding, true); err != nil {
 		t.Fatal(err)
 	}

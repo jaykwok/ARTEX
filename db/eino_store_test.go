@@ -275,6 +275,11 @@ func TestMigrateV1ToV2PreservesAgentPromptsAndAllowsSubagentRole(t *testing.T) {
 	)`); err != nil {
 		t.Fatal(err)
 	}
+	// A v1 database predates the 'subagent' role, so drop the built-in read-only
+	// roles before recreating the old CHECK constraint.
+	if _, err := d.Exec(`DELETE FROM agents WHERE role='subagent'`); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := d.Exec(`INSERT INTO agents_old SELECT * FROM agents; DROP TABLE agents; ALTER TABLE agents_old RENAME TO agents; PRAGMA user_version = 1;`); err != nil {
 		t.Fatal(err)
 	}

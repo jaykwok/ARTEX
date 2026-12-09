@@ -9,11 +9,9 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/intercept"
-	"github.com/Autumn-27/artex/internal/einoruntime/checkpoint"
-	"github.com/Autumn-27/artex/internal/einoruntime/runner"
-	"github.com/cloudwego/eino/adk"
+	"github.com/jaykwok/artex/db"
+	"github.com/jaykwok/artex/intercept"
+	"github.com/jaykwok/artex/internal/einoruntime/runner"
 	"github.com/cloudwego/eino/components/model"
 )
 
@@ -24,9 +22,6 @@ import (
 type Planner struct {
 	findingRecorder   FindingRecorder
 	prov              model.ToolCallingChatModel
-	model             string
-	sessions          *checkpoint.SessionStore
-	cpStore           adk.CheckPointStore
 	window            int
 	windowFn          func() int
 	maxTurns          int
@@ -39,19 +34,23 @@ type Planner struct {
 	injectConstraints func() bool
 	nonStreamingFn    func() bool
 	maxTokensFn       func() int
+	supportsVisionFn  func() bool
 	compactor         *Compactor
+	hooks             *RuntimeHooks
 }
 
-func NewPlanner(prov model.ToolCallingChatModel, modelName, workDir string, sessions *checkpoint.SessionStore, window, maxTurns int) *Planner {
-	return &Planner{prov: prov, model: modelName, workDir: workDir, sessions: sessions, window: window, maxTurns: maxTurns}
+func NewPlanner(prov model.ToolCallingChatModel, workDir string, window, maxTurns int) *Planner {
+	return &Planner{prov: prov, workDir: workDir, window: window, maxTurns: maxTurns}
 }
 
-func (p *Planner) SetCheckPointStore(s adk.CheckPointStore)               { p.cpStore = s }
+func (p *Planner) SetHooks(h *RuntimeHooks)                               { p.hooks = h }
 func (p *Planner) SetCompactionWindowResolver(fn func() int)              { p.windowFn = fn }
 func (p *Planner) SetCompactor(c *Compactor)                              { p.compactor = c }
 func (p *Planner) SetNonStreaming(fn func() bool)                         { p.nonStreamingFn = fn }
 func (p *Planner) nonStreaming() bool                                     { return p.nonStreamingFn != nil && p.nonStreamingFn() }
 func (p *Planner) SetMaxTokens(fn func() int)                             { p.maxTokensFn = fn }
+func (p *Planner) SetSupportsVision(fn func() bool)                       { p.supportsVisionFn = fn }
+func (p *Planner) supportsVision() bool                                   { return p.supportsVisionFn == nil || p.supportsVisionFn() }
 func (p *Planner) SetProxy(addr, caCert string)                           { p.proxyAddr, p.proxyCACert = addr, caCert }
 func (p *Planner) SetWebSearch(o WebSearchOpts)                           { p.webSearch = o }
 func (p *Planner) SetConstraintInject(fn func() bool)                     { p.injectConstraints = fn }
@@ -76,6 +75,8 @@ func (p *Planner) compactionWindow() int {
 // renderPlannerPlanTasks reads persisted Eino plantask items under dir (if any)
 // for zero-turn injection into the planner wake-up prompt.
 func renderPlannerPlanTasks(dir string) string {
+	// plantask writes under its BaseDir ("tasks") beneath the backend root.
+	dir = filepath.Join(dir, "tasks")
 	entries, err := os.ReadDir(dir)
 	if err != nil || len(entries) == 0 {
 		return ""
@@ -283,12 +284,13 @@ const plannerDefaultTmpl = `你是一个网络安全平台授权渗透测试系�
 
 不重复、不硬凑；但目标未达成、又有未覆盖且更深的打法时，该派就派。简洁、聚焦、高效。`
 
-func plannerSystem(goal, dataDir, workDir string) string {
-	body := renderSystem("planner", plannerDefaultTmpl, PlannerVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
+func plannerSystem(ctx context.Context, goal, dataDir, workDir string) string {
+	body := renderSystem(ctx, "planner", plannerDefaultTmpl, PlannerVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
 	return body + artifactSpec(workDir)
 }
 
 func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, goal string, triggers []TriggerEvent, emit func(db.Activity)) (met bool, reason string, err error) {
+	ctx = WithSupportsVision(withCachedPolicy(attachHooks(ctx, p.hooks), "planner"), p.supportsVision())
 	p.compactor.OnPlannerRound(ctx, ts)
 	tsx := NewToolSet(ts, "planner")
 	tsx.SetFindingRecorder(p.findingRecorder)
@@ -305,7 +307,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 
 	taskDir := ensureRunDir(p.workDir, taskID, 0)
 	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
-	builtins, rc, closeBuiltin := buildBuiltinTools(ctx, taskDir, cmdOutDir(taskDir), p.proxyAddr, p.proxyCACert, p.webSearch)
+	// Eino plantask registers its own TaskList; the background-task TaskList would
+	// collide by name on the same model request.
+	builtins, rc, closeBuiltin := buildBuiltinTools(ctx, taskDir, cmdOutDir(taskDir), p.proxyAddr, p.proxyCACert, p.webSearch, "TaskList")
 	defer closeBuiltin()
 
 	base := append(tsx.DropCoverageTools(tsx.PlannerTools()), builtins...)
@@ -314,22 +318,22 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	tools, def, cleanup := AugmentTools(ctx, "planner", base)
 	defer cleanup()
 
-	situational := renderTriggers(ts, triggers) + renderGraphOverview(tsx.graphOverviewData())
+	situational := renderTriggers(ts, triggers) + renderGraphOverview(tsx.graphOverviewData(ctx))
 	tc := taskClockFrom(ctx)
 	if tc.Final {
-		situational += "\n\n【任务终局收尾（本轮特殊指令，覆盖上面的常规规划流程）】：" + resolveTaskTimeoutWrapup("planner")
+		situational += "\n\n【任务终局收尾（本轮特殊指令，覆盖上面的常规规划流程）】：" + resolveTaskTimeoutWrapup(ctx, "planner")
 	}
 
-	sysBody := plannerSystem(goal, p.workDir, taskDir)
+	sysBody := plannerSystem(ctx, goal, p.workDir, taskDir)
 	if p.wantConstraints() {
 		sysBody += constraintBlock(ts)
 	}
 	system, boundary := deferredSystem(sysBody, def)
 
 	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, 0)
-	settle := wrapupSettlement("planner", nil, p.maxTurns, maxDur)
+	settle := wrapupSettlement(ctx, "planner", nil, p.maxTurns, maxDur)
 	if tc.DeadlineUnix > 0 {
-		settle = wrapupSettlementForTask("planner", nil, p.maxTurns, maxDur, clamped)
+		settle = wrapupSettlementForTask(ctx, "planner", nil, p.maxTurns, maxDur, clamped)
 	}
 
 	planTaskDir := filepath.Join(taskDir, "plan-tasks")
@@ -352,19 +356,12 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		OnSkillInvoke:   def.OnSkillInvoke,
 		OnSkillAttempt:  def.OnSkillAttempt,
 		PlanTaskDir:     planTaskDir,
-		Compaction:      compactionConfig(p.compactionWindow(), p.prov),
+		Compaction:      compactionConfig(p.compactionWindow(), p.prov, taskDir),
 		Settlement:      settle,
-		CheckPointStore: p.cpStore,
-		CheckPointID:    "planner:" + sessionID,
-		CheckPointMeta: &checkpoint.Meta{
-			Owner:      owner,
-			RunnerKind: "planner",
-			RunnerRef:  sessionID,
-		},
 		// Planner is stateless across wake-ups (each Plan round starts fresh with
-		// the latest graph_overview snapshot + persisted plan-tasks), so we pass
-		// SessionID for sticky headers / llmrec attribution without replaying stale
-		// planner rounds.
+		// the latest graph_overview snapshot + persisted plan-tasks) and has no Guard
+		// interrupts, so it omits SessionStore and CheckPointStore. SessionID is
+		// still passed for sticky headers and llmrec attribution.
 		SessionID:    sessionID,
 		SessionOwner: owner,
 		RunContext:   &rc,

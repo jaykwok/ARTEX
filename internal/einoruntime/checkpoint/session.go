@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/jaykwok/artex/db"
 	"github.com/cloudwego/eino/schema"
 )
 
@@ -50,12 +50,4 @@ func (s *SessionStore) Save(ctx context.Context, sessionID string, owner db.Eino
 		return err
 	}
 	return s.pg.SaveEinoSession(ctx, sessionID, owner, raw)
-}
-
-// Delete deletes one session record by sessionID.
-func (s *SessionStore) Delete(ctx context.Context, sessionID string) error {
-	if s == nil || s.pg == nil {
-		return nil
-	}
-	return s.pg.DeleteEinoSession(ctx, sessionID)
 }

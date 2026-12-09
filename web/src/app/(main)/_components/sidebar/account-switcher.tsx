@@ -1,6 +1,5 @@
-"use client";
-
 import { useState } from "react";
+import { useNavigate } from "react-router-dom";
 
 import { Check, KeyRound, LogOut } from "lucide-react";
 
@@ -28,12 +27,14 @@ export function AccountSwitcher({
     readonly role: string;
   }>;
 }) {
-  const [activeUser, setActiveUser] = useState(users[0]);
+  const navigate = useNavigate();
+  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [pwOpen, setPwOpen] = useState(false);
+  const activeUser = users.find((user) => user.id === selectedId) ?? users[0];
 
   function handleLogout() {
     auth.clearToken();
-    window.location.href = "/login";
+    void navigate("/login", { replace: true });
   }
 
   if (!activeUser) {
@@ -55,7 +56,7 @@ export function AccountSwitcher({
               key={user.email}
               className={cn("p-0", user.id === activeUser.id && "bg-accent/50")}
               aria-current={user.id === activeUser.id ? "true" : undefined}
-              onClick={() => setActiveUser(user)}
+              onClick={() => setSelectedId(user.id)}
             >
               <div className="flex w-full items-center gap-2 px-1 py-1.5">
                 <Avatar className="size-9 rounded-lg">

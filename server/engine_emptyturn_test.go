@@ -6,7 +6,7 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/Autumn-27/artex/internal/einoruntime/middleware"
+	"github.com/jaykwok/artex/internal/einoruntime/middleware"
 	"github.com/cloudwego/eino/schema"
 )
 

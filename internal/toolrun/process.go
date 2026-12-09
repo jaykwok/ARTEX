@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	einotools "github.com/Autumn-27/artex/internal/einoruntime/tools"
+	einotools "github.com/jaykwok/artex/internal/einoruntime/tools"
 )
 
 type outputWriter struct {
@@ -61,18 +61,18 @@ func RunCommand(ctx context.Context, command string, args []string, rc einotools
 	cmd.Stdout = w
 	cmd.Stderr = w
 	cmd.WaitDelay = 2 * time.Second
-	prepareProcess(cmd)
+	einotools.PrepareCommand(cmd)
 	if err := cmd.Start(); err != nil {
 		return CommandResult{Text: "Error: " + err.Error(), IsError: true}, nil
 	}
-	cleanup, err := containProcess(cmd)
+	cleanup, err := einotools.ContainCommand(cmd)
 	if err != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
 		return CommandResult{Text: "Error: process isolation: " + err.Error(), IsError: true}, nil
 	}
 	defer cleanup()
-	stop := context.AfterFunc(ctx, func() { killProcess(cmd) })
+	stop := context.AfterFunc(ctx, func() { einotools.KillCommand(cmd) })
 	defer stop()
 	finished := make(chan struct{})
 	if idle > 0 {

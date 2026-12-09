@@ -1,5 +1,3 @@
-"use client";
-
 import * as React from "react";
 
 import { CpuIcon, KeyboardIcon, RadioTowerIcon, SearchIcon, ShieldAlertIcon } from "lucide-react";

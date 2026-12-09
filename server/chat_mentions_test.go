@@ -13,8 +13,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
+	"github.com/jaykwok/artex/agent"
+	"github.com/jaykwok/artex/db"
 	"github.com/cloudwego/eino/schema"
 )
 
@@ -148,7 +148,7 @@ func TestChatMentionWorkerReceivesServerDetails(t *testing.T) {
 	worker := agent.NewWorker(retestProvider{complete: func(_ context.Context, msgs []*schema.Message) (*schema.Message, error) {
 		requests <- msgs
 		return schema.AssistantMessage("已读取引用", nil), nil
-	}}, "test", m.dir, nil, 10000, 1)
+	}}, m.dir, nil, 10000, 1)
 	worker.SetNonStreaming(func() bool { return true })
 	s.engine.SetAuthoritativeAgentResolver(func(*Task) (*agent.Planner, *agent.Worker) {
 		return nil, worker

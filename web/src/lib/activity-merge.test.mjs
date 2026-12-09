@@ -1,4 +1,4 @@
-import { mergeActivities } from "./activity-merge.ts";
+import { mergeActivities, reduceLiveDelta } from "./activity-merge.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -51,4 +51,13 @@ test("merging does not mutate either response and keeps distinct IDs", () => {
   );
   assert.equal(first.length, 1);
   assert.equal(second.length, 2);
+});
+
+test("reduceLiveDelta accumulates same-kind chunks and resets on kind switch", () => {
+  let state = reduceLiveDelta(null, { kind: "thinking", delta: "step 1", worker: "worker" });
+  state = reduceLiveDelta(state, { kind: "thinking", delta: " -> 2" });
+  assert.deepEqual(state, { kind: "thinking", text: "step 1 -> 2", worker: "worker" });
+  state = reduceLiveDelta(state, { kind: "text", delta: "final", worker: "worker" });
+  assert.deepEqual(state, { kind: "text", text: "final", worker: "worker" });
+  assert.deepEqual(reduceLiveDelta(state, { kind: "unknown", delta: "ignored" }), state);
 });

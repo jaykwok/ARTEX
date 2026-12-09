@@ -7,13 +7,12 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"regexp"
-	"strconv"
 	"strings"
 	"sync/atomic"
 
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
+	einomodel "github.com/jaykwok/artex/internal/einoruntime/model"
 )
 
 // Compile-time check that *Pool implements Eino's ToolCallingChatModel.
@@ -256,19 +255,6 @@ func rotateGroups(in []*Member, n uint64) []*Member {
 	return out
 }
 
-// statusRe pulls the HTTP status out of error text formatted as "...status <code>...".
-var statusRe = regexp.MustCompile(`status (\d{3})`)
-
-// statusOf returns the HTTP status carried by err, or 0 if it isn't one.
-func statusOf(err error) int {
-	m := statusRe.FindStringSubmatch(err.Error())
-	if m == nil {
-		return 0
-	}
-	code, _ := strconv.Atoi(m[1])
-	return code
-}
-
 // shouldFailover reports whether err justifies trying the next profile.
 func shouldFailover(ctx context.Context, err error) bool {
 	if err == nil {
@@ -277,7 +263,10 @@ func shouldFailover(ctx context.Context, err error) bool {
 	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
-	switch code := statusOf(err); {
+	if einomodel.IsQuotaExhausted(err) {
+		return true
+	}
+	switch code := einomodel.StatusCode(err); {
 	case code == 0:
 		return true // no status → transport-level failure (reset / DNS / timeout)
 	case code == 400:
@@ -292,7 +281,10 @@ func shouldFailover(ctx context.Context, err error) bool {
 
 // isHardFailure reports whether the failure is deterministic rather than transient.
 func isHardFailure(err error) bool {
-	switch statusOf(err) {
+	if einomodel.IsQuotaExhausted(err) {
+		return true
+	}
+	switch einomodel.StatusCode(err) {
 	case 401, 402, 403, 404:
 		return true
 	}

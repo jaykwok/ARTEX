@@ -6,8 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
+	"github.com/jaykwok/artex/agent"
+	"github.com/jaykwok/artex/db"
 )
 
 // TestAssembleVisibleSkill verifies a filesystem skill made visible to an agent is
@@ -35,8 +35,8 @@ func TestAssembleVisibleSkill(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	wireAgentAugment(pg, skillDir, nil)
-	t.Cleanup(func() { agent.ToolAugment = nil })
+	augment := buildAgentAugment(pg, skillDir, newMCPSchemaStore(), nil)
+	ctx := agent.WithRuntimeHooks(context.Background(), &agent.RuntimeHooks{ToolAugment: augment})
 
 	ag, _ := pg.GetAgentByKey("planner")
 	if ag == nil {
@@ -50,7 +50,7 @@ func TestAssembleVisibleSkill(t *testing.T) {
 	t.Cleanup(func() { _ = pg.SetAgentSkillVisibility(ag.ID, orig) })
 
 	// before: skill not visible -> no SkillCatalog entry
-	_, def, cleanup := agent.ToolAugment(context.Background(), "planner")
+	_, def, cleanup := augment(ctx, "planner")
 	cleanup()
 	if def.SkillCatalog != nil && len(def.SkillCatalog.Entries()) > 0 {
 		t.Fatalf("expected no visible skills before toggle, got %d", len(def.SkillCatalog.Entries()))
@@ -63,7 +63,7 @@ func TestAssembleVisibleSkill(t *testing.T) {
 	t.Cleanup(func() { _ = pg.ToggleSkillVisibility(ag.ID, skillName, false) })
 
 	// after: skill appears in SkillCatalog
-	_, def, cleanup = agent.ToolAugment(context.Background(), "planner")
+	_, def, cleanup = augment(ctx, "planner")
 	defer cleanup()
 	if def.SkillCatalog == nil {
 		t.Fatalf("expected SkillCatalog after making the skill visible")
@@ -73,7 +73,7 @@ func TestAssembleVisibleSkill(t *testing.T) {
 	}
 
 	// AugmentTools propagates SkillCatalog cleanly
-	_, def2, c2 := agent.AugmentTools(context.Background(), "planner", nil)
+	_, def2, c2 := agent.AugmentTools(ctx, "planner", nil)
 	defer c2()
 	if def2.SkillCatalog == nil {
 		t.Fatalf("AugmentTools should surface SkillCatalog")

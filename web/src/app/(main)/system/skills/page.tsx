@@ -1,5 +1,3 @@
-"use client";
-
 import * as React from "react";
 import { toast } from "sonner";
 import {
@@ -42,7 +40,7 @@ import {
 } from "@/components/ui/sheet";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { cn } from "@/lib/utils";
-import { api } from "@/lib/api";
+import { ApiError, api } from "@/lib/api";
 import type { Agent, SkillItem, MCPServer, SkillCall, MissingSkill } from "@/lib/types";
 
 function fmtTime(ts?: string) {
@@ -309,7 +307,6 @@ export default function SkillsPage() {
   // inline create — using a ref to avoid stale closure in onBlur
   const [creating, setCreating] = React.useState<Creating>(null);
   const [newEntryName, setNewEntryName] = React.useState("");
-  const inlineRef = React.useRef<HTMLInputElement>(null);
   // cancelRef prevents onBlur from committing when Escape was pressed
   const cancelRef = React.useRef(false);
 
@@ -347,11 +344,11 @@ export default function SkillsPage() {
     api.missingSkills().then(setMissing).catch((err: unknown) => toast.error(err instanceof Error ? err.message : "加载失败，请重试"));
     api.skills().then((ss) => {
       setSkills(ss);
-      ss.forEach((s) =>
-        api.skillVisibility(s.name)
+      for (const s of ss) {
+        void api.skillVisibility(s.name)
           .then((ids) => setVisibility((v) => ({ ...v, [s.name]: ids })))
-          .catch((err: unknown) => toast.error(err instanceof Error ? err.message : "加载失败，请重试")),
-      );
+          .catch((err: unknown) => toast.error(err instanceof Error ? err.message : "加载失败，请重试"));
+      }
     }).catch((err: unknown) => toast.error(err instanceof Error ? err.message : "加载失败，请重试"));
   }, []);
 
@@ -366,8 +363,8 @@ export default function SkillsPage() {
       load();
     } catch (e) {
       const msg = (e as Error).message;
-      // offer overwrite when the skill already exists
-      if (!overwrite && msg.includes("已存在")) {
+      // offer overwrite when the skill already exists (HTTP 409 Conflict)
+      if (!overwrite && e instanceof ApiError && e.status === 409) {
         if (window.confirm(`${msg}\n\n是否覆盖同名 Skill？`)) {
           await uploadZip(file, true);
           return;
@@ -382,15 +379,8 @@ export default function SkillsPage() {
   function onUploadPick(e: React.ChangeEvent<HTMLInputElement>) {
     const f = e.target.files?.[0];
     e.target.value = ""; // reset so picking the same file again re-fires
-    if (f) uploadZip(f);
+    if (f) void uploadZip(f);
   }
-
-  React.useEffect(() => {
-    if (creating) {
-      // Small timeout so the element is actually in the DOM before focusing
-      setTimeout(() => inlineRef.current?.focus(), 20);
-    }
-  }, [creating]);
 
   // Sync detail-panel MCP state when the selected skill changes.
   React.useEffect(() => {
@@ -603,7 +593,9 @@ export default function SkillsPage() {
           : <FileTextIcon className="size-3.5 shrink-0 text-muted-foreground" />
         }
         <Input
-          ref={inlineRef}
+          ref={(el) => {
+            el?.focus();
+          }}
           className="h-6 flex-1 px-1 py-0 font-mono text-xs"
           placeholder={creating?.kind === "dir" ? "folder-name" : "filename.py"}
           value={newEntryName}
@@ -629,29 +621,32 @@ export default function SkillsPage() {
         const open = expanded.has(key);
         return (
           <div key={node.path}>
-            <div
-              className="group relative flex cursor-pointer select-none items-center gap-1 rounded py-0.5 pr-1 text-sm hover:bg-muted"
-              style={{ paddingLeft: baseIndent }}
-              onClick={() => toggleExpanded(key)}
-            >
-              <ChevronRightIcon className={cn("size-3.5 shrink-0 transition-transform", open && "rotate-90")} />
-              {open
-                ? <FolderOpenIcon className="size-3.5 shrink-0 text-amber-500" />
-                : <FolderIcon className="size-3.5 shrink-0 text-amber-500" />
-              }
-              <span className="min-w-0 flex-1 truncate" title={node.path}>{node.name}</span>
+            <div className="group relative flex select-none items-center rounded text-sm hover:bg-muted">
+              <button
+                type="button"
+                className="flex min-w-0 flex-1 cursor-pointer items-center gap-1 py-0.5 pr-1 text-left"
+                style={{ paddingLeft: baseIndent }}
+                onClick={() => toggleExpanded(key)}
+              >
+                <ChevronRightIcon className={cn("size-3.5 shrink-0 transition-transform", open && "rotate-90")} />
+                {open
+                  ? <FolderOpenIcon className="size-3.5 shrink-0 text-amber-500" />
+                  : <FolderIcon className="size-3.5 shrink-0 text-amber-500" />
+                }
+                <span className="min-w-0 flex-1 truncate" title={node.path}>{node.name}</span>
+              </button>
               {/* Absolute so a long name can never push the actions out of view */}
               <span className="absolute inset-y-0 right-1 hidden items-center gap-0.5 rounded bg-muted pl-1 group-hover:flex">
                 <Button size="icon" variant="ghost" className="size-5" title="新建文件"
-                  onClick={(e) => { e.stopPropagation(); startCreate(skill, node.path, "file"); }}>
+                  onClick={() => startCreate(skill, node.path, "file")}>
                   <FilePlusIcon className="size-3 text-muted-foreground" />
                 </Button>
                 <Button size="icon" variant="ghost" className="size-5" title="新建文件夹"
-                  onClick={(e) => { e.stopPropagation(); startCreate(skill, node.path, "dir"); }}>
+                  onClick={() => startCreate(skill, node.path, "dir")}>
                   <FolderPlusIcon className="size-3 text-muted-foreground" />
                 </Button>
                 <Button size="icon" variant="ghost" className="size-5" title="删除文件夹"
-                  onClick={(e) => { e.stopPropagation(); setPendingDelete({ kind: "dir", skill, path: node.path }); }}>
+                  onClick={() => setPendingDelete({ kind: "dir", skill, path: node.path })}>
                   <Trash2Icon className="size-3 text-destructive" />
                 </Button>
               </span>
@@ -673,21 +668,26 @@ export default function SkillsPage() {
         <div
           key={node.path}
           className={cn(
-            "group relative flex cursor-pointer select-none items-center gap-1 rounded py-0.5 pr-1 text-sm",
+            "group relative flex select-none items-center rounded text-sm",
             isSelected ? "bg-accent text-accent-foreground" : "hover:bg-muted",
           )}
-          style={{ paddingLeft: baseIndent + 16 }}
-          onClick={() => setSelected({ skill, path: node.path })}
         >
-          <FileTextIcon className="size-3.5 shrink-0 text-muted-foreground" />
-          <span className="min-w-0 flex-1 truncate font-mono text-xs" title={node.path}>{node.name}</span>
+          <button
+            type="button"
+            className="flex min-w-0 flex-1 cursor-pointer items-center gap-1 py-0.5 pr-1 text-left"
+            style={{ paddingLeft: baseIndent + 16 }}
+            onClick={() => setSelected({ skill, path: node.path })}
+          >
+            <FileTextIcon className="size-3.5 shrink-0 text-muted-foreground" />
+            <span className="min-w-0 flex-1 truncate font-mono text-xs" title={node.path}>{node.name}</span>
+          </button>
           <span className={cn(
             "absolute inset-y-0 right-1 hidden items-center rounded pl-1 group-hover:flex",
             isSelected ? "bg-accent" : "bg-muted",
           )}>
             <Button size="icon" variant="ghost" className="size-5"
               title="删除文件"
-              onClick={(e) => { e.stopPropagation(); setPendingDelete({ kind: "file", skill, path: node.path }); }}>
+              onClick={() => setPendingDelete({ kind: "file", skill, path: node.path })}>
               <Trash2Icon className="size-3 text-destructive" />
             </Button>
           </span>
@@ -762,7 +762,7 @@ export default function SkillsPage() {
           {/* Radix viewport wraps children in a display:table div that grows with
               content — force it to block so long names truncate instead of
               widening the rows past the sidebar. */}
-          <ScrollArea className="flex-1 [&>[data-slot=scroll-area-viewport]>div]:!block">
+          <ScrollArea contentBlock className="flex-1">
             <div className="p-1">
               {skills.map((s) => {
                 const isOpen = expanded.has(s.name);
@@ -773,42 +773,47 @@ export default function SkillsPage() {
                     {/* skill 根节点 */}
                     <div
                       className={cn(
-                        "group relative flex cursor-pointer select-none items-center gap-1 rounded px-2 py-1 text-sm",
+                        "group relative flex select-none items-center rounded text-sm",
                         isSkillSelected ? "bg-accent text-accent-foreground" : "hover:bg-muted",
                       )}
-                      onClick={() => {
-                        toggleExpanded(s.name);
-                        setSelected({ skill: s.name, path: null });
-                      }}
                     >
-                      <ChevronRightIcon className={cn("size-3.5 shrink-0 transition-transform", isOpen && "rotate-90")} />
-                      {isOpen
-                        ? <FolderOpenIcon className="size-3.5 shrink-0 text-blue-500" />
-                        : <FolderIcon className="size-3.5 shrink-0 text-blue-500" />
-                      }
-                      <span className="min-w-0 flex-1 truncate font-semibold" title={s.name}>{s.name}</span>
-                      {s.calls > 0 && (
-                        <span
-                          className="shrink-0 rounded bg-muted px-1 text-[10px] tabular-nums text-muted-foreground"
-                          title={`被调用 ${s.calls} 次 · 最近 ${fmtTime(s.last_used)}`}
-                        >
-                          {s.calls}
-                        </span>
-                      )}
+                      <button
+                        type="button"
+                        className="flex min-w-0 flex-1 cursor-pointer items-center gap-1 px-2 py-1 text-left"
+                        onClick={() => {
+                          toggleExpanded(s.name);
+                          setSelected({ skill: s.name, path: null });
+                        }}
+                      >
+                        <ChevronRightIcon className={cn("size-3.5 shrink-0 transition-transform", isOpen && "rotate-90")} />
+                        {isOpen
+                          ? <FolderOpenIcon className="size-3.5 shrink-0 text-blue-500" />
+                          : <FolderIcon className="size-3.5 shrink-0 text-blue-500" />
+                        }
+                        <span className="min-w-0 flex-1 truncate font-semibold" title={s.name}>{s.name}</span>
+                        {s.calls > 0 && (
+                          <span
+                            className="shrink-0 rounded bg-muted px-1 text-[10px] tabular-nums text-muted-foreground"
+                            title={`被调用 ${s.calls} 次 · 最近 ${fmtTime(s.last_used)}`}
+                          >
+                            {s.calls}
+                          </span>
+                        )}
+                      </button>
                       <span className={cn(
                         "absolute inset-y-0 right-1 hidden items-center gap-0.5 rounded pl-1 group-hover:flex",
                         isSkillSelected ? "bg-accent" : "bg-muted",
                       )}>
                         <Button size="icon" variant="ghost" className="size-5" title="新建文件"
-                          onClick={(e) => { e.stopPropagation(); startCreate(s.name, "", "file"); }}>
+                          onClick={() => startCreate(s.name, "", "file")}>
                           <FilePlusIcon className="size-3 text-muted-foreground" />
                         </Button>
                         <Button size="icon" variant="ghost" className="size-5" title="新建文件夹"
-                          onClick={(e) => { e.stopPropagation(); startCreate(s.name, "", "dir"); }}>
+                          onClick={() => startCreate(s.name, "", "dir")}>
                           <FolderPlusIcon className="size-3 text-muted-foreground" />
                         </Button>
                         <Button size="icon" variant="ghost" className="size-5" title="删除 Skill"
-                          onClick={(e) => { e.stopPropagation(); setPendingDelete({ kind: "skill", skill: s.name }); }}>
+                          onClick={() => setPendingDelete({ kind: "skill", skill: s.name })}>
                           <Trash2Icon className="size-3 text-destructive" />
                         </Button>
                       </span>
@@ -924,15 +929,19 @@ export default function SkillsPage() {
                       <p className="text-xs text-muted-foreground">暂无 MCP，可在「MCP」页添加。</p>
                     ) : (
                       <div className="flex flex-wrap gap-x-4 gap-y-2">
-                        {mcpOptions.map((m) => (
-                          <label key={m.id} className="flex cursor-pointer items-center gap-2 text-sm">
-                            <Checkbox
-                              checked={detailMcps.includes(m.name)}
-                              onCheckedChange={(on) => toggleSkillMcp(selectedSkill.name, m.name, !!on)}
-                            />
-                            {m.name}
-                          </label>
-                        ))}
+                        {mcpOptions.map((m) => {
+                          const cbId = `skill-detail-mcp-${m.id}`;
+                          return (
+                            <label key={m.id} htmlFor={cbId} className="flex cursor-pointer items-center gap-2 text-sm">
+                              <Checkbox
+                                id={cbId}
+                                checked={detailMcps.includes(m.name)}
+                                onCheckedChange={(on) => toggleSkillMcp(selectedSkill.name, m.name, !!on)}
+                              />
+                              {m.name}
+                            </label>
+                          );
+                        })}
                       </div>
                     )}
                   </div>
@@ -940,15 +949,19 @@ export default function SkillsPage() {
                   <div className="space-y-2">
                     <Label className="text-xs text-muted-foreground">可见性（按 Agent 授权）</Label>
                     <div className="space-y-2">
-                      {agents.map((a) => (
-                        <label key={a.key} className="flex cursor-pointer items-center gap-2 text-sm">
-                          <Checkbox
-                            checked={(visibility[selectedSkill.name] ?? []).includes(a.id)}
-                            onCheckedChange={() => toggleVisibility(selectedSkill.name, a.id, a.name)}
-                          />
-                          {a.name}
-                        </label>
-                      ))}
+                      {agents.map((a) => {
+                        const cbId = `skill-detail-agent-${a.key}`;
+                        return (
+                          <label key={a.key} htmlFor={cbId} className="flex cursor-pointer items-center gap-2 text-sm">
+                            <Checkbox
+                              id={cbId}
+                              checked={(visibility[selectedSkill.name] ?? []).includes(a.id)}
+                              onCheckedChange={() => toggleVisibility(selectedSkill.name, a.id, a.name)}
+                            />
+                            {a.name}
+                          </label>
+                        );
+                      })}
                       {agents.length === 0 && (
                         <span className="text-xs text-muted-foreground">（暂无 Agent）</span>
                       )}
@@ -1078,17 +1091,21 @@ export default function SkillsPage() {
                 <p className="text-xs text-muted-foreground">暂无 MCP，可在「MCP」页添加。</p>
               ) : (
                 <div className="flex flex-col gap-2">
-                  {mcpOptions.map((m) => (
-                    <label key={m.id} className="flex cursor-pointer items-center gap-2 text-sm">
-                      <Checkbox
-                        checked={newMcps.includes(m.name)}
-                        onCheckedChange={(on) =>
-                          setNewMcps((cur) => on ? [...cur, m.name] : cur.filter((n) => n !== m.name))
-                        }
-                      />
-                      {m.name}
-                    </label>
-                  ))}
+                  {mcpOptions.map((m) => {
+                    const cbId = `skill-new-mcp-${m.id}`;
+                    return (
+                      <label key={m.id} htmlFor={cbId} className="flex cursor-pointer items-center gap-2 text-sm">
+                        <Checkbox
+                          id={cbId}
+                          checked={newMcps.includes(m.name)}
+                          onCheckedChange={(on) =>
+                            setNewMcps((cur) => on ? [...cur, m.name] : cur.filter((n) => n !== m.name))
+                          }
+                        />
+                        {m.name}
+                      </label>
+                    );
+                  })}
                 </div>
               )}
             </TabsContent>
@@ -1100,17 +1117,21 @@ export default function SkillsPage() {
                 <p className="text-xs text-muted-foreground">（暂无 Agent）</p>
               ) : (
                 <div className="flex flex-col gap-2">
-                  {agents.map((a) => (
-                    <label key={a.key} className="flex cursor-pointer items-center gap-2 text-sm">
-                      <Checkbox
-                        checked={newVisibility.includes(a.id)}
-                        onCheckedChange={(on) =>
-                          setNewVisibility((cur) => on ? [...cur, a.id] : cur.filter((id) => id !== a.id))
-                        }
-                      />
-                      {a.name}
-                    </label>
-                  ))}
+                  {agents.map((a) => {
+                    const cbId = `skill-new-agent-${a.key}`;
+                    return (
+                      <label key={a.key} htmlFor={cbId} className="flex cursor-pointer items-center gap-2 text-sm">
+                        <Checkbox
+                          id={cbId}
+                          checked={newVisibility.includes(a.id)}
+                          onCheckedChange={(on) =>
+                            setNewVisibility((cur) => on ? [...cur, a.id] : cur.filter((id) => id !== a.id))
+                          }
+                        />
+                        {a.name}
+                      </label>
+                    );
+                  })}
                 </div>
               )}
             </TabsContent>

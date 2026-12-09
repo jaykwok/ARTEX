@@ -1,11 +1,8 @@
 package agent
 
 import (
-	"encoding/json"
 	"sort"
 	"strings"
-
-	"github.com/cloudwego/eino/schema"
 )
 
 // renderDeferredToolsBlock renders the <available-deferred-tools> prompt block
@@ -58,34 +55,4 @@ func deferredSystem(sysText string, def DeferredInfo) (system []string, boundary
 	system = []string{sysText, block}
 	boundary = len(system) // b >= len → whole system prompt cached
 	return system, boundary
-}
-
-// seedUnlockFromHistory replays prior skill invocations in Eino message history.
-func seedUnlockFromHistory(msgs []*schema.Message, unlockSkill func(string)) {
-	if unlockSkill == nil {
-		return
-	}
-	for _, m := range msgs {
-		if m == nil || m.Role != schema.Assistant {
-			continue
-		}
-		for _, tc := range m.ToolCalls {
-			if tc.Function.Name != "Skill" && tc.Function.Name != "skill" {
-				continue
-			}
-			var in struct {
-				Name  string `json:"name"`
-				Skill string `json:"skill"`
-			}
-			if json.Unmarshal([]byte(tc.Function.Arguments), &in) == nil {
-				name := strings.TrimSpace(in.Name)
-				if name == "" {
-					name = strings.TrimSpace(in.Skill)
-				}
-				if name != "" {
-					unlockSkill(name)
-				}
-			}
-		}
-	}
 }

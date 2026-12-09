@@ -3,6 +3,8 @@ package db
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
+	"strings"
 	"time"
 )
 
@@ -189,8 +191,32 @@ ORDER BY n.id`, lastID)
 	return out, rows.Err()
 }
 
-// TimedOutTasksSince returns tasks that reached status='timeout' with id > lastID,
-// ordered by id (monotonic watermark → no double-fire across restarts).
+// TimedOutTasks returns all live tasks currently in status='timeout' (the
+// scheduler tracks already-fired task IDs in a persisted set so out-of-order
+// timeouts cannot be dropped by a monotonic watermark).
+func (d *DB) TimedOutTasks() ([]TaskEvent, error) {
+	rows, err := d.Query(`
+SELECT id, description, goal FROM tasks
+WHERE status='timeout' AND deleted_at IS NULL
+ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []TaskEvent{}
+	for rows.Next() {
+		var e TaskEvent
+		if err := rows.Scan(&e.NodeID, &e.TaskDesc, &e.TaskGoal); err != nil {
+			return nil, err
+		}
+		e.TaskID = e.NodeID
+		e.Summary = e.TaskGoal
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// TimedOutTasksSince returns tasks that reached status='timeout' with id > lastID.
 func (d *DB) TimedOutTasksSince(lastID int64) ([]TaskEvent, error) {
 	rows, err := d.Query(`
 SELECT id, description, goal FROM tasks
@@ -236,6 +262,62 @@ ORDER BY id`, lastID)
 		out = append(out, e)
 	}
 	return out, rows.Err()
+}
+
+// NewToolCallsMatching advances the tool_result activity watermark above lastID
+// and loads paired tool_use/tool_result details ONLY for rows whose tool name
+// matches toolNames (case-insensitive). When toolNames is empty, it only
+// advances maxID without reading any detail blobs.
+func (d *DB) NewToolCallsMatching(lastID int64, toolNames []string) ([]TaskEvent, int64, error) {
+	var maxID int64
+	if err := d.QueryRow(`
+SELECT COALESCE(MAX(r.id), $1)
+FROM activity r
+JOIN tasks t ON t.exploration_id = r.exploration_id
+WHERE r.kind='tool_result' AND r.id > $1 AND r.tool <> '' AND t.deleted_at IS NULL`, lastID).Scan(&maxID); err != nil {
+		return nil, lastID, err
+	}
+	if maxID <= lastID || len(toolNames) == 0 {
+		return nil, maxID, nil
+	}
+	seen := make(map[string]bool, len(toolNames))
+	args := make([]any, 0, len(toolNames)+2)
+	args = append(args, lastID, maxID)
+	placeholders := make([]string, 0, len(toolNames))
+	for _, n := range toolNames {
+		ln := strings.ToLower(strings.TrimSpace(n))
+		if ln == "" || seen[ln] {
+			continue
+		}
+		seen[ln] = true
+		args = append(args, ln)
+		placeholders = append(placeholders, fmt.Sprintf("$%d", len(args)))
+	}
+	if len(placeholders) == 0 {
+		return nil, maxID, nil
+	}
+	q := `
+SELECT r.id, t.id, t.description, t.goal, r.tool, COALESCE(u.detail,''), COALESCE(r.detail,''), r.is_error
+FROM activity r
+JOIN tasks t ON t.exploration_id = r.exploration_id
+LEFT JOIN activity u ON u.exploration_id = r.exploration_id AND u.tool_use_id = r.tool_use_id AND u.kind='tool_use'
+WHERE r.kind='tool_result' AND r.id > $1 AND r.id <= $2 AND t.deleted_at IS NULL
+  AND LOWER(r.tool) IN (` + strings.Join(placeholders, ",") + `)
+ORDER BY r.id`
+	rows, err := d.Query(q, args...)
+	if err != nil {
+		return nil, maxID, err
+	}
+	defer rows.Close()
+	out := []TaskEvent{}
+	for rows.Next() {
+		var e TaskEvent
+		if err := rows.Scan(&e.NodeID, &e.TaskID, &e.TaskDesc, &e.TaskGoal, &e.Tool, &e.ToolInput, &e.ToolOutput, &e.ToolIsErr); err != nil {
+			return nil, maxID, err
+		}
+		out = append(out, e)
+	}
+	return out, maxID, rows.Err()
 }
 
 // NewToolCallsSince returns completed tool calls (a tool_result row) with activity

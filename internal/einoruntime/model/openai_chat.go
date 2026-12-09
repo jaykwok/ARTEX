@@ -97,9 +97,27 @@ func (m *ChatModel) buildOpenAIChatBody(input []*schema.Message, rc resolvedCall
 			msgs = append(msgs, oaMessage{Role: "system", Content: strings.Join(parts, "\n\n")})
 		}
 	}
+	var pendingToolImages []map[string]any
+	flushToolImages := func() {
+		if len(pendingToolImages) == 0 {
+			return
+		}
+		parts := make([]map[string]any, 0, len(pendingToolImages)+1)
+		parts = append(parts, map[string]any{
+			"type": "text",
+			"text": "[工具返回的图片内容，请结合上方工具输出直接查看分析]",
+		})
+		parts = append(parts, pendingToolImages...)
+		msgs = append(msgs, oaMessage{Role: "user", Content: parts})
+		pendingToolImages = nil
+	}
+
 	for _, msg := range convMsgs {
 		if msg == nil {
 			continue
+		}
+		if msg.Role != schema.Tool {
+			flushToolImages()
 		}
 		switch msg.Role {
 		case schema.System:
@@ -109,6 +127,9 @@ func (m *ChatModel) buildOpenAIChatBody(input []*schema.Message, rc resolvedCall
 		case schema.User:
 			if len(msg.UserInputMultiContent) > 0 {
 				var parts []map[string]any
+				if msg.Content != "" {
+					parts = append(parts, map[string]any{"type": "text", "text": msg.Content})
+				}
 				for _, p := range msg.UserInputMultiContent {
 					switch p.Type {
 					case schema.ChatMessagePartTypeText:
@@ -116,23 +137,11 @@ func (m *ChatModel) buildOpenAIChatBody(input []*schema.Message, rc resolvedCall
 							parts = append(parts, map[string]any{"type": "text", "text": p.Text})
 						}
 					case schema.ChatMessagePartTypeImageURL:
-						if p.Image != nil {
-							imgURL := ""
-							if p.Image.URL != nil && *p.Image.URL != "" {
-								imgURL = *p.Image.URL
-							} else if p.Image.Base64Data != nil && *p.Image.Base64Data != "" {
-								mt := p.Image.MIMEType
-								if mt == "" {
-									mt = "image/jpeg"
-								}
-								imgURL = "data:" + mt + ";base64," + *p.Image.Base64Data
-							}
-							if imgURL != "" {
-								parts = append(parts, map[string]any{
-									"type":      "image_url",
-									"image_url": map[string]any{"url": imgURL},
-								})
-							}
+						if imgURL := imageDataURL(p.Image); imgURL != "" {
+							parts = append(parts, map[string]any{
+								"type":      "image_url",
+								"image_url": map[string]any{"url": imgURL},
+							})
 						}
 					}
 				}
@@ -146,6 +155,16 @@ func (m *ChatModel) buildOpenAIChatBody(input []*schema.Message, rc resolvedCall
 				ToolCallID: msg.ToolCallID,
 				Content:    messageText(msg),
 			})
+			for _, p := range msg.UserInputMultiContent {
+				if p.Type == schema.ChatMessagePartTypeImageURL {
+					if imgURL := imageDataURL(p.Image); imgURL != "" {
+						pendingToolImages = append(pendingToolImages, map[string]any{
+							"type":      "image_url",
+							"image_url": map[string]any{"url": imgURL},
+						})
+					}
+				}
+			}
 		case schema.Assistant:
 			om := oaMessage{
 				Role:             "assistant",
@@ -168,6 +187,7 @@ func (m *ChatModel) buildOpenAIChatBody(input []*schema.Message, rc resolvedCall
 			msgs = append(msgs, om)
 		}
 	}
+	flushToolImages()
 
 	req := oaRequest{
 		Model:           rc.modelName,
@@ -193,6 +213,10 @@ func (m *ChatModel) buildOpenAIChatBody(input []*schema.Message, rc resolvedCall
 	}
 	if effThinking != "" {
 		req.Thinking = &oaThinking{Type: effThinking}
+	}
+	if effThinking == "disabled" {
+		// Some gateways reject reasoning_effort when thinking is off.
+		req.ReasoningEffort = ""
 	}
 	if len(rc.tools) > 0 {
 		req.Tools = make([]oaTool, 0, len(rc.tools))
@@ -302,6 +326,7 @@ func (m *ChatModel) generateOpenAIChatOnce(ctx context.Context, payload []byte) 
 			FinishReason string `json:"finish_reason"`
 			Message      struct {
 				Content          string `json:"content"`
+				Refusal          string `json:"refusal"`
 				ReasoningContent string `json:"reasoning_content"`
 				Reasoning        string `json:"reasoning"`
 				ReasoningText    string `json:"reasoning_text"`
@@ -333,6 +358,9 @@ func (m *ChatModel) generateOpenAIChatOnce(ctx context.Context, payload []byte) 
 		ch := parsed.Choices[0]
 		finish = ch.FinishReason
 		msg.Content = ch.Message.Content
+		if strings.TrimSpace(msg.Content) == "" && ch.Message.Refusal != "" {
+			msg.Content = ch.Message.Refusal
+		}
 		msg.ReasoningContent = pickReasoningAlias(
 			ch.Message.ReasoningContent,
 			ch.Message.Reasoning,
@@ -425,6 +453,7 @@ func streamOpenAIChatBody(ctx context.Context, body io.Reader, sw *schema.Stream
 				FinishReason string `json:"finish_reason"`
 				Delta        struct {
 					Content          string `json:"content"`
+					Refusal          string `json:"refusal"`
 					ReasoningContent string `json:"reasoning_content"`
 					Reasoning        string `json:"reasoning"`
 					ReasoningText    string `json:"reasoning_text"`
@@ -457,6 +486,9 @@ func streamOpenAIChatBody(ctx context.Context, body io.Reader, sw *schema.Stream
 			ch := frame.Choices[0]
 			finish = ch.FinishReason
 			msg.Content = ch.Delta.Content
+			if msg.Content == "" && ch.Delta.Refusal != "" {
+				msg.Content = ch.Delta.Refusal
+			}
 			msg.ReasoningContent = pickReasoningAlias(
 				ch.Delta.ReasoningContent,
 				ch.Delta.Reasoning,

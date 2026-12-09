@@ -5,9 +5,9 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
-	einotools "github.com/Autumn-27/artex/internal/einoruntime/tools"
+	"github.com/jaykwok/artex/agent"
+	"github.com/jaykwok/artex/db"
+	einotools "github.com/jaykwok/artex/internal/einoruntime/tools"
 	einotool "github.com/cloudwego/eino/components/tool"
 )
 
@@ -33,8 +33,7 @@ func TestWireTools(t *testing.T) {
 	}
 	defer pg.Close()
 
-	wireTools(pg, nil)
-	t.Cleanup(func() { agent.ToolResolve = nil })
+	resolve := seedToolsAndResolver(pg, nil)
 	t.Setenv("AGENT_CORE_DISABLE_INTERACTIVE_SHELL", "1")
 
 	rf, err := pg.GetTool("record_fact")
@@ -46,7 +45,7 @@ func TestWireTools(t *testing.T) {
 	base := append(ts.WorkerTools(), einotools.DefaultTools(einotools.Config{})...)
 	ctx := context.Background()
 
-	worker := names(agent.ToolResolve(ctx, "worker", base))
+	worker := names(resolve(ctx, "worker", base))
 	if _, ok := worker["record_fact"]; !ok {
 		t.Error("worker lost record_fact")
 	}
@@ -59,7 +58,7 @@ func TestWireTools(t *testing.T) {
 			t.Error("Bash should pass through undecorated, but description changed")
 		}
 	}
-	planner := names(agent.ToolResolve(ctx, "planner", base))
+	planner := names(resolve(ctx, "planner", base))
 	if _, ok := planner["record_fact"]; ok {
 		t.Error("planner should not get record_fact (not bound)")
 	}
@@ -77,7 +76,7 @@ func TestWireTools(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	worker2 := names(agent.ToolResolve(ctx, "worker", base))
+	worker2 := names(resolve(ctx, "worker", base))
 	got := worker2["record_fact"]
 	if got == nil {
 		t.Fatal("record_fact missing after edit")

@@ -8,10 +8,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/intercept"
-	einomodel "github.com/Autumn-27/artex/internal/einoruntime/model"
+	"github.com/jaykwok/artex/agent"
+	"github.com/jaykwok/artex/db"
+	"github.com/jaykwok/artex/intercept"
+	einomodel "github.com/jaykwok/artex/internal/einoruntime/model"
 )
 
 // Opt-in model regression: sends synthetic review inputs only, never executes

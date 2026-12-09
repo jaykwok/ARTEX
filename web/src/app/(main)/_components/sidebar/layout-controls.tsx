@@ -1,5 +1,3 @@
-"use client";
-
 import { Settings } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
@@ -8,13 +6,21 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { type FontKey, fontOptions } from "@/lib/fonts/registry";
-import type { ContentLayout, NavbarStyle, SidebarCollapsible, SidebarVariant } from "@/lib/preferences/layout";
+import {
+  type ContentLayout,
+  type NavbarStyle,
+  type SidebarCollapsible,
+  type SidebarVariant,
+  UI_SCALE_OPTIONS,
+  type UIScale,
+} from "@/lib/preferences/layout";
 import {
   applyContentLayout,
   applyFont,
   applyNavbarStyle,
   applySidebarCollapsible,
   applySidebarVariant,
+  applyUIScale,
 } from "@/lib/preferences/layout-utils";
 import { PREFERENCE_DEFAULTS } from "@/lib/preferences/preferences-config";
 import { persistPreference } from "@/lib/preferences/preferences-storage";
@@ -38,6 +44,8 @@ export function LayoutControls() {
   const setSidebarCollapsible = usePreferencesStore((s) => s.setSidebarCollapsible);
   const font = usePreferencesStore((s) => s.font);
   const setFont = usePreferencesStore((s) => s.setFont);
+  const uiScale = usePreferencesStore((s) => s.uiScale);
+  const setUIScale = usePreferencesStore((s) => s.setUIScale);
 
   const onThemePresetChange = (preset: ThemePreset) => {
     applyThemePreset(preset);
@@ -86,6 +94,13 @@ export function LayoutControls() {
     void persistPreference("font", value);
   };
 
+  const onUIScaleChange = (value: UIScale | "") => {
+    if (!value) return;
+    applyUIScale(value);
+    setUIScale(value);
+    void persistPreference("ui_scale", value);
+  };
+
   const handleRestore = () => {
     onThemePresetChange(PREFERENCE_DEFAULTS.theme_preset);
     onThemeModeChange(PREFERENCE_DEFAULTS.theme_mode);
@@ -94,6 +109,7 @@ export function LayoutControls() {
     onSidebarStyleChange(PREFERENCE_DEFAULTS.sidebar_variant);
     onSidebarCollapseModeChange(PREFERENCE_DEFAULTS.sidebar_collapsible);
     onFontChange(PREFERENCE_DEFAULTS.font);
+    onUIScaleChange(PREFERENCE_DEFAULTS.ui_scale);
   };
 
   return (
@@ -146,6 +162,24 @@ export function LayoutControls() {
                     {fontOptions.map((font) => (
                       <SelectItem key={font.key} className="text-xs" value={font.key}>
                         {font.label}
+                      </SelectItem>
+                    ))}
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div className="space-y-1">
+              <Label className="font-medium text-xs">界面缩放</Label>
+              <Select value={uiScale} onValueChange={onUIScaleChange}>
+                <SelectTrigger size="sm" className="w-full text-xs">
+                  <SelectValue placeholder="选择缩放" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectGroup>
+                    {UI_SCALE_OPTIONS.map((opt) => (
+                      <SelectItem key={opt.value} className="text-xs" value={opt.value}>
+                        {opt.label}
                       </SelectItem>
                     ))}
                   </SelectGroup>

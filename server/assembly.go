@@ -3,24 +3,27 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"strings"
+	"sync"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/internal/einoruntime/middleware"
-	einotools "github.com/Autumn-27/artex/internal/einoruntime/tools"
-	"github.com/Autumn-27/artex/traffic"
+	"github.com/jaykwok/artex/agent"
+	"github.com/jaykwok/artex/db"
+	"github.com/jaykwok/artex/internal/einoruntime/middleware"
+	einotools "github.com/jaykwok/artex/internal/einoruntime/tools"
+	"github.com/jaykwok/artex/traffic"
 	einotool "github.com/cloudwego/eino/components/tool"
+	"github.com/cloudwego/eino/schema"
 )
 
-// wireAgentAugment connects the DB agent_visibility table into the Eino agent
+// buildAgentAugment connects the DB agent_visibility table into the Eino agent
 // runtime: an agent's visible skills are loaded into a SkillCatalog for Eino's
 // skill middleware; its visible MCP servers (stdio/http/sse) are connected and
 // mounted as DeferredTools via Eino's toolsearch middleware with skill-gating.
-func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]einotool.BaseTool, map[string][]string)) {
-	agent.ToolAugment = func(ctx context.Context, agentKey string) ([]einotool.BaseTool, agent.DeferredInfo, func()) {
+func buildAgentAugment(pg *db.DB, skillDir string, schemas *mcpSchemaStore, hostTools func() ([]einotool.BaseTool, map[string][]string)) func(ctx context.Context, agentKey string) ([]einotool.BaseTool, agent.DeferredInfo, func()) {
+	return func(ctx context.Context, agentKey string) ([]einotool.BaseTool, agent.DeferredInfo, func()) {
 		a, err := pg.GetAgentByKey(agentKey)
 		if err != nil || a == nil {
 			return nil, agent.DeferredInfo{}, nil
@@ -45,8 +48,10 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]einotool.B
 			}
 		}
 
-		// --- mcp: connect enabled servers that are directly visible to this agent
-		// OR skill-gated (named in a visible skill's mcps field). ---
+		// --- mcp: mount enabled servers that are directly visible to this agent
+		// OR skill-gated (named in a visible skill's mcps field). Uses cached
+		// schemas + lazy per-run connections so turns that never invoke an MCP
+		// tool do not spawn/teardown child processes on every wake-up. ---
 		var closers []io.Closer
 		var deferredTools []einotool.BaseTool
 		serverTools := map[string][]string{}     // server name -> its tool names
@@ -67,20 +72,20 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]einotool.B
 				if !directVisible && !skillGated {
 					continue
 				}
-				cl, err := connectMCP(ctx, m)
+				infos, liveConn, err := loadMCPToolInfos(ctx, schemas, m)
 				if err != nil {
 					log.Printf("[mcp] %s 连接失败: %v", m.Name, err)
 					continue
 				}
-				closers = append(closers, cl)
-				ts, err := cl.Tools(ctx)
-				if err != nil {
-					log.Printf("[mcp] %s tools/list 失败: %v", m.Name, err)
-					continue
+				lc := &lazyMCPConn{srv: m, schemas: schemas}
+				if liveConn != nil {
+					lc.client = liveConn.client
+					lc.tools = liveConn.tools
 				}
-				for _, t := range ts {
-					tName := einotools.ToolName(t)
-					deferredTools = append(deferredTools, t)
+				closers = append(closers, lc)
+				for _, info := range infos {
+					tName := info.Name
+					deferredTools = append(deferredTools, &lazyMCPTool{info: info, conn: lc})
 					serverTools[m.Name] = append(serverTools[m.Name], tName)
 					if skillGated {
 						skillGatedTools[tName] = reqSkills
@@ -100,6 +105,12 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]einotool.B
 					continue
 				}
 				tName := einotools.ToolName(t)
+				// Only expose the analyze_image fallback when the active model is
+				// explicitly marked text-only (supports_vision=false); multimodal
+				// models always read images directly to avoid second-hop distortion.
+				if tName == "analyze_image" && agent.SupportsVisionFrom(ctx) {
+					continue
+				}
 				if boundAgents, isDeferred := deferredBinds[tName]; isDeferred {
 					if !contains(boundAgents, a.Key) {
 						continue
@@ -147,6 +158,163 @@ func idSet(ids []int64) map[int64]bool {
 	return m
 }
 
+// mcpSchemaStore caches discovered Eino ToolInfo schemas per MCP server ID +
+// config fingerprint on each Server instance so subsequent agent turns avoid
+// spawning stdio MCP child processes just to list schemas for deferred tool_search,
+// and CRUD/refresh operations can explicitly invalidate stale entries.
+type mcpSchemaStore struct {
+	mu   sync.RWMutex
+	byID map[int64]cachedMCPSchema
+}
+
+type cachedMCPSchema struct {
+	fingerprint string
+	infos       []*schema.ToolInfo
+}
+
+func newMCPSchemaStore() *mcpSchemaStore {
+	return &mcpSchemaStore{byID: map[int64]cachedMCPSchema{}}
+}
+
+func mcpConfigFingerprint(m *db.MCPServer) string {
+	return fmt.Sprintf("%d|%s|%s|%s|%s|%s|%s|%t",
+		m.ID, m.Name, m.Transport, m.Command, string(m.Args), m.URL, string(m.Env), m.Insecure)
+}
+
+func (st *mcpSchemaStore) Get(m *db.MCPServer) []*schema.ToolInfo {
+	if st == nil || m == nil {
+		return nil
+	}
+	fp := mcpConfigFingerprint(m)
+	st.mu.RLock()
+	entry, ok := st.byID[m.ID]
+	st.mu.RUnlock()
+	if ok && entry.fingerprint == fp && len(entry.infos) > 0 {
+		return entry.infos
+	}
+	return nil
+}
+
+func (st *mcpSchemaStore) Set(m *db.MCPServer, ts []einotool.EnhancedInvokableTool) []*schema.ToolInfo {
+	infos := make([]*schema.ToolInfo, 0, len(ts))
+	for _, t := range ts {
+		if info, err := t.Info(context.Background()); err == nil && info != nil {
+			infos = append(infos, info)
+		}
+	}
+	if st != nil && m != nil && len(infos) > 0 {
+		st.mu.Lock()
+		if st.byID == nil {
+			st.byID = map[int64]cachedMCPSchema{}
+		}
+		st.byID[m.ID] = cachedMCPSchema{fingerprint: mcpConfigFingerprint(m), infos: infos}
+		st.mu.Unlock()
+	}
+	return infos
+}
+
+func (st *mcpSchemaStore) Invalidate(id int64) {
+	if st == nil || id <= 0 {
+		return
+	}
+	st.mu.Lock()
+	delete(st.byID, id)
+	st.mu.Unlock()
+}
+
+type preconnectedMCP struct {
+	client mcpClient
+	tools  map[string]einotool.EnhancedInvokableTool
+}
+
+func loadMCPToolInfos(ctx context.Context, schemas *mcpSchemaStore, m *db.MCPServer) ([]*schema.ToolInfo, *preconnectedMCP, error) {
+	if cached := schemas.Get(m); len(cached) > 0 {
+		return cached, nil, nil
+	}
+	cl, err := connectMCP(ctx, m)
+	if err != nil {
+		return nil, nil, err
+	}
+	ts, err := cl.Tools(ctx)
+	if err != nil {
+		_ = cl.Close()
+		return nil, nil, err
+	}
+	infos := schemas.Set(m, ts)
+	byName := make(map[string]einotool.EnhancedInvokableTool, len(ts))
+	for _, t := range ts {
+		byName[einotools.ToolName(t)] = t
+	}
+	return infos, &preconnectedMCP{client: cl, tools: byName}, nil
+}
+
+type lazyMCPConn struct {
+	srv     *db.MCPServer
+	schemas *mcpSchemaStore
+	mu      sync.Mutex
+	client  mcpClient
+	tools   map[string]einotool.EnhancedInvokableTool
+}
+
+func (c *lazyMCPConn) tool(ctx context.Context, name string) (einotool.EnhancedInvokableTool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.client == nil {
+		cl, err := connectMCP(ctx, c.srv)
+		if err != nil {
+			return nil, fmt.Errorf("connect mcp %s: %w", c.srv.Name, err)
+		}
+		ts, err := cl.Tools(ctx)
+		if err != nil {
+			_ = cl.Close()
+			return nil, fmt.Errorf("list mcp %s tools: %w", c.srv.Name, err)
+		}
+		c.schemas.Set(c.srv, ts)
+		byName := make(map[string]einotool.EnhancedInvokableTool, len(ts))
+		for _, t := range ts {
+			byName[einotools.ToolName(t)] = t
+		}
+		c.client = cl
+		c.tools = byName
+	}
+	t := c.tools[name]
+	if t == nil {
+		return nil, fmt.Errorf("mcp tool %q not found on server %s", name, c.srv.Name)
+	}
+	return t, nil
+}
+
+func (c *lazyMCPConn) Close() error {
+	c.mu.Lock()
+	cl := c.client
+	c.client = nil
+	c.tools = nil
+	c.mu.Unlock()
+	if cl != nil {
+		return cl.Close()
+	}
+	return nil
+}
+
+type lazyMCPTool struct {
+	info *schema.ToolInfo
+	conn *lazyMCPConn
+}
+
+var _ einotool.EnhancedInvokableTool = (*lazyMCPTool)(nil)
+
+func (t *lazyMCPTool) Info(_ context.Context) (*schema.ToolInfo, error) {
+	return t.info, nil
+}
+
+func (t *lazyMCPTool) InvokableRun(ctx context.Context, arg *schema.ToolArgument, opts ...einotool.Option) (*schema.ToolResult, error) {
+	realTool, err := t.conn.tool(ctx, t.info.Name)
+	if err != nil {
+		return einotools.ToolResultFromText("Error: " + err.Error()), nil
+	}
+	return realTool.InvokableRun(ctx, arg, opts...)
+}
+
 // seedPrompts writes each built-in agent's code-default prompt body into
 // agent_prompts on startup — first-insert only (SeedPromptIfEmpty is a no-op once
 // any version exists), so the DB becomes the authoritative editable source while
@@ -164,13 +332,10 @@ func seedPrompts(pg *db.DB) {
 	}
 }
 
-// wireTools seeds the built-in tool catalog (idempotent, first-insert only so page
-// edits survive restart) and wires the DB tools table into the agent runtime: at
-// tool-assembly time each built-in tool is filtered by its agent binding / enabled
-// flag and, if kept, wrapped so the model sees the DB-overridden description/schema
-// and default parameter injection. MCP/skill/host tools have no row and pass through.
-func wireTools(pg *db.DB, domainReg map[string]einotool.BaseTool) {
-	agent.FindingTrafficBindingEnabled = func() bool { return pg.GetBool(settingAgentTrafficBinding, false) }
+// seedToolsAndResolver seeds the built-in tool catalog (idempotent, first-insert
+// only so page edits survive restart) and returns the ToolResolve hook that
+// filters each agent's tools by DB bindings, wraps overrides, and appends shell hints.
+func seedToolsAndResolver(pg *db.DB, domainReg map[string]einotool.BaseTool) func(ctx context.Context, agentKey string, tools []einotool.BaseTool) []einotool.BaseTool {
 	for _, s := range agent.BuiltinToolSeeds() {
 		schema, _ := json.Marshal(s.Schema)
 		agents, _ := json.Marshal(s.Agents)
@@ -187,7 +352,7 @@ func wireTools(pg *db.DB, domainReg map[string]einotool.BaseTool) {
 		}
 	}
 	const bashInteractiveShellNote = "\n\n需要【交互输入】的程序（msfconsole / ssh 交互登录 / mysql、psql、python 等 REPL / 密码或 yes/no 提示 / nc 反弹 shell）不要用 Bash（它没有 stdin、会卡住），改用 shell_open 开交互会话（用完 shell_close）。一次性、非交互命令仍用 Bash。"
-	agent.ToolResolve = func(ctx context.Context, agentKey string, tools []einotool.BaseTool) []einotool.BaseTool {
+	return func(ctx context.Context, agentKey string, tools []einotool.BaseTool) []einotool.BaseTool {
 		rows, err := pg.ListTools()
 		if err != nil {
 			log.Printf("[tools] 读取工具表失败，按代码默认放行: %v", err)

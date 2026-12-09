@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/cloudwego/eino/schema"
+	einomodel "github.com/jaykwok/artex/internal/einoruntime/model"
 )
 
 // Memory is independent of the main snapshot. Through is a persisted ordinal,
@@ -330,16 +331,7 @@ func (b *contextBuilder) prepare(ctx context.Context, snapshot Snapshot, questio
 }
 
 func isContextOverflow(err error) bool {
-	if err == nil {
-		return false
-	}
-	text := strings.ToLower(err.Error())
-	for _, marker := range []string{"context_length_exceeded", "maximum context length", "context window", "prompt is too long", "input is too long", "context length exceeded"} {
-		if strings.Contains(text, marker) {
-			return true
-		}
-	}
-	return false
+	return einomodel.IsPromptTooLongError(err)
 }
 
 // Respond owns preparation and at most one overflow recovery. No tools, main

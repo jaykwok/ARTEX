@@ -32,15 +32,9 @@ func staticUI(root fs.FS) http.Handler {
 		if serveFileIfExists(w, r, root, p, cacheControl) {
 			return
 		}
-		if path.Ext(p) != "" || p == "assets" || strings.HasPrefix(p, "_next/") {
+		if path.Ext(p) != "" || p == "assets" {
 			http.NotFound(w, r)
 			return
-		}
-		// Older exported bundles have a separate HTML document for each route.
-		for _, candidate := range []string{p + "/index.html", p + ".html"} {
-			if serveFileIfExists(w, r, root, candidate, "no-cache") {
-				return
-			}
 		}
 		w.Header().Set("Cache-Control", "no-cache")
 		http.ServeFileFS(w, r, root, "index.html")

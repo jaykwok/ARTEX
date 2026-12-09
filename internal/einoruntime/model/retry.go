@@ -30,7 +30,7 @@ func (e *APIError) Error() string {
 func isRetryableStatus(code int) bool {
 	switch code {
 	case http.StatusRequestTimeout, // 408
-		http.StatusTooManyRequests,     // 429 (explicit quota exhaustion is rewritten to 402 by quotaAwareTransport)
+		http.StatusTooManyRequests,     // 429 (explicit quota exhaustion is excluded by !IsQuotaExhaustedMessage below)
 		http.StatusInternalServerError, // 500
 		http.StatusBadGateway,          // 502
 		http.StatusServiceUnavailable,  // 503

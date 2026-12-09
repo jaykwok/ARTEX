@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	einomodel "github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
@@ -13,6 +14,14 @@ import (
 
 // Compile-time check that *ChatModel satisfies Eino's ToolCallingChatModel.
 var _ einomodel.ToolCallingChatModel = (*ChatModel)(nil)
+
+// GetType identifies the wire protocol for Eino callbacks.RunInfo.
+func (m *ChatModel) GetType() string {
+	if m == nil || m.cfg.Format == "" {
+		return "artex"
+	}
+	return "artex:" + string(m.cfg.Format)
+}
 
 // ChatModel is ARTEX's pure-Go net/http implementation of Eino's
 // model.ToolCallingChatModel. It is immutable after construction and safe to
@@ -63,6 +72,7 @@ func NewChatModel(cfg Config) (*ChatModel, error) {
 
 func buildHTTPClient(proxy string) (*http.Client, error) {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.ResponseHeaderTimeout = 5 * time.Minute
 	proxy = strings.TrimSpace(proxy)
 	if proxy != "" {
 		u, err := url.Parse(proxy)
@@ -154,16 +164,22 @@ func (m *ChatModel) resolveOptions(opts []einomodel.Option) resolvedCall {
 // Generate sends a single non-streaming completion request.
 func (m *ChatModel) Generate(ctx context.Context, input []*schema.Message, opts ...einomodel.Option) (*schema.Message, error) {
 	rc := m.resolveOptions(opts)
+	input, sentImages := sanitizeMessagesForVision(input, m.cfg.DisableVision)
+	var (
+		msg *schema.Message
+		err error
+	)
 	switch m.cfg.Format {
 	case FormatAnthropic:
-		return m.generateAnthropic(ctx, input, rc)
+		msg, err = m.generateAnthropic(ctx, input, rc)
 	case FormatOpenAI:
-		return m.generateOpenAIChat(ctx, input, rc)
+		msg, err = m.generateOpenAIChat(ctx, input, rc)
 	case FormatOpenAIResponses:
-		return m.generateOpenAIResponses(ctx, input, rc)
+		msg, err = m.generateOpenAIResponses(ctx, input, rc)
 	default:
 		return nil, fmt.Errorf("einomodel: unsupported format %q", m.cfg.Format)
 	}
+	return msg, annotateVisionError(err, sentImages)
 }
 
 // Stream sends a streaming completion request and yields chunks through a
@@ -181,16 +197,22 @@ func (m *ChatModel) Stream(ctx context.Context, input []*schema.Message, opts ..
 		sw.Close()
 		return sr, nil
 	}
+	input, sentImages := sanitizeMessagesForVision(input, m.cfg.DisableVision)
+	var (
+		sr  *schema.StreamReader[*schema.Message]
+		err error
+	)
 	switch m.cfg.Format {
 	case FormatAnthropic:
-		return m.streamAnthropic(ctx, input, rc)
+		sr, err = m.streamAnthropic(ctx, input, rc)
 	case FormatOpenAI:
-		return m.streamOpenAIChat(ctx, input, rc)
+		sr, err = m.streamOpenAIChat(ctx, input, rc)
 	case FormatOpenAIResponses:
-		return m.streamOpenAIResponses(ctx, input, rc)
+		sr, err = m.streamOpenAIResponses(ctx, input, rc)
 	default:
 		return nil, fmt.Errorf("einomodel: unsupported format %q", m.cfg.Format)
 	}
+	return sr, annotateVisionError(err, sentImages)
 }
 
 // splitLeadingSystem separates leading schema.System messages from conversation turns.
@@ -238,4 +260,97 @@ func isEmptyAssistantMessage(msg *schema.Message) bool {
 	return strings.TrimSpace(msg.Content) == "" &&
 		strings.TrimSpace(msg.ReasoningContent) == "" &&
 		len(msg.ToolCalls) == 0
+}
+
+func hasImageParts(msg *schema.Message) bool {
+	if msg == nil {
+		return false
+	}
+	for _, p := range msg.UserInputMultiContent {
+		if p.Type == schema.ChatMessagePartTypeImageURL && p.Image != nil && imageDataURL(p.Image) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func imageDataURL(img *schema.MessageInputImage) string {
+	if img == nil {
+		return ""
+	}
+	if img.URL != nil && *img.URL != "" {
+		return *img.URL
+	}
+	if img.Base64Data != nil && *img.Base64Data != "" {
+		mt := img.MIMEType
+		if mt == "" {
+			mt = "image/jpeg"
+		}
+		return "data:" + mt + ";base64," + *img.Base64Data
+	}
+	return ""
+}
+
+func sanitizeMessagesForVision(input []*schema.Message, disableVision bool) ([]*schema.Message, bool) {
+	anyImages := false
+	for _, msg := range input {
+		if hasImageParts(msg) {
+			anyImages = true
+			break
+		}
+	}
+	if !anyImages {
+		return input, false
+	}
+	if !disableVision {
+		return input, true
+	}
+	out := make([]*schema.Message, len(input))
+	for i, msg := range input {
+		if !hasImageParts(msg) {
+			out[i] = msg
+			continue
+		}
+		cp := *msg
+		var parts []string
+		if cp.Content != "" {
+			parts = append(parts, cp.Content)
+		}
+		for _, p := range msg.UserInputMultiContent {
+			switch p.Type {
+			case schema.ChatMessagePartTypeText:
+				if p.Text != "" {
+					parts = append(parts, p.Text)
+				}
+			case schema.ChatMessagePartTypeImageURL:
+				path := ""
+				if p.Extra != nil {
+					path, _ = p.Extra["path"].(string)
+				}
+				if path != "" {
+					parts = append(parts, fmt.Sprintf("[图片未发送：当前模型已关闭直接读图（路径: %s）]", path))
+				} else {
+					parts = append(parts, "[图片未发送：当前模型已关闭直接读图]")
+				}
+			}
+		}
+		cp.UserInputMultiContent = nil
+		cp.Content = strings.Join(parts, "\n")
+		out[i] = &cp
+	}
+	return out, false
+}
+
+func annotateVisionError(err error, sentImages bool) error {
+	if err == nil || !sentImages {
+		return err
+	}
+	if StatusCode(err) != http.StatusBadRequest {
+		return err
+	}
+	low := strings.ToLower(err.Error())
+	if strings.Contains(low, "image") || strings.Contains(low, "vision") || strings.Contains(low, "multimodal") {
+		return fmt.Errorf("%w（当前模型可能不支持直接读图，请在「系统 → LLM 配置」关闭该配置的「支持直接读图」开关，并按需在「视觉兜底」绑定多模态模型）", err)
+	}
+	return err
 }

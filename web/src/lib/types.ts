@@ -146,73 +146,10 @@ export interface ArchiveBatchItem {
   error?: string;
 }
 
-// ---- Asset graph (global, shared across tasks) ----
-export type AssetType =
-  | "company"
-  | "domain"
-  | "ip"
-  | "port"
-  | "service"
-  | "site"
-  | "endpoint"
-  | "parameter"
-  | "tech"
-  | "credential"
-  | "data";
-
-export type NodeState = "observed" | "confirmed" | "tombstoned";
-
-export interface AssetNode {
-  id: string;
-  type: AssetType;
-  name: string;
-  key: string; // nkey
-  value?: string;
-  company_id?: string; // 归属公司资产 id；空=未归属
-  state: NodeState;
-  confidence: number; // 0..1
-  attrs?: Record<string, unknown>;
-  first_seen: string;
-  last_seen: string;
-}
-
-export type AssetRel =
-  | "owns"
-  | "resolves"
-  | "exposes"
-  | "runs"
-  | "serves"
-  | "has_endpoint"
-  | "has_param"
-  | "fingerprinted"
-  | "authenticates_as"
-  | "reachable"
-  | "has_subdomain";
-
 export interface Edge {
   src: string;
   dst: string;
-  rel: AssetRel | ExploreRel;
-}
-
-// Task asset view — server-side enriched, paginated.
-export interface TaskAssetRef {
-  id: string;
-  name?: string;
-  key: string;
-  attrs?: Record<string, unknown>;
-}
-
-export interface TaskAssetItem extends AssetNode {
-  techs?: TaskAssetRef[];
-  auth?: TaskAssetRef[];
-  params?: TaskAssetRef[];
-}
-
-export interface TaskAssetView {
-  counts: Record<string, number>;
-  total: number;
-  items: TaskAssetItem[];
+  rel: ExploreRel;
 }
 
 // ---- New unified asset model (new backend) ----
@@ -649,6 +586,8 @@ export interface Activity {
   summary: string;
   detail?: string;
   metadata?: {
+    intercept_id?: number;
+    tool?: string;
     llm_transition?: LLMTransition;
     subagent?: {
       parent_tool_use_id: string;
@@ -1047,6 +986,8 @@ export interface LLMProfile {
   pool_exclude?: boolean;
   // true（默认）= 流式(SSE) | false = 真·非流式(stream:false，一次性返回)。
   streaming?: boolean;
+  // true（默认）= 主模型原生多模态直接读图 | false = 纯文本模型（降级为文本提示，按需走视觉兜底）。
+  supports_vision?: boolean;
   // 单次回复的输出上限(token)。0 = 不发送该字段，由服务端默认值决定。
   // 注意与 context_window_k 区分：后者是模型总容量，只在本地用于压缩阈值。
   max_tokens?: number;
@@ -1230,12 +1171,10 @@ export interface Tool {
   key: string;
   system: boolean;
   description: string;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   schema: Record<string, any>; // full JSON-Schema (object with properties)
   agents: string[]; // bound agent keys
   enabled: boolean;
   kind?: "builtin" | "shell" | "command" | "script" | "http"; // 自定义工具类型
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   exec?: Record<string, any>; // 自定义工具执行规格(kind!=builtin)
   deferred?: boolean; // schema 延迟(SearchExtraTools/ExecuteExtraTool)
   calls?: number; // persistent runtime invocation count (older APIs may omit it)
@@ -1246,7 +1185,6 @@ export interface Stats {
   assets: number;
   engine_mode: EngineMode;
   llm_configured: boolean;
-  roe_enabled: boolean;
   findings_confirmed: number;
   active_task?: Partial<Task>;
 }
@@ -1281,7 +1219,6 @@ export interface InterceptPending {
   task_id?: string;
   agent_name: string;
   tool_name: string;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   tool_input: Record<string, any>;
   status: "pending" | "allowed" | "denied" | "timeout";
   reason: string; // 规则 message 或模型判定理由(模型判定带 [模型] 前缀)
@@ -1327,6 +1264,7 @@ export interface InterceptApprovalRow extends InterceptPending {
   conv_title: string; // "" if no linked conversation
   conv_agent_key: string; // "" if no linked conversation
   rule_name: string; // "" if rule was deleted
+  intent_id?: number; // populated server-side for worker intents
 }
 
 // ── 资产同步 (ScopeSentry 数据源) ──────────────────────────────────────────────

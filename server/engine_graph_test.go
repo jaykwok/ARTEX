@@ -4,8 +4,8 @@ import (
 	"context"
 	"testing"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
+	"github.com/jaykwok/artex/agent"
+	"github.com/jaykwok/artex/db"
 	"github.com/cloudwego/eino/schema"
 )
 
@@ -38,9 +38,9 @@ func TestEngineComposeGraphGateSkipAndGoallessDone(t *testing.T) {
 	pl := agent.NewPlanner(retestProvider{complete: func(context.Context, []*schema.Message) (*schema.Message, error) {
 		called++
 		return schema.AssistantMessage("should not run", nil), nil
-	}}, "test", m.dir, nil, 10000, 1)
+	}}, m.dir, 10000, 1)
 	pl.SetNonStreaming(func() bool { return true })
-	wk := agent.NewWorker(retestProvider{}, "test", m.dir, nil, 10000, 1)
+	wk := agent.NewWorker(retestProvider{}, m.dir, nil, 10000, 1)
 	e.SetAuthoritativeAgentResolver(func(*Task) (*agent.Planner, *agent.Worker) { return pl, wk })
 
 	st, err = e.runPlanGraph(t.Context(), task, "edge")
@@ -82,9 +82,9 @@ func TestEngineComposeGraphPlanAndDispatch(t *testing.T) {
 
 	pl := agent.NewPlanner(retestProvider{complete: func(context.Context, []*schema.Message) (*schema.Message, error) {
 		return schema.AssistantMessage("planned next step", nil), nil
-	}}, "test", m.dir, nil, 10000, 1)
+	}}, m.dir, 10000, 1)
 	pl.SetNonStreaming(func() bool { return true })
-	wk := agent.NewWorker(retestProvider{}, "test", m.dir, nil, 10000, 1)
+	wk := agent.NewWorker(retestProvider{}, m.dir, nil, 10000, 1)
 	e.SetAuthoritativeAgentResolver(func(*Task) (*agent.Planner, *agent.Worker) { return pl, wk })
 
 	st, err := e.runPlanGraph(t.Context(), task, "edge")

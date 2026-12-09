@@ -7,10 +7,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/guard"
-	"github.com/Autumn-27/artex/intercept"
-	einotools "github.com/Autumn-27/artex/internal/einoruntime/tools"
+	"github.com/jaykwok/artex/db"
+	"github.com/jaykwok/artex/guard"
+	"github.com/jaykwok/artex/intercept"
+	einotools "github.com/jaykwok/artex/internal/einoruntime/tools"
 	"github.com/cloudwego/eino/schema"
 )
 
@@ -92,7 +92,7 @@ func TestWorkerReviewContextAcrossToolCalls(t *testing.T) {
 		t.Fatal(err)
 	}
 	rawIntent, _ := json.Marshal(intentPayload)
-	worker := NewWorker(cm, "test-model", workDir, nil, 0, 3, probe)
+	worker := NewWorker(cm, workDir, nil, 0, 3, probe)
 	_, _, err = worker.Execute(ctx, "test-agent", expID, nil, ts, &db.Node{ID: intentID, Payload: rawIntent}, guard.NewWithInterceptor(ic), nil, nil, nil)
 	runDir := ensureRunDir(workDir, expID, intentID)
 	if err != nil {

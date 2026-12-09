@@ -26,8 +26,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
-	einomodel "github.com/Autumn-27/artex/internal/einoruntime/model"
+	"github.com/jaykwok/artex/db"
+	einomodel "github.com/jaykwok/artex/internal/einoruntime/model"
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
 )
@@ -35,23 +35,24 @@ import (
 // Compactor performs background cold-node compaction for many explorations.
 type Compactor struct {
 	prov     model.ToolCallingChatModel
-	model    string
 	params   coldParams
-	n, m     int           // minor / major thresholds (§7 N=20, M=8)
-	cooldown time.Duration // min gap between compactions per task (§7 60s)
+	n, m     int           // minor / major thresholds
+	cooldown time.Duration // min gap between compactions per task (60s)
 	maxDur   time.Duration // hard cap on one background compaction
+
+	baseCtxFn func() context.Context
+	trackFn   func() (release func(), ok bool)
 
 	mu      sync.Mutex
 	running map[int64]bool
 	lastRun map[int64]time.Time
 }
 
-// NewCompactor builds a compactor. prov/model are used for the §4 body LLM call
-// (same model the agent runs on, per §4). A nil Compactor is a safe no-op.
-func NewCompactor(prov model.ToolCallingChatModel, modelName string) *Compactor {
+// NewCompactor builds a compactor. prov is used for the body LLM call. A nil
+// Compactor is a safe no-op.
+func NewCompactor(prov model.ToolCallingChatModel, _ string) *Compactor {
 	return &Compactor{
 		prov:     prov,
-		model:    modelName,
 		params:   defaultColdParams(),
 		n:        20,
 		m:        8,
@@ -62,12 +63,44 @@ func NewCompactor(prov model.ToolCallingChatModel, modelName string) *Compactor 
 	}
 }
 
+// SetProvider updates the ChatModel used for background cold-node compaction
+// without resetting per-exploration running/cooldown state.
+func (c *Compactor) SetProvider(prov model.ToolCallingChatModel) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.prov = prov
+	c.mu.Unlock()
+}
+
+// SetLifecycle binds background compactions to a task lifecycle context (so
+// task delete/stop/shutdown cancels in-flight compaction) and an optional
+// admission hook (e.g. Engine.beginTaskOperation / decInflight).
+func (c *Compactor) SetLifecycle(baseCtx func() context.Context, track func() (release func(), ok bool)) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.baseCtxFn = baseCtx
+	c.trackFn = track
+	c.mu.Unlock()
+}
+
 // OnPlannerRound is the single entry the planner calls each wake-up. It bumps the
 // round, maintains the cold stamps synchronously, then (if a threshold is hit and
 // no compaction is running / cooling down) launches a background compaction that
-// outlives this planner round.
+// outlives this planner round while respecting task delete/shutdown barriers.
 func (c *Compactor) OnPlannerRound(ctx context.Context, ts *db.ExplorationStore) {
-	if c == nil || c.prov == nil || ts == nil {
+	if c == nil || ts == nil {
+		return
+	}
+	c.mu.Lock()
+	prov := c.prov
+	baseCtxFn := c.baseCtxFn
+	trackFn := c.trackFn
+	c.mu.Unlock()
+	if prov == nil {
 		return
 	}
 	round, uncompressed, activeDigests, err := c.maintain(ts)
@@ -81,17 +114,32 @@ func (c *Compactor) OnPlannerRound(ctx context.Context, ts *db.ExplorationStore)
 		return
 	}
 	if !c.tryStart(ts.ID()) {
-		return // already running, or within cooldown —派生态最终一致，下轮再压
+		return // already running, or within cooldown
+	}
+	releaseTrack := func() {}
+	if trackFn != nil {
+		rel, ok := trackFn()
+		if !ok {
+			c.finish(ts.ID())
+			return
+		}
+		if rel != nil {
+			releaseTrack = rel
+		}
+	}
+	parent := context.WithoutCancel(ctx)
+	if baseCtxFn != nil {
+		if lc := baseCtxFn(); lc != nil {
+			parent = lc
+		}
 	}
 	go func() {
+		defer releaseTrack()
 		defer c.finish(ts.ID())
-		bg, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.maxDur)
+		bg, cancel := context.WithTimeout(parent, c.maxDur)
 		defer cancel()
-		// 压缩是裸 provider 调用（compress 里直接 prov.Complete），不经过 agentcore
-		// 的会话循环，所以 ctx 上没有 session id；按 session-id 头做提示缓存/粘性
-		// 路由的网关（opencode zen 缺 x-opencode-session 直接 400）就收不到该头。
-		// 这里补一个按探索稳定的 id：同一探索的所有压缩请求共享它，既能带上头，
-		// 也让 llmrec 能把这次调用的 token 归因回该探索（此前记不到）。
+		// 压缩是直接调用 ChatModel 的后台摘要，不经过 runner 会话循环，因此补一个按探索
+		// 稳定的 session id，供粘性路由网关与 llmrec token 归因使用。
 		bg = einomodel.WithSessionID(bg, fmt.Sprintf("exp%d-compactor", ts.ID()))
 		if needMajor {
 			c.major(bg, ts)

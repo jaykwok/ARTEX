@@ -1,5 +1,3 @@
-"use client";
-
 import * as React from "react";
 
 import { BellIcon, PlusIcon, SendIcon, Trash2Icon } from "lucide-react";

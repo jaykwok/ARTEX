@@ -14,14 +14,16 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/guard"
-	"github.com/Autumn-27/artex/intercept"
-	"github.com/Autumn-27/artex/internal/einoruntime/checkpoint"
-	einomodel "github.com/Autumn-27/artex/internal/einoruntime/model"
-	"github.com/Autumn-27/artex/internal/einoruntime/runner"
-	"github.com/Autumn-27/artex/llmrec"
+	"github.com/jaykwok/artex/agent"
+	"github.com/jaykwok/artex/db"
+	"github.com/jaykwok/artex/guard"
+	"github.com/jaykwok/artex/intercept"
+	"github.com/jaykwok/artex/internal/einoruntime/checkpoint"
+	"github.com/jaykwok/artex/internal/einoruntime/middleware"
+	einomodel "github.com/jaykwok/artex/internal/einoruntime/model"
+	"github.com/jaykwok/artex/internal/einoruntime/runner"
+	"github.com/jaykwok/artex/internal/einoruntime/trace"
+	"github.com/jaykwok/artex/llmrec"
 	"github.com/cloudwego/eino/adk"
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
@@ -390,6 +392,10 @@ func (s *Server) interceptDecide(w http.ResponseWriter, r *http.Request) {
 	// resume the interrupted agent from SQLite checkpoint.
 	if s.m != nil && s.m.pg != nil {
 		if meta, err := s.m.pg.GetInterceptCheckpointMeta(id); err == nil && meta != nil && meta.CheckpointID != "" && meta.InterruptID != "" {
+			if err := s.validateCheckpointApprovalTarget(meta); err != nil {
+				writeErr(w, 409, err.Error())
+				return
+			}
 			claimed, claimErr := s.m.pg.ClaimInterceptDecision(id, req.Decision)
 			if claimErr != nil {
 				writeErr(w, 500, claimErr.Error())
@@ -490,13 +496,90 @@ func (s *Server) runInterceptTimeoutSweeper() {
 	}
 }
 
+func (e *Engine) taskAcceptsApproval(t *Task) bool {
+	if t == nil {
+		return false
+	}
+	state := t.lifecycleSnapshot()
+	return !state.Paused && !state.Queued && !isTerminalStatus(state.Status) &&
+		!e.IsPaused(t.ID) && !e.IsDeleting(t.ID) && !e.isSettling(t.ID)
+}
+
+func (s *Server) acquireCheckpointResume(cpID string) (func(), bool) {
+	if cpID == "" {
+		return func() {}, true
+	}
+	s.resumeMu.Lock()
+	if s.resumingCP == nil {
+		s.resumingCP = map[string]bool{}
+	}
+	if s.resumingCP[cpID] {
+		s.resumeMu.Unlock()
+		return nil, false
+	}
+	s.resumingCP[cpID] = true
+	s.resumeMu.Unlock()
+	return func() {
+		s.resumeMu.Lock()
+		delete(s.resumingCP, cpID)
+		s.resumeMu.Unlock()
+	}, true
+}
+
+func (s *Server) findTaskByExpID(expID int64) *Task {
+	for _, t := range s.m.List() {
+		if t.ExpID == expID {
+			return t
+		}
+	}
+	return nil
+}
+
+func (s *Server) validateCheckpointApprovalTarget(meta *db.InterceptCheckpointMeta) error {
+	if meta == nil || s.engine == nil {
+		return nil
+	}
+	switch meta.RunnerKind {
+	case "worker":
+		var expID, intentID int64
+		if _, err := fmt.Sscanf(meta.RunnerRef, "exp%d-worker-i%d", &expID, &intentID); err != nil || expID <= 0 || intentID <= 0 {
+			return fmt.Errorf("审批检查点关联的意图无效")
+		}
+		task := s.findTaskByExpID(expID)
+		if !s.engine.taskAcceptsApproval(task) {
+			return fmt.Errorf("任务已暂停、结束或正在删除，无法继续执行审批")
+		}
+	case "mainagent":
+		var expID int64
+		var mainSeg int
+		if _, err := fmt.Sscanf(meta.RunnerRef, "exp%d-main-s%d", &expID, &mainSeg); err != nil {
+			if _, err2 := fmt.Sscanf(meta.RunnerRef, "exp%d-main", &expID); err2 != nil || expID <= 0 {
+				return fmt.Errorf("审批检查点关联的任务无效")
+			}
+		}
+		task := s.findTaskByExpID(expID)
+		if !s.engine.taskAcceptsApproval(task) {
+			return fmt.Errorf("任务已暂停、结束或正在删除，无法继续执行审批")
+		}
+	}
+	return nil
+}
+
 func (s *Server) resumeInterceptCheckpoint(meta *db.InterceptCheckpointMeta, approved bool, editedInput, reason string) {
 	if meta == nil || s == nil || s.ctx.Err() != nil {
 		return
 	}
+	releaseCP, ok := s.acquireCheckpointResume(meta.CheckpointID)
+	if !ok {
+		log.Printf("[intercept] duplicate concurrent resume skipped for checkpoint=%s pending=%d", meta.CheckpointID, meta.PendingID)
+		return
+	}
+	defer releaseCP()
+
 	resumeParams := &adk.ResumeParams{
 		Targets: map[string]any{
 			meta.InterruptID: &checkpoint.GuardResumeDecision{
+				PendingID:   meta.PendingID,
 				Approved:    approved,
 				EditedInput: editedInput,
 				Reason:      reason,
@@ -510,19 +593,19 @@ func (s *Server) resumeInterceptCheckpoint(meta *db.InterceptCheckpointMeta, app
 			log.Printf("[intercept] resume worker: invalid ref %q", meta.RunnerRef)
 			return
 		}
-		var task *Task
-		for _, t := range s.m.List() {
-			if t.ExpID == expID {
-				task = t
-				break
-			}
-		}
+		task := s.findTaskByExpID(expID)
 		if task == nil {
 			log.Printf("[intercept] resume worker: task for exp=%d not found", expID)
 			return
 		}
 		if err := s.engine.resumeInterruptedIntent(s.ctx, task, intentID, meta.CheckpointID, resumeParams); err != nil {
 			log.Printf("[intercept] resume worker exp=%d intent=%d: %v", expID, intentID, err)
+			// Avoid leaving an approval-claimed intent stranded forever in state='running'.
+			if task.Store != nil && !s.engine.IsDeleting(task.ID) {
+				if node, nErr := task.Store.GetNode(intentID); nErr == nil && node != nil && node.State == "running" {
+					_ = task.Store.SetNodeState(intentID, "paused")
+				}
+			}
 		}
 	case "mainagent":
 		var expID int64
@@ -533,16 +616,14 @@ func (s *Server) resumeInterceptCheckpoint(meta *db.InterceptCheckpointMeta, app
 				return
 			}
 		}
-		var task *Task
-		for _, t := range s.m.List() {
-			if t.ExpID == expID {
-				task = t
-				break
-			}
-		}
-		if task == nil || !s.taskRuntimeAvailable(task, "mainagent") {
+		task := s.findTaskByExpID(expID)
+		if !s.engine.taskAcceptsApproval(task) || !s.taskRuntimeAvailable(task, "mainagent") {
 			return
 		}
+		if !s.engine.beginTaskOperation(task.ID) {
+			return
+		}
+		defer s.engine.decInflight(task.ID)
 		ma := s.agentsForTask(task).main
 		if ma == nil {
 			return
@@ -552,6 +633,12 @@ func (s *Server) resumeInterceptCheckpoint(meta *db.InterceptCheckpointMeta, app
 		ctx, cancel := context.WithCancelCause(s.ctx)
 		ctx = s.attachInterruptHandler(ctx)
 		s.chatMu.Lock()
+		if s.chatBusy[task.ID] {
+			s.chatMu.Unlock()
+			cancel(agent.AbortChatTurnFinished)
+			log.Printf("[intercept] resume mainagent skipped: task %s chat already busy", task.ID)
+			return
+		}
 		s.chatBusy[task.ID] = true
 		s.chatCancel[task.ID] = cancel
 		s.chatMu.Unlock()
@@ -561,6 +648,13 @@ func (s *Server) resumeInterceptCheckpoint(meta *db.InterceptCheckpointMeta, app
 			s.engine.emitActivity(task, rec)
 		}
 		maTaskID, _ := strconv.ParseInt(task.ID, 10, 64)
+		ctx = trace.WithRoot(ctx, trace.RootMeta{
+			TaskID:    task.ID,
+			SessionID: fmt.Sprintf("main:%d", mainSeg),
+		})
+		ctx = agent.WithDeltaSink(ctx, func(kind, delta string) {
+			s.engine.publishTaskDelta(task.ID, "mainagent", nil, segPtr, kind, delta)
+		})
 		s.engine.BeginLLMCall(task.ID)
 		_, err := ma.Resume(ctx, maTaskID, mainSeg, s.m.Assets(), task.Store, task.Goal, meta.CheckpointID, resumeParams, emit, task.Notify, func() { s.reviveTask(task) }, task.NotifyGoal, task.NotifyHint)
 		s.engine.EndLLMCall(task.ID)
@@ -569,7 +663,13 @@ func (s *Server) resumeInterceptCheckpoint(meta *db.InterceptCheckpointMeta, app
 		}
 	case "chat":
 		var convID int64
-		if _, err := fmt.Sscanf(meta.RunnerRef, "conv-%d", &convID); err != nil || convID <= 0 {
+		// chat RunnerRef is "<agentKey>:conv-<id>" (see agent/chat.go); older
+		// rows may hold the bare session id.
+		ref := meta.RunnerRef
+		if i := strings.LastIndex(ref, "conv-"); i >= 0 {
+			ref = ref[i:]
+		}
+		if _, err := fmt.Sscanf(ref, "conv-%d", &convID); err != nil || convID <= 0 {
 			log.Printf("[intercept] resume chat: invalid ref %q", meta.RunnerRef)
 			return
 		}
@@ -586,15 +686,23 @@ func (s *Server) resumeInterceptCheckpoint(meta *db.InterceptCheckpointMeta, app
 		ctx, cancel := context.WithCancelCause(s.ctx)
 		ctx = s.attachInterruptHandler(ctx)
 		s.chatMu.Lock()
+		if s.chatBusy[busyKey] {
+			s.chatMu.Unlock()
+			cancel(agent.AbortChatTurnFinished)
+			log.Printf("[intercept] resume chat skipped: conv %d already busy", c.ID)
+			return
+		}
 		s.chatBusy[busyKey] = true
 		s.chatCancel[busyKey] = cancel
 		s.chatMu.Unlock()
+		s.publishConvStatus(c.ID, true)
 		defer func() {
 			cancel(agent.AbortChatTurnFinished)
 			s.chatMu.Lock()
 			delete(s.chatBusy, busyKey)
 			delete(s.chatCancel, busyKey)
 			s.chatMu.Unlock()
+			s.publishConvStatus(c.ID, false)
 		}()
 		maxTurns := s.agentMaxTurns(c.AgentKey)
 		maxDuration := time.Duration(s.agentRunSeconds(c.AgentKey)) * time.Second
@@ -603,14 +711,35 @@ func (s *Server) resumeInterceptCheckpoint(meta *db.InterceptCheckpointMeta, app
 			webSearch = a.WebSearch
 		}
 		emit := func(rec db.Activity) {
-			if _, err := pg.AppendConvActivity(c.ID, rec); err != nil {
+			if rec.Worker == "" {
+				rec.Worker = c.AgentKey
+			}
+			if _, err := s.appendConvActivity(c.ID, rec); err != nil {
 				log.Printf("[conv %d] append activity failed: %v", c.ID, err)
 			}
 		}
 		ctx = intercept.WithConvID(ctx, c.ID)
 		ctx = intercept.WithTaskContext(ctx, "", c.AgentKey, emit)
-		if _, err := ca.Resume(ctx, c.AgentKey, busyKey, meta.CheckpointID, resumeParams, maxTurns, maxDuration, webSearch, emit); err != nil && ctx.Err() == nil {
-			_, _ = pg.AppendConvActivity(c.ID, db.Activity{Worker: c.AgentKey, Kind: "text", IsError: true,
+		ctx = trace.WithRoot(ctx, trace.RootMeta{SessionID: busyKey})
+		ctx = agent.WithDeltaSink(ctx, func(kind, delta string) {
+			s.publishConvDelta(c.ID, c.AgentKey, kind, delta)
+		})
+		_, reason, err := ca.Resume(ctx, c.AgentKey, busyKey, meta.CheckpointID, resumeParams, maxTurns, maxDuration, webSearch, emit)
+		// Seal a finding retest only after the resumed turn actually ends (it may
+		// park on a second approval, in which case this defer-equivalent waits).
+		if reason != middleware.ReasonInterrupted && c.AgentKey == db.FindingRetestAgentKey {
+			if r, rErr := pg.FindingRetestForConversation(context.Background(), c.ID); rErr == nil && r != nil && (r.Status == "running" || r.Status == "pending") {
+				status, why := "completed", ""
+				if ctx.Err() != nil {
+					status, why = "stopped", "复测已停止或服务已关闭"
+				} else if err != nil {
+					status, why = "failed", err.Error()
+				}
+				s.finishRetest(r.ID, status, why)
+			}
+		}
+		if err != nil && ctx.Err() == nil && reason != middleware.ReasonInterrupted {
+			_, _ = s.appendConvActivity(c.ID, db.Activity{Worker: c.AgentKey, Kind: "text", IsError: true,
 				Summary: "（审批恢复出错：" + err.Error() + "）", Detail: err.Error()})
 		}
 		_ = pg.TouchConversation(c.ID)

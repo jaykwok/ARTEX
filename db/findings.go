@@ -194,7 +194,7 @@ func (f FindingFilter) where() (string, []any) {
 		args = append(args, tid)
 		conds = append(conds, fmt.Sprintf("f.task_id = $%d", len(args)))
 	}
-	// 资产筛选:asset_ids 是 jsonb 数组,@> ANY(...) 能走 idx_findings_asset_ids。
+	// 资产筛选：asset_ids 为 SQLite JSON 数组，按 json_each 展开匹配。
 	switch {
 	case f.assetMiss:
 		conds = append(conds, "FALSE")

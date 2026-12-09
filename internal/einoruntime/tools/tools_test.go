@@ -1,8 +1,11 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"image"
+	"image/png"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/cloudwego/eino/schema"
 )
 
 func TestFileToolsAndOutputSpill(t *testing.T) {
@@ -24,8 +29,8 @@ func TestFileToolsAndOutputSpill(t *testing.T) {
 	}
 
 	rt := NewReadTool(cfg)
-	if res, err := rt.InvokableRun(context.Background(), `{"file_path":"sub/a.txt","offset":2,"limit":1}`); err != nil || !strings.Contains(res, "alpha") {
-		t.Fatalf("Read: res=%q err=%v", res, err)
+	if res, err := rt.InvokableRun(context.Background(), &schema.ToolArgument{Text: `{"file_path":"sub/a.txt","offset":2,"limit":1}`}); err != nil || !strings.Contains(ToolResultText(res), "alpha") {
+		t.Fatalf("Read: res=%q err=%v", ToolResultText(res), err)
 	}
 
 	et := NewEditTool(cfg)
@@ -138,5 +143,50 @@ func TestWebFetchAndDeepSeekSearchMock(t *testing.T) {
 	defer cancel()
 	if _, err := NewSleepTool().InvokableRun(ctx, `{"seconds":10}`); err == nil {
 		t.Fatal("expected Sleep to return ctx error on cancel")
+	}
+}
+
+func TestReadToolDirectImageAndTextOnlyDegradation(t *testing.T) {
+	dir := t.TempDir()
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.NewRGBA(image.Rect(0, 0, 20, 10))); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "shot.png"), buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rt := NewReadTool(Config{WorkingDir: dir})
+
+	// 1. Default (direct vision enabled): returns text summary + inline image part.
+	res, err := rt.InvokableRun(context.Background(), &schema.ToolArgument{Text: `{"file_path":"shot.png"}`})
+	if err != nil {
+		t.Fatalf("Read image failed: %v", err)
+	}
+	if res == nil || len(res.Parts) != 2 {
+		t.Fatalf("expected 2 parts (text+image), got %+v", res)
+	}
+	if res.Parts[1].Type != schema.ToolPartTypeImage || res.Parts[1].Image == nil || res.Parts[1].Image.Base64Data == nil || *res.Parts[1].Image.Base64Data == "" {
+		t.Fatalf("expected inline image part, got %+v", res.Parts[1])
+	}
+
+	// 2. Text-only without fallback: returns text reminder, zero image parts.
+	noVisCtx := WithRunContext(context.Background(), RunContext{WorkingDir: dir, VisionDisabled: true})
+	resNoVis, err := rt.InvokableRun(noVisCtx, &schema.ToolArgument{Text: `{"file_path":"shot.png"}`})
+	if err != nil {
+		t.Fatalf("Read image (text-only) failed: %v", err)
+	}
+	if len(resNoVis.Parts) != 1 || !strings.Contains(ToolResultText(resNoVis), "视觉兜底") {
+		t.Fatalf("expected text-only guidance without image part, got %+v", resNoVis)
+	}
+
+	// 3. Text-only with fallback configured: guides agent to analyze_image.
+	fbCtx := WithRunContext(context.Background(), RunContext{WorkingDir: dir, VisionDisabled: true, VisionFallback: true})
+	resFB, err := rt.InvokableRun(fbCtx, &schema.ToolArgument{Text: `{"file_path":"shot.png"}`})
+	if err != nil {
+		t.Fatalf("Read image (fallback) failed: %v", err)
+	}
+	if len(resFB.Parts) != 1 || !strings.Contains(ToolResultText(resFB), "analyze_image") {
+		t.Fatalf("expected analyze_image guidance, got %+v", resFB)
 	}
 }

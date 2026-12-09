@@ -1,10 +1,8 @@
-"use client";
-
 import * as React from "react";
-import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { Link, useLocation } from "react-router-dom";
 
 import { ChevronRight } from "lucide-react";
+import { useVisibleInterval } from "@/hooks/use-visible-interval";
 import { api } from "@/lib/api";
 import { activeNavigationUrl } from "@/lib/navigation";
 
@@ -85,7 +83,7 @@ function hasSubItems(item: NavMainItem): item is NavMainParentItem {
 }
 
 export function NavMain({ items }: NavMainProps) {
-  const rawPath = usePathname();
+  const { pathname: rawPath } = useLocation();
   const { setOpenMobile } = useSidebar();
   // biome-ignore lint/correctness/useExhaustiveDependencies: close the mobile drawer after route navigation, including browser history.
   React.useEffect(() => { setOpenMobile(false); }, [rawPath, setOpenMobile]);
@@ -164,18 +162,16 @@ function NavItem({ item, isItemActive, isSubItemActive, isSubmenuOpen }: NavItem
 // count badge when there are unresolved approval requests.
 function InterceptPendingBadge() {
   const [count, setCount] = React.useState(0);
-  React.useEffect(() => {
-    let live = true;
-    async function poll() {
-      try {
-        const list = await api.interceptPending();
-        if (live) setCount(list.length);
-      } catch { /* ignore */ }
-    }
-    poll();
-    const t = setInterval(poll, 5000);
-    return () => { live = false; clearInterval(t); };
+  const poll = React.useCallback(async () => {
+    try {
+      const list = await api.interceptPending();
+      setCount(list.length);
+    } catch { /* ignore */ }
   }, []);
+  React.useEffect(() => {
+    void poll();
+  }, [poll]);
+  useVisibleInterval(() => void poll(), 5000);
   if (count === 0) return null;
   return (
     <SidebarMenuBadge className="flex h-4.5 min-w-[18px] items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-semibold leading-none text-white shadow-sm ring-1 ring-amber-400/40">
@@ -190,8 +186,7 @@ function NavLinkItem({ item, isActive, showIconFallback }: NavLinkItemProps) {
     <SidebarMenuItem>
       <SidebarMenuButton asChild aria-disabled={item.disabled} tooltip={item.title} isActive={isActive}>
         <Link
-          prefetch={false}
-          href={item.url}
+          to={item.url}
           aria-current={isActive ? "page" : undefined}
           onClick={() => setOpenMobile(false)}
           target={item.newTab ? "_blank" : undefined}
@@ -241,8 +236,7 @@ function NavDropdownItem({ item, isActive, isSubItemActive }: NavDropdownItemPro
               return (
                 <DropdownMenuItem key={subItem.id} asChild disabled={subItem.disabled}>
                   <Link
-                    prefetch={false}
-                    href={subItem.url}
+                    to={subItem.url}
                     target={subItem.newTab ? "_blank" : undefined}
                     rel={subItem.newTab ? "noreferrer" : undefined}
                     aria-current={isSubItemActive(subItem.url) ? "page" : undefined}
@@ -289,8 +283,7 @@ function NavCollapsibleItem({ item, isActive, defaultOpen, isSubItemActive }: Na
                     isActive={isSubItemActive(subItem.url)}
                   >
                     <Link
-                      prefetch={false}
-                      href={subItem.url}
+                      to={subItem.url}
                       target={subItem.newTab ? "_blank" : undefined}
                       rel={subItem.newTab ? "noreferrer" : undefined}
                     >

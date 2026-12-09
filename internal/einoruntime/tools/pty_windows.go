@@ -21,6 +21,8 @@ func startPTYSession(_ context.Context, _, _, _ string, _ []string, _, _ int) (*
 	return nil, errors.New("interactive PTY shell is not supported on Windows")
 }
 
-func (s *ptySession) write(string) error         { return errors.New("unsupported on Windows") }
-func (s *ptySession) snapshot() (string, bool, error) { return "", true, errors.New("unsupported on Windows") }
-func (s *ptySession) close() error               { return nil }
+func (s *ptySession) write(string) error { return errors.New("unsupported on Windows") }
+func (s *ptySession) snapshot() (string, bool, error) {
+	return "", true, errors.New("unsupported on Windows")
+}
+func (s *ptySession) close() error { return nil }

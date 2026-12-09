@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/jaykwok/artex/db"
 )
 
 // Scheduler drives P3 triggers: on each tick it fires due interval triggers and
@@ -28,7 +28,8 @@ type Scheduler struct {
 const (
 	schedKeyLastFinding    = "last_finding_id"    // watermark: max finding node id fired for
 	schedKeyFiredGoals     = "fired_goals"        // JSON array of goal node ids already fired
-	schedKeyLastTimeout    = "last_timeout_id"    // watermark: max task id fired for task timeout
+	schedKeyLastTimeout    = "last_timeout_id"    // legacy watermark migrated into fired_timeouts
+	schedKeyFiredTimeouts  = "fired_timeouts"     // JSON array of timed-out task ids already fired
 	schedKeyLastToolCall   = "last_toolcall_id"   // watermark: max activity id fired for tool call
 	schedKeyLastTaskCreate = "last_taskcreate_id" // watermark: max task id fired for task create
 )
@@ -79,26 +80,23 @@ func (sc *Scheduler) init() {
 		}
 		sc.saveFiredGoalSet(set)
 	}
-	if sc.mustState(schedKeyLastTimeout) == "" {
-		var maxID int64
-		if evs, err := sc.pg.TimedOutTasksSince(0); err == nil {
+	if sc.mustState(schedKeyFiredTimeouts) == "" {
+		set := map[int64]bool{}
+		legacyLast, _ := strconv.ParseInt(sc.mustState(schedKeyLastTimeout), 10, 64)
+		if evs, err := sc.pg.TimedOutTasks(); err == nil {
 			for _, e := range evs {
-				if e.NodeID > maxID {
-					maxID = e.NodeID
+				// On fresh boot (no legacy watermark), seed all existing timed-out tasks
+				// so restarts don't replay history; when migrating from last_timeout_id,
+				// only mark tasks already <= legacyLast so out-of-order tasks above it fire.
+				if legacyLast == 0 || e.TaskID <= legacyLast {
+					set[e.TaskID] = true
 				}
 			}
 		}
-		_ = sc.pg.SetSchedState(schedKeyLastTimeout, strconv.FormatInt(maxID, 10))
+		sc.saveIDSet(schedKeyFiredTimeouts, set)
 	}
 	if sc.mustState(schedKeyLastToolCall) == "" {
-		var maxID int64
-		if evs, err := sc.pg.NewToolCallsSince(0); err == nil {
-			for _, e := range evs {
-				if e.NodeID > maxID {
-					maxID = e.NodeID
-				}
-			}
-		}
+		_, maxID, _ := sc.pg.NewToolCallsMatching(0, nil)
 		_ = sc.pg.SetSchedState(schedKeyLastToolCall, strconv.FormatInt(maxID, 10))
 	}
 	if sc.mustState(schedKeyLastTaskCreate) == "" {
@@ -119,9 +117,8 @@ func (sc *Scheduler) step() {
 	if err != nil {
 		return
 	}
-	if len(triggers) == 0 {
-		return
-	}
+	// Always advance event watermarks even when len(triggers) == 0 so enabling a
+	// trigger later does not replay the entire historical backlog at once.
 	sc.fireIntervals(triggers)
 	sc.fireFindings(triggers)
 	sc.fireGoals(triggers)
@@ -216,8 +213,9 @@ func (sc *Scheduler) fireGoals(triggers []*db.AgentTrigger) {
 	}
 }
 
-// fireTaskTimeouts fires on_task_timeout triggers for tasks that newly reached
-// status='timeout' above the persisted watermark (task id → no double-fire).
+// fireTaskTimeouts fires on_task_timeout triggers for tasks that reached
+// status='timeout' and are not yet in the persisted fired set (handles
+// out-of-order task timeouts without losing older tasks).
 func (sc *Scheduler) fireTaskTimeouts(triggers []*db.AgentTrigger) {
 	var want []*db.AgentTrigger
 	for _, tr := range triggers {
@@ -225,17 +223,18 @@ func (sc *Scheduler) fireTaskTimeouts(triggers []*db.AgentTrigger) {
 			want = append(want, tr)
 		}
 	}
-	last, _ := strconv.ParseInt(sc.mustState(schedKeyLastTimeout), 10, 64)
-	events, err := sc.pg.TimedOutTasksSince(last)
+	events, err := sc.pg.TimedOutTasks()
 	if err != nil || len(events) == 0 {
 		return
 	}
-	// Advance the watermark even with no active trigger — see fireFindings.
-	maxID := last
+	fired := sc.loadIDSet(schedKeyFiredTimeouts)
+	changed := false
 	for _, e := range events {
-		if e.NodeID > maxID {
-			maxID = e.NodeID
+		if fired[e.TaskID] {
+			continue
 		}
+		fired[e.TaskID] = true
+		changed = true
 		if len(want) == 0 {
 			continue
 		}
@@ -244,7 +243,9 @@ func (sc *Scheduler) fireTaskTimeouts(triggers []*db.AgentTrigger) {
 			sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("超时触发 · task#%d", e.TaskID), tr.TaskTimeoutMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal)
 		}
 	}
-	_ = sc.pg.SetSchedState(schedKeyLastTimeout, strconv.FormatInt(maxID, 10))
+	if changed {
+		sc.saveIDSet(schedKeyFiredTimeouts, fired)
+	}
 }
 
 // fireTaskCreates fires on_task_create triggers for tasks newly created above the
@@ -283,18 +284,22 @@ func (sc *Scheduler) fireTaskCreates(triggers []*db.AgentTrigger) {
 // message carries the task id/desc/goal + tool name + (truncated) input & output.
 func (sc *Scheduler) fireToolCalls(triggers []*db.AgentTrigger) {
 	var want []*db.AgentTrigger
+	var watchedTools []string
 	for _, tr := range triggers {
 		if tr.OnToolCall && len(tr.ToolNames) > 0 {
 			want = append(want, tr)
+			watchedTools = append(watchedTools, tr.ToolNames...)
 		}
 	}
 	last, _ := strconv.ParseInt(sc.mustState(schedKeyLastToolCall), 10, 64)
-	events, err := sc.pg.NewToolCallsSince(last)
-	if err != nil || len(events) == 0 {
+	events, maxID, err := sc.pg.NewToolCallsMatching(last, watchedTools)
+	if err != nil {
+		return
+	}
+	if maxID <= last {
 		return
 	}
 	// Advance the watermark even with no active trigger — see fireFindings.
-	maxID := last
 	for _, e := range events {
 		if e.NodeID > maxID {
 			maxID = e.NodeID
@@ -348,8 +353,16 @@ func (sc *Scheduler) mustState(key string) string {
 }
 
 func (sc *Scheduler) firedGoalSet() map[int64]bool {
+	return sc.loadIDSet(schedKeyFiredGoals)
+}
+
+func (sc *Scheduler) saveFiredGoalSet(set map[int64]bool) {
+	sc.saveIDSet(schedKeyFiredGoals, set)
+}
+
+func (sc *Scheduler) loadIDSet(key string) map[int64]bool {
 	out := map[int64]bool{}
-	raw := sc.mustState(schedKeyFiredGoals)
+	raw := sc.mustState(key)
 	if raw == "" {
 		return out
 	}
@@ -362,13 +375,13 @@ func (sc *Scheduler) firedGoalSet() map[int64]bool {
 	return out
 }
 
-func (sc *Scheduler) saveFiredGoalSet(set map[int64]bool) {
+func (sc *Scheduler) saveIDSet(key string, set map[int64]bool) {
 	ids := make([]int64, 0, len(set))
 	for id := range set {
 		ids = append(ids, id)
 	}
 	b, _ := json.Marshal(ids)
-	if err := sc.pg.SetSchedState(schedKeyFiredGoals, string(b)); err != nil {
-		log.Printf("[scheduler] save fired goals failed: %v", err)
+	if err := sc.pg.SetSchedState(key, string(b)); err != nil {
+		log.Printf("[scheduler] save %s failed: %v", key, err)
 	}
 }

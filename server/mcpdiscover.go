@@ -6,9 +6,9 @@ import (
 	"log"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/mcphttp"
+	"github.com/jaykwok/artex/agent"
+	"github.com/jaykwok/artex/db"
+	"github.com/jaykwok/artex/mcphttp"
 	einotool "github.com/cloudwego/eino/components/tool"
 )
 
@@ -16,7 +16,7 @@ import (
 // or legacy SSE),
 // so tools/list and cleanup are handled uniformly regardless of transport.
 type mcpClient interface {
-	Tools(context.Context) ([]einotool.InvokableTool, error)
+	Tools(context.Context) ([]einotool.EnhancedInvokableTool, error)
 	Close() error
 }
 
@@ -56,6 +56,7 @@ func (s *Server) discoverAndCacheMCP(ctx context.Context, m *db.MCPServer) error
 	if err != nil {
 		return err
 	}
+	s.mcpSchemas.Set(m, ts)
 	tools := make([]db.MCPTool, 0, len(ts))
 	for _, t := range ts {
 		name, desc, _ := agent.ToolMeta(t)

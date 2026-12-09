@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -131,14 +132,8 @@ func (d *DB) CreateInterceptPending(ruleID, convID int64, taskID, agentName, too
 	err := d.QueryRow(`
 INSERT INTO intercept_pending(rule_id, conversation_id, task_id, agent_name, tool_name, tool_input, reason, decision_source, audit)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
-		ruleIDPtr, convIDPtr, taskIDPtr, agentName, toolName, raw, reason, interceptSource(ruleID, reason), firstAudit(audits)).Scan(&id)
+		ruleIDPtr, convIDPtr, taskIDPtr, agentName, toolName, raw, reason, interceptSource(ruleID, reason, audits), firstAudit(audits)).Scan(&id)
 	return id, err
-}
-
-// DecideInterceptPending updates a pending record's status (allowed/denied/timeout).
-func (d *DB) DecideInterceptPending(id int64, status string) error {
-	_, err := d.Exec(`UPDATE intercept_pending SET status=$2, decided_at=NOW() WHERE id=$1`, id, status)
-	return err
 }
 
 // CreateDecidedIntercept inserts an intercept_pending row ALREADY in a final state
@@ -167,7 +162,7 @@ func (d *DB) CreateDecidedIntercept(ruleID, convID int64, taskID, agentName, too
 	err := d.QueryRow(`
 INSERT INTO intercept_pending(rule_id, conversation_id, task_id, agent_name, tool_name, tool_input, status, reason, decided_at, decision_source, audit)
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW(), $9, $10) RETURNING id`,
-		ruleIDPtr, convIDPtr, taskIDPtr, agentName, toolName, raw, status, reason, interceptSource(ruleID, reason), firstAudit(audits)).Scan(&id)
+		ruleIDPtr, convIDPtr, taskIDPtr, agentName, toolName, raw, status, reason, interceptSource(ruleID, reason, audits), firstAudit(audits)).Scan(&id)
 	return id, err
 }
 
@@ -215,14 +210,40 @@ type InterceptApprovalRow struct {
 	ConvTitle    string `json:"conv_title"`
 	ConvAgentKey string `json:"conv_agent_key"`
 	RuleName     string `json:"rule_name"`
+	IntentID     *int64 `json:"intent_id,omitempty"`
 }
 
 func scanInterceptApprovalRow(rows interface{ Scan(...any) error }, r *InterceptApprovalRow) error {
-	return rows.Scan(
+	err := rows.Scan(
 		&r.ID, &r.RuleID, &r.ConversationID, &r.TaskID, &r.AgentName,
 		&r.ToolName, &r.ToolInput, &r.Status, &r.Reason, &r.DecidedAt, &r.CreatedAt,
 		&r.DecisionSource, &r.ConvTitle, &r.ConvAgentKey, &r.RuleName,
 	)
+	if err == nil {
+		r.IntentID = parseAgentIntentID(r.AgentName)
+	}
+	return err
+}
+
+// parseAgentIntentID extracts the intent ID from structured worker labels like "work-1 · #42".
+func parseAgentIntentID(agentName string) *int64 {
+	idx := strings.LastIndex(agentName, "· #")
+	if idx < 0 {
+		return nil
+	}
+	rest := strings.TrimSpace(agentName[idx+len("· #"):])
+	end := 0
+	for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+		end++
+	}
+	if end == 0 {
+		return nil
+	}
+	id, err := strconv.ParseInt(rest[:end], 10, 64)
+	if err != nil || id <= 0 {
+		return nil
+	}
+	return &id
 }
 
 // Keep legacy rows without decision_source consistent with their displayed source.
@@ -244,7 +265,15 @@ LEFT JOIN intercept_rules ir ON ir.id = ip.rule_id`
 const approvalRowSelect = `SELECT ` + approvalRowColumns + approvalRowJoins
 const approvalRowSelectWithAudit = `SELECT ` + approvalRowColumns + `, ip.audit` + approvalRowJoins
 
-func interceptSource(ruleID int64, reason string) string {
+func interceptSource(ruleID int64, reason string, audits []*InterceptAudit) string {
+	if len(audits) > 0 && audits[0] != nil {
+		if audits[0].DecisionSource != "" {
+			return audits[0].DecisionSource
+		}
+		if audits[0].ModelFallback {
+			return "model"
+		}
+	}
 	if ruleID != 0 {
 		return "rule"
 	}

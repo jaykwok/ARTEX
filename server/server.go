@@ -19,15 +19,16 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/intercept"
-	"github.com/Autumn-27/artex/internal/einoruntime/checkpoint"
-	einotools "github.com/Autumn-27/artex/internal/einoruntime/tools"
-	"github.com/Autumn-27/artex/llmpool"
-	"github.com/Autumn-27/artex/llmrec"
-	"github.com/Autumn-27/artex/report"
-	"github.com/Autumn-27/artex/traffic"
+	"github.com/jaykwok/artex/agent"
+	"github.com/jaykwok/artex/db"
+	"github.com/jaykwok/artex/intercept"
+	"github.com/jaykwok/artex/internal/einoruntime/checkpoint"
+	einotools "github.com/jaykwok/artex/internal/einoruntime/tools"
+	"github.com/jaykwok/artex/internal/einoruntime/trace"
+	"github.com/jaykwok/artex/llmpool"
+	"github.com/jaykwok/artex/llmrec"
+	"github.com/jaykwok/artex/report"
+	"github.com/jaykwok/artex/traffic"
 	"github.com/cloudwego/eino/components/model"
 )
 
@@ -44,7 +45,15 @@ type Server struct {
 	ctx    context.Context
 
 	skillDir string // root directory for skill subdirectories
-	jwtKey   []byte // HS256 signing key loaded from / generated into dataDir/jwt.key
+	jwtKey   []byte // HS256 signing key loaded from / generated into keyDir/jwt.key
+
+	// authRevokeCh is closed & replaced whenever credentials rotate in-process,
+	// immediately cancelling every live SSE connection. sseAuthCheckInterval
+	// governs the periodic DB check that catches out-of-process password resets
+	// (defaults to 20s when zero).
+	authRevokeMu         sync.Mutex
+	authRevokeCh         chan struct{}
+	sseAuthCheckInterval time.Duration
 
 	// concMu serializes concurrency-cap decisions (admission + reconcile) so a
 	// scheduler tick and an HTTP settings change / task creation can't both count
@@ -57,7 +66,7 @@ type Server struct {
 	// installed by applyLLM. Task routers use it after an explicit chain is cleared.
 	llmProv   model.ToolCallingChatModel
 	llmDirect model.ToolCallingChatModel // concrete global provider, before any failover pool
-	llmCfg    agent.Config // current LLM config (key not exposed)
+	llmCfg    agent.Config               // current LLM config (key not exposed)
 	llmOn     bool
 	llmProf   string // active LLM profile name (for llmrec tagging)
 
@@ -73,6 +82,12 @@ type Server struct {
 	// cleared alongside chatBusy under chatMu. Aborting a run does NOT touch the P3
 	// trigger queue — the drain goroutine simply proceeds to the next queued fire.
 	chatCancel map[string]context.CancelCauseFunc
+
+	// resumeMu / resumingCP serializes checkpoint-backed approval resumes per
+	// checkpointID so duplicate clicks or parallel-ask sweeper ticks cannot
+	// launch concurrent ResumeWithParams calls against the same checkpoint.
+	resumeMu   sync.Mutex
+	resumingCP map[string]bool
 
 	// triggerQ buffers P3 trigger fires PER AGENT. A per-agent "pump" launches runs up
 	// to a concurrency limit derived from the agent's策略: serial → limit 1 (+ optional
@@ -111,8 +126,9 @@ type Server struct {
 	// Explicit task chains use one task-scoped dynamic provider shared by goals,
 	// planner, workers, and the main agent. Bundles are stable; their runtime reads
 	// the persisted current profile at every new LLM call.
-	taskAgentMu sync.Mutex
-	taskAgents  map[string]*taskAgentBundle
+	taskAgentMu    sync.Mutex
+	taskAgents     map[string]*taskAgentBundle
+	taskCompactors map[string]*agent.Compactor
 
 	// Cold task archives run through one persistent FIFO worker. The buffered wake
 	// channel coalesces enqueue bursts; the database remains the source of truth.
@@ -120,6 +136,8 @@ type Server struct {
 	archiveWG    sync.WaitGroup
 	backgroundWG sync.WaitGroup
 	side         *sideQuestionState
+	mcpSchemas   *mcpSchemaStore
+	agentHooks   *agent.RuntimeHooks
 }
 
 // provEntry is a cached provider + its config for one LLM profile id.
@@ -151,7 +169,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{},
 		profChatAgents: map[int64]*agent.ChatAgent{},
 		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg),
-		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1)}
+		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1),
+		mcpSchemas: newMCPSchemaStore()}
 	s.initSideQuestions()
 	// 熔断阈值/冷却是失败路径上的热参数，启动时把全局重试策略推给 Registry 一次；
 	// 之后每次保存策略再推一次（saveLLMRetryPolicy）。
@@ -173,54 +192,41 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		defer s.cfgMu.Unlock()
 		return s.llmOn
 	})
-	// Wire DB-stored prompt templates into the agents (新版方案 §3.3 / §5a). With no
-	// override row, agents keep their built-in defaults — behavior is unchanged.
+	// Wire DB-stored prompt/wrap-up policies, tool augmentation/resolution, traffic
+	// binding toggle, and subagent model resolution as instance-scoped RuntimeHooks.
 	if m.pg != nil {
-		agent.PromptOverride = func(key string) (string, bool) {
-			a, err := m.pg.GetAgentByKey(key)
-			if err != nil || a == nil {
-				return "", false
-			}
-			t, err := m.pg.CurrentPrompt(a.ID)
-			if err != nil || t == "" {
-				return "", false
-			}
-			return t, true
-		}
-		// Wire DB-stored wrap-up (settlement) prompts. Empty column → built-in default.
-		agent.WrapupOverride = func(key string) (string, bool) {
-			a, err := m.pg.GetAgentByKey(key)
-			if err != nil || a == nil || a.WrapupPrompt == "" {
-				return "", false
-			}
-			return a.WrapupPrompt, true
-		}
-		// Wire DB-stored wrap-up turn budgets. 0 / missing → built-in per-agent default.
-		agent.WrapupMaxTurnsOverride = func(key string) (int, bool) {
-			a, err := m.pg.GetAgentByKey(key)
-			if err != nil || a == nil || a.WrapupMaxTurns <= 0 {
-				return 0, false
-			}
-			return a.WrapupMaxTurns, true
-		}
-		// Wire DB-stored TASK-TIMEOUT wrap-up prompt/turns (worker/planner). Empty/0 → default.
-		agent.WrapupTaskTimeoutOverride = func(key string) (string, bool) {
-			a, err := m.pg.GetAgentByKey(key)
-			if err != nil || a == nil || a.TaskTimeoutWrapupPrompt == "" {
-				return "", false
-			}
-			return a.TaskTimeoutWrapupPrompt, true
-		}
-		agent.WrapupTaskTimeoutTurnsOverride = func(key string) (int, bool) {
-			a, err := m.pg.GetAgentByKey(key)
-			if err != nil || a == nil || a.TaskTimeoutWrapupMaxTurns <= 0 {
-				return 0, false
-			}
-			return a.TaskTimeoutWrapupMaxTurns, true
-		}
-		wireAgentAugment(m.pg, s.skillDir, s.hostTools) // 可见 skills/MCP + 流量/编排 host 工具装配进 agent 工具集
 		domainReg := buildDomainReg(m.Assets())
-		wireTools(m.pg, domainReg) // 内置工具表：按 agent 过滤 + 覆盖描述/schema + 注入默认值
+		toolResolve := seedToolsAndResolver(m.pg, domainReg)
+		s.agentHooks = &agent.RuntimeHooks{
+			AgentPolicy: func(key string) agent.AgentPolicy {
+				a, err := m.pg.GetAgentByKey(key)
+				if err != nil || a == nil {
+					return agent.AgentPolicy{}
+				}
+				pol := agent.AgentPolicy{
+					WrapupPrompt:           a.WrapupPrompt,
+					WrapupMaxTurns:         a.WrapupMaxTurns,
+					TaskTimeoutWrapup:      a.TaskTimeoutWrapupPrompt,
+					TaskTimeoutWrapupTurns: a.TaskTimeoutWrapupMaxTurns,
+				}
+				if t, err := m.pg.CurrentPrompt(a.ID); err == nil {
+					pol.Prompt = t
+				}
+				return pol
+			},
+			ToolAugment:             buildAgentAugment(m.pg, s.skillDir, s.mcpSchemas, s.hostTools),
+			ToolResolve:             toolResolve,
+			FindingTrafficBinding:   func() bool { return m.pg.GetBool(settingAgentTrafficBinding, false) },
+			VisionFallbackAvailable: func() bool { return s.visionProfileID() > 0 },
+			SubagentModelResolver: func(_ context.Context, role string, fallback model.ToolCallingChatModel) model.ToolCallingChatModel {
+				if a, err := m.pg.GetAgentByKey(role); err == nil && a != nil && a.LLMProfileID != nil {
+					if prov, _, ok := s.providerForProfile(*a.LLMProfileID); ok {
+						return prov
+					}
+				}
+				return fallback
+			},
+		}
 		seedPrompts(m.pg)          // 内置 agent 默认提示词正文播种进 agent_prompts(仅空时)
 		s.seedOrchestrationTools() // P2 跨任务编排工具 seed 进 tools 表(可按 agent 绑定)
 		if err := s.seedFindingRetester(); err != nil {
@@ -334,6 +340,7 @@ func (s *Server) loadLLMConfig() (agent.Config, bool) {
 	cfg.ThinkingType = p.ThinkingType
 	cfg.ReasoningEffort = p.ReasoningEffort
 	cfg.Stream = p.Streaming
+	cfg.DisableVision = !p.SupportsVision
 	cfg.MaxTokens, cfg.MaxTokensField = p.MaxTokens, p.MaxTokensField
 	cfg.SessionHeaderKey = p.SessionHeaderKey
 	s.applyProfileRetry(&cfg, p)
@@ -357,7 +364,8 @@ func (s *Server) saveLLMConfig(cfg agent.Config) error {
 	// (max_tokens / max_tokens_field)悄悄重置成零值。
 	var priority int
 	var poolExclude bool
-	streaming := true // 旧库/新建默认流式
+	streaming := true      // 旧库/新建默认流式
+	supportsVision := true // 默认支持直接读图
 	var maxTokens int
 	var maxTokensField string
 	var sessionHeaderKey string
@@ -366,6 +374,7 @@ func (s *Server) saveLLMConfig(cfg agent.Config) error {
 		for _, p := range profs {
 			if p.Name == "default" {
 				id, priority, poolExclude, streaming = p.ID, p.Priority, p.PoolExclude, p.Streaming
+				supportsVision = p.SupportsVision
 				maxTokens, maxTokensField = p.MaxTokens, p.MaxTokensField
 				sessionHeaderKey = p.SessionHeaderKey
 				retry = p.Retry
@@ -377,7 +386,7 @@ func (s *Server) saveLLMConfig(cfg agent.Config) error {
 		ID: id, Name: "default", Format: format, Model: cfg.Model, BaseURL: cfg.BaseURL, Proxy: cfg.Proxy,
 		APIKey: cfg.APIKey, RatePerSecond: cfg.RatePerSecond, RatePerMinute: cfg.RatePerMinute,
 		ContextWindowK: cfg.ContextWindowK, ThinkingType: cfg.ThinkingType, ReasoningEffort: cfg.ReasoningEffort, IsDefault: true,
-		Priority: priority, PoolExclude: poolExclude, Streaming: streaming,
+		Priority: priority, PoolExclude: poolExclude, Streaming: streaming, SupportsVision: supportsVision,
 		MaxTokens: maxTokens, MaxTokensField: maxTokensField, SessionHeaderKey: sessionHeaderKey,
 		Retry: retry,
 	})
@@ -426,6 +435,12 @@ func maxTokensResolver(cfg agent.Config) func() int {
 	return func() int { return maxTokens }
 }
 
+// supportsVisionResolver mirrors nonStreamingResolver for direct multimodal reading.
+func supportsVisionResolver(cfg agent.Config) func() bool {
+	supportsVision := !cfg.DisableVision
+	return func() bool { return supportsVision }
+}
+
 // applyLLM (re)builds the planner/worker/main-agent from cfg and installs them on
 // the running engine as the GLOBAL active pair. Safe to call at runtime (UI configures LLM).
 func (s *Server) applyLLM(cfg agent.Config) error {
@@ -461,13 +476,15 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 	cpStore := checkpoint.NewSQLiteCheckPointStore(s.m.pg)
 	win := cfg.CompactionWindow()
 	s.cfgMu.Lock()
-	s.chatAgent = agent.NewChatAgent(prov, cfg.Model, s.m.dir, sessions, win)
+	s.chatAgent = agent.NewChatAgent(prov, s.m.dir, sessions, win)
+	s.chatAgent.SetHooks(s.agentHooks)
 	s.chatAgent.SetCheckPointStore(cpStore)
 	s.chatAgent.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	s.chatAgent.SetWebSearch(s.m.WebSearchOpts())
 	s.chatAgent.SetGuard(s.chatGuard())
 	s.chatAgent.SetNonStreaming(nonStreamingResolver(cfg))
 	s.chatAgent.SetMaxTokens(maxTokensResolver(cfg))
+	s.chatAgent.SetSupportsVision(supportsVisionResolver(cfg))
 	s.llmProv = prov
 	s.llmCfg = cfg
 	s.llmOn = true
@@ -493,6 +510,7 @@ func (s *Server) loadProfileConfig(id int64) (agent.Config, bool) {
 	cfg.ThinkingType = p.ThinkingType
 	cfg.ReasoningEffort = p.ReasoningEffort
 	cfg.Stream = p.Streaming
+	cfg.DisableVision = !p.SupportsVision
 	cfg.MaxTokens, cfg.MaxTokensField = p.MaxTokens, p.MaxTokensField
 	cfg.SessionHeaderKey = p.SessionHeaderKey
 	s.applyProfileRetry(&cfg, p)
@@ -602,13 +620,15 @@ func (s *Server) chatAgentForProfile(id int64) *agent.ChatAgent {
 	}
 	sessions := checkpoint.NewSessionStore(s.m.pg)
 	cpStore := checkpoint.NewSQLiteCheckPointStore(s.m.pg)
-	ca := agent.NewChatAgent(s.poolForBinding(id, prov, cfg), cfg.Model, s.m.dir, sessions, cfg.CompactionWindow())
+	ca := agent.NewChatAgent(s.poolForBinding(id, prov, cfg), s.m.dir, sessions, cfg.CompactionWindow())
+	ca.SetHooks(s.agentHooks)
 	ca.SetCheckPointStore(cpStore)
 	ca.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
 	ca.SetWebSearch(s.m.WebSearchOpts())
 	ca.SetGuard(s.chatGuard())
 	ca.SetNonStreaming(nonStreamingResolver(cfg))
 	ca.SetMaxTokens(maxTokensResolver(cfg))
+	ca.SetSupportsVision(supportsVisionResolver(cfg))
 	s.profMu.Lock()
 	if ex := s.profChatAgents[id]; ex != nil { // lost the race → keep the winner
 		ca = ex
@@ -786,6 +806,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/llm/records/tasks", s.pgLLMTasks)
 	mux.HandleFunc("GET /api/llm/records/by-model", s.pgTokenByModel) // 按模型聚合本任务 token 用量
 	mux.HandleFunc("GET /api/llm/records/{id}", s.pgGetLLMRecord)
+	mux.HandleFunc("GET /api/traces", s.getTraces)
 	mux.HandleFunc("GET /api/settings", s.getSettings)
 	mux.HandleFunc("PUT /api/settings", s.putSettings)
 	// 漏洞 IM 推送。渠道是「多实例 + 各自过滤规则」的资源，因此独立成一组
@@ -817,6 +838,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PATCH /api/conversations/{id}/profile", s.pgUpdateConversation)
 	mux.HandleFunc("DELETE /api/conversations/{id}", s.pgDeleteConversation)
 	mux.HandleFunc("GET /api/conversations/{id}/messages", s.pgConversationMessages)
+	mux.HandleFunc("GET /api/conversations/{id}/stream", s.pgStreamConversationMessages)
 	mux.HandleFunc("POST /api/conversations/{id}/messages", s.pgSendConversationMessage)
 	mux.HandleFunc("POST /api/conversations/{id}/stop", s.pgStopConversation)
 	mux.HandleFunc("GET /api/conversations/{id}/messages/{seq}", s.pgConversationMsgDetail)
@@ -916,7 +938,7 @@ func (s *Server) Handler() http.Handler {
 
 	// /api/* goes through CORS + JWT; everything else is served by the embedded
 	// frontend (public — auth is enforced client-side and on the API). With the
-	// no-embed build the webui handler just 404s (run `next dev` separately).
+	// no-embed build the webui handler just 404s (run `npm run dev` in web/ separately).
 	api := cors(s.requireAuth(mux))
 	root := http.NewServeMux()
 	root.Handle("/api/", api)
@@ -960,30 +982,18 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, out) // no task selected: only global fields
 		return
 	}
-	out["llm_configured"] = s.engine.ReadyFor(t)
+	ready := s.engine.ReadyFor(t)
+	out["llm_configured"] = ready
 
 	st, _ := t.Store.Stats()
 	out["exploration"] = st
 
 	// per-task running state + heartbeat (distinct from "LLM configured").
-	intents, _ := t.Store.ListByKind(db.KindIntent, 100000)
-	inFlight := 0
-	for _, in := range intents {
-		if in.State == "running" {
-			inFlight++
-		}
-	}
-	goals, _ := t.Store.ListByKind(db.KindGoal, 10000)
-	goalsMet := 0
-	for _, g := range goals {
-		if g.State == "met" {
-			goalsMet++
-		}
-	}
+	inFlight, goalsTotal, goalsMet, _ := t.Store.StateCounts()
 	last := s.engine.LastActivity(t.ID)
 	paused := s.engine.IsPaused(t.ID)
 	activeCalls := s.engine.ActiveLLMCalls(t.ID)
-	running := s.engine.ReadyFor(t) && s.engine.Started(t.ID) && !paused
+	running := ready && s.engine.Started(t.ID) && !paused
 	// A live event-driven engine with no work is healthy idle. Only a persisted
 	// running intent without any corresponding LLM call can be considered stalled.
 	stalled := running && activeCalls == 0 && inFlight > 0 && last > 0 && time.Now().Unix()-last > 120
@@ -1009,7 +1019,7 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 		"llm_in_flight": activeCalls,
 		"last_activity": last,
 		"stalled":       stalled,
-		"goals_total":   len(goals),
+		"goals_total":   goalsTotal,
 		"goals_met":     goalsMet,
 	}
 	writeJSON(w, 200, out)
@@ -2661,6 +2671,8 @@ func parseActivitySession(sess string) (db.ActivitySessionFilter, bool) {
 		return db.ActivitySessionFilter{Main: true, MainSeg: &seg}, true
 	case sess == "plan":
 		return db.ActivitySessionFilter{Worker: "planner"}, true
+	case sess == "system":
+		return db.ActivitySessionFilter{System: true}, true
 	case strings.HasPrefix(sess, "intent:"):
 		id, err := strconv.ParseInt(strings.TrimPrefix(sess, "intent:"), 10, 64)
 		if err != nil {
@@ -2927,7 +2939,8 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	flusher.Flush()
 
-	ctx := r.Context()
+	ctx, cancelAuth := s.streamAuthContext(r)
+	defer cancelAuth()
 	ping := time.NewTicker(20 * time.Second)
 	defer ping.Stop()
 	for {
@@ -3022,25 +3035,35 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 	}
 	flusher.Flush()
 
-	ctx := r.Context()
+	ctx, cancelAuth := s.streamAuthContext(r)
+	defer cancelAuth()
 	ping := time.NewTicker(20 * time.Second)
 	defer ping.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case a, ok := <-ch:
+		case ev, ok := <-ch:
 			if !ok {
 				return
 			}
-			if a.ID <= since {
-				continue // already replayed
+			switch ev.Kind {
+			case StreamDelta:
+				if intentPtr != nil && (ev.Delta.IntentID == nil || *ev.Delta.IntentID != *intentPtr) {
+					continue
+				}
+				writeDeltaSSE(w, flusher, ev.Delta)
+			case StreamActivity:
+				a := ev.Activity
+				if a.ID <= since {
+					continue // already replayed
+				}
+				if intentPtr != nil && (a.NodeID == nil || *a.NodeID != *intentPtr) {
+					continue // scoped session: only this intent's steps
+				}
+				since = a.ID
+				sendSSE(a)
 			}
-			if intentPtr != nil && (a.NodeID == nil || *a.NodeID != *intentPtr) {
-				continue // scoped session: only this intent's steps
-			}
-			since = a.ID
-			sendSSE(a)
 		case <-ping.C:
 			fmt.Fprint(w, ": ping\n\n")
 			flusher.Flush()
@@ -3703,12 +3726,20 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 			}
 			maTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
 			resume := func() { s.reviveTask(t) } // set_goals 新增目标 → 把任务拉回 running
-			// 把上传附件的【绝对路径】清单拼进发给 agent 的消息,它据此用 Read/Bash 打开文件。
-			// taskDir = agent 的工作目录(CWD),与 chatUpload 落盘、ensureRunDir 一致。
+			// 把上传附件的【绝对路径】清单拼进发给 agent 的消息；图片附件在模型支持
+			// 直接读图时直接附入多模态输入，同时保留磁盘路径供脚本/报告引用。
 			taskDir := filepath.Join(s.m.dir, "tasks", t.ID)
-			agentMsg := composeAgentMessage(agentMessage, req.Attachments, taskDir)
+			agentMsg, imageParts := composeAgentInput(agentMessage, req.Attachments, taskDir, ma.SupportsVision(), s.visionProfileID() > 0)
+			turnCtx := trace.WithRoot(ctx, trace.RootMeta{
+				TaskID:    t.ID,
+				SessionID: fmt.Sprintf("main:%d", mainSeg),
+			})
+			turnCtx = agent.WithUserInputParts(turnCtx, imageParts)
+			turnCtx = agent.WithDeltaSink(turnCtx, func(kind, delta string) {
+				s.engine.publishTaskDelta(t.ID, "mainagent", nil, segPtr, kind, delta)
+			})
 			s.engine.BeginLLMCall(t.ID)
-			_, err := ma.Chat(ctx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, agentMsg, emit, t.Notify, resume, t.NotifyGoal, t.NotifyHint)
+			_, err := ma.Chat(turnCtx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, agentMsg, emit, t.Notify, resume, t.NotifyGoal, t.NotifyHint)
 			s.engine.EndLLMCall(t.ID)
 			if err != nil && ctx.Err() == nil {
 				s.engine.emitActivity(t, db.Activity{Worker: "mainagent", Kind: "text", IsError: true, Summary: "（主 Agent 出错：" + err.Error() + "）", MainSeg: segPtr})
@@ -3765,7 +3796,11 @@ func (s *Server) stopChat(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "task not found")
 		return
 	}
-	if !s.cancelTaskChat(t.ID, agent.AbortChatStoppedByUser) {
+	cancelled := s.cancelTaskChat(t.ID, agent.AbortChatStoppedByUser)
+	// A main-agent turn parked on approval has no live goroutine to cancel;
+	// always revoke pending decisions and checkpoints for this runner.
+	revoked, _ := s.m.pg.RevokeTaskRunnerApprovals(t.ID, "mainagent")
+	if !cancelled && !revoked {
 		writeJSON(w, 200, map[string]any{"status": "idle"})
 		return
 	}
@@ -3804,11 +3839,11 @@ func (s *Server) getReport(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	findings, _ := t.Store.ListByKind(db.KindFinding, 1000) // 纯漏洞（事实是独立的 KindFact，不进报告）
+	allCounts, _ := s.m.Assets().CountsByType()
 	counts := map[string]int{}
 	for _, ty := range []string{"root_domain", "ip", "subdomain", "app", "service", "endpoint"} {
-		ns, _ := s.m.Assets().QueryByType(ty, 100000, 0)
-		if len(ns) > 0 {
-			counts[ty] = len(ns)
+		if c := allCounts[ty]; c > 0 {
+			counts[ty] = c
 		}
 	}
 	md := report.Markdown(report.Input{
@@ -3827,6 +3862,20 @@ func (s *Server) getAudit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, 200, map[string]any{"entries": t.Guard.Audit(), "attributions": t.Guard.Attributions()})
+}
+
+// getTraces returns recent CloudWeGo Eino callback spans captured in memory
+// (Agent -> ChatModel / Tool -> Subagent), filtered by trace_id/task/session/component.
+func (s *Server) getTraces(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	spans := trace.Default().List(trace.Filter{
+		TraceID:   strings.TrimSpace(q.Get("trace_id")),
+		TaskID:    strings.TrimSpace(q.Get("task")),
+		SessionID: strings.TrimSpace(q.Get("session")),
+		Component: strings.TrimSpace(q.Get("component")),
+		Limit:     atoiDefault(q.Get("limit"), 200),
+	})
+	writeJSON(w, 200, map[string]any{"traces": spans})
 }
 
 // gc is a no-op stub (GC not yet implemented in the new asset store).

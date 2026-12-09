@@ -1,5 +1,3 @@
-"use client";
-
 import * as React from "react";
 
 import {
@@ -1019,7 +1017,7 @@ function CompanyDialog({ onSaved }: { onSaved: () => void }) {
           <BuildingIcon data-icon="inline-start" /> 新增企业
         </Button>
       </SheetTrigger>
-      <SheetContent className="w-full! max-w-none! gap-0 p-0 sm:w-[520px]! sm:max-w-[520px]!">
+      <SheetContent size="md" className="gap-0 p-0">
         <SheetHeader className="border-b p-6">
           <SheetTitle>新增企业</SheetTitle>
           <SheetDescription>配置企业及其资产范围。关键词只作为 Agent 提示，不会自动归属资产。</SheetDescription>

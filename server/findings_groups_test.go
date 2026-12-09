@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/jaykwok/artex/db"
 )
 
 func TestFindingPaginationParam(t *testing.T) {
@@ -225,10 +225,11 @@ func TestDeepenFindingCreatesAuditedIntentAndRevivesTask(t *testing.T) {
 		t.Fatalf("atomic system audit count=%d activity=%+v", auditCount, activity)
 	}
 	select {
-	case broadcast := <-live:
-		if broadcast.ID != persistedAudit.ID || broadcast.NodeID == nil || *broadcast.NodeID != intentID ||
+	case ev := <-live:
+		broadcast := ev.Activity
+		if ev.Kind != StreamActivity || broadcast.ID != persistedAudit.ID || broadcast.NodeID == nil || *broadcast.NodeID != intentID ||
 			broadcast.CreatedAt.IsZero() {
-			t.Fatalf("broadcast must reuse committed activity: broadcast=%+v persisted=%+v", broadcast, persistedAudit)
+			t.Fatalf("broadcast must reuse committed activity: ev=%+v persisted=%+v", ev, persistedAudit)
 		}
 	default:
 		t.Fatal("committed follow-up audit was not broadcast")

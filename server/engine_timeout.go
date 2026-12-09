@@ -8,8 +8,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
+	"github.com/jaykwok/artex/agent"
+	"github.com/jaykwok/artex/db"
 )
 
 // 任务级超时协调器(见 docs/任务级超时与收尾设计.md §4/§8.5)。
@@ -271,7 +271,12 @@ func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task) (met bool) {
 		return false
 	}
 	planner, _ := e.snapshotFor(t)
+	waitDeadline := time.Now().Add(20 * time.Second)
 	for planner == nil {
+		if t.llmStateSnapshot().FailoverState == "chain_exhausted" || time.Now().After(waitDeadline) {
+			log.Printf("[deadline] task %s 终局规划跳过：LLM 不可用（failover=%s）", t.ID, t.llmStateSnapshot().FailoverState)
+			return false
+		}
 		if sleepCtx(ctx, deadlinePollInterval) {
 			return false
 		}

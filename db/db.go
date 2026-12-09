@@ -11,7 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/Autumn-27/artex/config"
+	"github.com/jaykwok/artex/config"
 )
 
 //go:embed schema.sql
@@ -59,7 +59,7 @@ func Open(path string) (*DB, error) {
 	if strings.Contains(path, "?") {
 		sep = "&"
 	}
-	dsn := path + sep + "_pragma=busy_timeout(30000)&_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)&_txlock=immediate"
+	dsn := path + sep + "_pragma=busy_timeout(30000)&_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_txlock=immediate"
 	sqlDB, err := sql.Open("artex-sqlite", dsn)
 	if err != nil {
 		return nil, err
@@ -79,6 +79,15 @@ func Open(path string) (*DB, error) {
 }
 
 func (d *DB) initialize() error {
+	if err := d.applySchema(); err != nil {
+		return err
+	}
+	// Seeding uses the pool. Release the migration connection first so a
+	// single-connection in-memory database can serve those queries.
+	return d.seedBuiltins()
+}
+
+func (d *DB) applySchema() error {
 	ctx := context.Background()
 	conn, err := d.Conn(ctx)
 	if err != nil {
@@ -90,7 +99,7 @@ func (d *DB) initialize() error {
 	if err = conn.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return err
 	}
-	const currentSchemaVersion = 2
+	const currentSchemaVersion = 3
 	if version > currentSchemaVersion {
 		return fmt.Errorf("SQLite schema version %d is newer than this application", version)
 	}
@@ -116,7 +125,12 @@ func (d *DB) initialize() error {
 	if _, err = tx.Exec(schemaSQL + llmRecordsSchema + llmUsageSchema); err != nil {
 		return fmt.Errorf("apply SQLite schema: %w", err)
 	}
-	if _, err = tx.Exec("PRAGMA user_version=2"); err != nil {
+	if version > 0 && version < 3 {
+		if err = ensureColumn(tx, "llm_profiles", "supports_vision", "BOOLEAN NOT NULL DEFAULT true"); err != nil {
+			return fmt.Errorf("migrate SQLite v2->v3: %w", err)
+		}
+	}
+	if _, err = tx.Exec("PRAGMA user_version=3"); err != nil {
 		return err
 	}
 	if err = tx.Commit(); err != nil {
@@ -127,7 +141,41 @@ func (d *DB) initialize() error {
 			return err
 		}
 	}
-	return d.seedBuiltins()
+	return nil
+}
+
+func ensureColumn(tx *sql.Tx, table, column, definition string) error {
+	rows, err := tx.Query("PRAGMA table_info(" + table + ")")
+	if err != nil {
+		return err
+	}
+	found := false
+	for rows.Next() {
+		var (
+			cid        int
+			name, ctyp string
+			notnull    int
+			dflt       sql.NullString
+			pk         int
+		)
+		if err := rows.Scan(&cid, &name, &ctyp, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		if name == column {
+			found = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if found {
+		return nil
+	}
+	_, err = tx.Exec("ALTER TABLE " + table + " ADD COLUMN " + column + " " + definition)
+	return err
 }
 
 // builtinAgent describes one of the fixed agents and its prompt-variable catalog.
@@ -169,6 +217,10 @@ var builtinAgents = []builtinAgent{
 	{"auto", "Auto", "assistant", "平台操作助手：用工具管理任务(建/看/暂停/给提示)与资产，并可创建/修改 skill、自定义工具、MCP。", nil, false, nil},
 	// 渗透测试:内置「独立渗透」agent。经对话页驱动,一人从侦察到收尾走完整条渗透链,自己规划自己执行自己验证。默认开启交互式 shell。
 	{"pentest", "渗透测试", "assistant", "独立渗透 agent：一人从侦察→找攻击面→深入利用→验证→收尾走完整条链，自己规划、自己执行、自己对抗式验证。", nil, true, intp(0)},
+	// 只读子代理：由 worker/mainagent/retester/chat 按需委派，隔离上下文做并行侦察与流量分析。
+	// 工具集在运行时硬性裁剪为只读白名单，且不挂 Agent/RunWorkflow（maxDepth=1）。
+	{"recon", "只读侦察子代理", "subagent", "上下文隔离的只读侦察与代码/日志/配置审计子代理：只读分析，不修改资产库/探索图或执行写操作，返回带证据定位的结构化摘要。", nil, false, intp(300)},
+	{"traffic_analyst", "只读流量分析子代理", "subagent", "上下文隔离的只读流量分析子代理：按 host/端点/鉴权模式聚类分析已捕获 HTTP 流量，提炼鉴权差异、敏感泄露与关键 traffic_id，返回精简摘要。", nil, false, intp(300)},
 }
 
 // seedBuiltins inserts the fixed built-in agents and their variable catalog (idempotent).
@@ -210,7 +262,7 @@ ON CONFLICT (agent_id, var_name) DO UPDATE
 		}
 		_ = d.SetSetting("interactive_shell_default_v1", "true")
 	}
-	// Seed the built-in browser (Playwright) MCP once — DISABLED by default (用户
+	// Seed the built-in browser (StealthCDP) MCP once — DISABLED by default (用户
 	// 需要时自行启用), no proxy by default. The traffic-capture toggle injects/strips
 	// the recording proxy + CA at runtime (server.Manager.syncBrowserMCPProxy).
 	// Insert only if absent so we never clobber user edits (args/env/enabled/
@@ -219,7 +271,7 @@ ON CONFLICT (agent_id, var_name) DO UPDATE
 INSERT INTO mcp_servers(name, transport, command, args, env, enabled)
 VALUES ('browser', 'stdio', 'npx', $1, '{}', false)
 ON CONFLICT (name) DO NOTHING`,
-		`["@playwright/mcp","--headless"]`); err != nil {
+		`["-y","stealthcdp","--headless","--preset","agent"]`); err != nil {
 		return fmt.Errorf("seed browser mcp: %w", err)
 	}
 	// NOTE: the placeholder ScopeSentry data-source MCP (empty URL + empty X-API-Key,
@@ -238,8 +290,8 @@ ON CONFLICT (name) DO NOTHING`,
 
 // builtinSkillVisibility maps a shipped skill's directory name → the built-in
 // agent keys that should see it by default. The skill FILES themselves live on the
-// filesystem (SkillDir, loaded by norma at runtime); DB only carries this visibility
-// binding. Skills omitted here (e.g. playwright-cli, scopesentry) ship invisible by
+// filesystem (SkillDir, loaded at runtime); DB only carries this visibility
+// binding. Skills omitted here (e.g. stealthcdp, scopesentry) ship invisible by
 // default — the user turns them on per-agent when needed. scopesentry additionally
 // declares `mcps: ScopeSentry`, which only takes effect once it's made visible and
 // that MCP is enabled/configured.

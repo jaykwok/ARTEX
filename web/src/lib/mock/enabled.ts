@@ -1,3 +1,2 @@
-// Mock 开关。构建期注入的公开变量（NEXT_PUBLIC_ 前缀才在浏览器可读）。
-// Vercel 上设 NEXT_PUBLIC_MOCK=1 即整站走 mock、无需后端。
-export const MOCK = process.env.NEXT_PUBLIC_MOCK === "1";
+// Mock 开关。构建期由 Vite 注入（支持 VITE_MOCK=1 与兼容 NEXT_PUBLIC_MOCK=1）。
+export const MOCK = typeof __ARTEX_MOCK__ !== "undefined" ? __ARTEX_MOCK__ : false;

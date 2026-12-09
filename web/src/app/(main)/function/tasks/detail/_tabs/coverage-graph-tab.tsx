@@ -1,5 +1,3 @@
-"use client";
-
 import * as React from "react";
 import type { Graph as G6Graph } from "@antv/g6";
 import {
@@ -199,7 +197,7 @@ function graphLabel(n: CoverageGraphNode): string {
     if (n.port) parts.push(`:${n.port}`);
     if (n.page_title) parts.push(n.page_title);
     if (n.status_code) parts.push(String(n.status_code));
-    return parts.length ? parts.join(" · ") : n.domain || n.ip || n.label;
+    return parts.length ? parts.join(" · ") : ([n.domain, n.ip, n.label].find(Boolean) ?? n.label);
   }
   if (n.kind === "endpoint" && n.url) {
     try {

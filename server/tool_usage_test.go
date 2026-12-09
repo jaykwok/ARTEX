@@ -5,9 +5,9 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
-	einotools "github.com/Autumn-27/artex/internal/einoruntime/tools"
+	"github.com/jaykwok/artex/agent"
+	"github.com/jaykwok/artex/db"
+	einotools "github.com/jaykwok/artex/internal/einoruntime/tools"
 	einotool "github.com/cloudwego/eino/components/tool"
 )
 
@@ -62,5 +62,31 @@ func TestMeterToolFailureDoesNotBreakInvocation(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Fatalf("delegate calls: want 1, got %d", calls)
+	}
+}
+
+func TestToolDecoratorPreservesCapabilities(t *testing.T) {
+	base := einotools.NewFuncTool("analyze_image", "", nil, true, true, func(context.Context, string) (string, error) {
+		return "ok", nil
+	})
+	scoped := &visionScopedTool{ToolDecorator: einotools.ToolDecorator{Inner: base}}
+	if !scoped.ReadOnly() {
+		t.Fatal("visionScopedTool dropped ReadOnly capability")
+	}
+	if !scoped.ConcurrencySafe() {
+		t.Fatal("visionScopedTool dropped ConcurrencySafe capability")
+	}
+	if !scoped.AllowedAgent("worker") || scoped.AllowedAgent("planner") {
+		t.Fatal("visionScopedTool AllowedAgent check failed")
+	}
+	metered := meterTool(scoped, &recordingToolUsage{}, "analyze_image", "worker", agent.RunInfo{})
+	if ro, ok := metered.(einotools.ReadOnlyTool); !ok || !ro.ReadOnly() {
+		t.Fatal("meteredTool dropped ReadOnly capability")
+	}
+	if cs, ok := metered.(einotools.ConcurrencySafeTool); !ok || !cs.ConcurrencySafe() {
+		t.Fatal("meteredTool dropped ConcurrencySafe capability")
+	}
+	if sc, ok := metered.(einotools.AgentScopedTool); !ok || !sc.AllowedAgent("worker") || sc.AllowedAgent("planner") {
+		t.Fatal("meteredTool dropped AllowedAgent capability")
 	}
 }

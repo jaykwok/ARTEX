@@ -5,10 +5,8 @@
 //   - allow: immediately permits the call, skipping lower-priority rules.
 //   - deny:  blocks the call and returns a message to the model.
 //   - ask:   blocks the call, creates an intercept_pending record, writes an
-//     activity to the active conversation, then waits for the user to approve or
-//     deny via the /api/intercept/pending/{id}/decide endpoint.
-//
-// The timeout behaviour is configurable at runtime via SetTimeoutConfig.
+//     activity to the active conversation, and pauses via Eino StatefulInterrupt
+//     until the user approves or denies via /api/intercept/pending/{id}/decide.
 package intercept
 
 import (
@@ -16,13 +14,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/jaykwok/artex/db"
 )
 
 // ctxKey is the unexported context key type to avoid collisions.
@@ -82,38 +81,6 @@ type compiledRule struct {
 	re *regexp.Regexp
 }
 
-// pendingManager tracks in-flight "ask" requests via per-request channels.
-type pendingManager struct {
-	mu sync.Mutex
-	ch map[int64]chan bool
-}
-
-func newPendingManager() *pendingManager { return &pendingManager{ch: map[int64]chan bool{}} }
-
-func (p *pendingManager) add(id int64) chan bool {
-	ch := make(chan bool, 1)
-	p.mu.Lock()
-	p.ch[id] = ch
-	p.mu.Unlock()
-	return ch
-}
-
-func (p *pendingManager) resolve(id int64, allowed bool) {
-	p.mu.Lock()
-	ch, ok := p.ch[id]
-	delete(p.ch, id)
-	p.mu.Unlock()
-	if ok {
-		ch <- allowed
-	}
-}
-
-func (p *pendingManager) remove(id int64) {
-	p.mu.Lock()
-	delete(p.ch, id)
-	p.mu.Unlock()
-}
-
 // Reviewer runs the LLM fallback judge for one tool call and returns its verdict
 // as a Decision (Action ∈ allow|ask|deny; empty Action means the reply could not
 // be parsed). It is injected by the server layer so the intercept package stays
@@ -127,8 +94,7 @@ type Interceptor struct {
 	mu           sync.RWMutex
 	cached       []compiledRule  // sorted by priority DESC; nil means not loaded yet
 	enabledTools map[string]bool // nil means not loaded yet
-	pending      *pendingManager
-	reviewer     Reviewer // nil = LLM fallback judge not wired
+	reviewer     Reviewer        // nil = LLM fallback judge not wired
 }
 
 // SetReviewer installs the LLM fallback judge callback. Passing nil disables it.
@@ -150,7 +116,7 @@ var defaultEnabledTools = []string{
 // New creates an Interceptor backed by d. The rule cache is lazy-loaded on
 // first use.
 func New(d *db.DB) *Interceptor {
-	return &Interceptor{db: d, pending: newPendingManager()}
+	return &Interceptor{db: d}
 }
 
 // Invalidate clears the in-memory rule cache and the enabled-tools cache.
@@ -609,109 +575,25 @@ func (i *Interceptor) CreatePending(ctx context.Context, convID int64, dec Decis
 		"tool":       toolName,
 		"input":      json.RawMessage(input),
 	})
-	activity := db.Activity{
-		Kind:    "intercept_request",
-		Summary: fmt.Sprintf("工具 %s 请求审批 (#%d)", toolName, pendingID),
-		Detail:  string(detail),
-	}
-	if convID != 0 {
-		_, _ = i.db.AppendConvActivity(convID, activity)
-	} else if taskEmit != nil {
-		taskEmit(activity)
-	}
-	return pendingID, nil
-}
-
-// HandleAsk creates a pending approval record and blocks until the user decides
-// (via /api/intercept/pending/{id}/decide) or the per-rule timeout elapses.
-// Returns true if the user approved.
-//
-// convID == 0 means no active conversation (background pentest task). The
-// pending record is still created (conversation_id = NULL) so the approvals
-// page shows it and the sidebar badge lights up. The worker thread blocks just
-// like in a chat session — the user must visit the approvals page to unblock it.
-func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision, toolName string, input []byte) bool {
-	ruleID := dec.RuleID
-	taskID, agentName := taskInfoFromCtx(ctx)
-	taskEmit := taskEmitFromCtx(ctx)
-
-	audit := auditFor(ctx, dec, input, "pending")
-	pendingID, err := i.db.CreateInterceptPending(ruleID, convID, taskID, agentName, toolName, input, dec.Message, audit)
-	if err != nil {
-		return false
-	}
-
-	i.bindResult(ctx, pendingID, audit)
-	ch := i.pending.add(pendingID)
-	defer i.pending.remove(pendingID)
-	// Polling clients can decide after INSERT commits but before the channel is
-	// registered. Re-read after registration so that decision cannot be lost;
-	// later decisions will be delivered through ch.
-	if saved, err := i.db.GetInterceptDetail(pendingID); err == nil && saved != nil && saved.Status != "pending" {
-		return saved.Status == "allowed" || (saved.Audit != nil && saved.Audit.EffectiveAction == "allow")
-	}
-
-	detail, _ := json.Marshal(map[string]any{
-		"pending_id": pendingID,
-		"tool":       toolName,
-		"input":      json.RawMessage(input),
+	meta, _ := json.Marshal(map[string]any{
+		"intercept_id": pendingID,
+		"tool":         toolName,
 	})
 	activity := db.Activity{
-		Kind:    "intercept_request",
-		Summary: fmt.Sprintf("工具 %s 请求审批 (#%d)", toolName, pendingID),
-		Detail:  string(detail),
+		Kind:     "intercept_request",
+		Tool:     toolName,
+		Summary:  fmt.Sprintf("工具 %s 请求审批 (#%d)", toolName, pendingID),
+		Detail:   string(detail),
+		Metadata: meta,
 	}
-
-	if convID != 0 {
-		// Chat session: write inline card to the conversation stream.
-		_, _ = i.db.AppendConvActivity(convID, activity)
-	} else if taskEmit != nil {
-		// Task worker: emit to the exploration activity stream so it appears
-		// inline in the session transcript (the emit fn stamps NodeID + Worker).
+	if taskEmit != nil {
 		taskEmit(activity)
-	}
-
-	if !dec.TimeoutEnabled {
-		// No timeout: wait indefinitely until user decides or worker stops.
-		select {
-		case allowed := <-ch:
-			return allowed
-		case <-ctx.Done():
-			_, _ = i.db.ResolveIntercept(pendingID, "denied", "deny", "工作已取消")
-			_ = i.db.CompleteIntercept(pendingID, audit.RunID, audit.ToolUseID, "not_executed", "执行前工作已取消", false)
-			return false
+	} else if convID != 0 {
+		if _, err := i.db.AppendConvActivity(convID, activity); err != nil {
+			log.Printf("[intercept] append conv %d approval activity failed: %v", convID, err)
 		}
 	}
-
-	secs := dec.TimeoutSeconds
-	if secs <= 0 {
-		secs = 60
-	}
-	timer := time.NewTimer(time.Duration(secs) * time.Second)
-	defer timer.Stop()
-	select {
-	case allowed := <-ch:
-		return allowed
-	case <-timer.C:
-		allowed := dec.TimeoutAction == "allow"
-		action := "deny"
-		if allowed {
-			action = "allow"
-		}
-		resolved, err := i.db.ResolveIntercept(pendingID, "timeout", action, "审批超时，按超时策略处理")
-		if err != nil {
-			return false
-		}
-		if !resolved {
-			detail, err := i.db.GetInterceptDetail(pendingID)
-			return err == nil && detail != nil && (detail.Status == "allowed" || (detail.Audit != nil && detail.Audit.EffectiveAction == "allow"))
-		}
-		return allowed
-	case <-ctx.Done():
-		_, _ = i.db.ResolveIntercept(pendingID, "denied", "deny", "工作已取消")
-		_ = i.db.CompleteIntercept(pendingID, audit.RunID, audit.ToolUseID, "not_executed", "执行前工作已取消", false)
-		return false
-	}
+	return pendingID, nil
 }
 
 var ErrAlreadyDecided = errors.New("审批已处理或不存在，请刷新记录")
@@ -733,6 +615,5 @@ func (i *Interceptor) Decide(pendingID int64, allowed bool) error {
 	if !resolved {
 		return ErrAlreadyDecided
 	}
-	i.pending.resolve(pendingID, allowed)
 	return nil
 }

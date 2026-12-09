@@ -404,7 +404,7 @@ RETURNING `+taskCols, id, patch.Name != nil, patch.Name, patch.Pinned))
 func (d *DB) GetTask(id int64) (*Task, error) {
 	t, err := scanTask(d.QueryRow(`SELECT `+taskCols+` FROM tasks WHERE id=$1 AND deleted_at IS NULL`, id))
 	if err != nil {
-		if err.Error() == "sql: no rows in result set" {
+		if errors.Is(err, sql.ErrNoRows) {
 			return nil, nil
 		}
 		return nil, err
@@ -628,6 +628,12 @@ DELETE FROM assets WHERE id IN (SELECT id FROM deletable)`, id, expID)
 		return result, err
 	}
 	if _, err := tx.Exec(`DELETE FROM eino_sessions WHERE task_id=$1 OR exploration_id=$2`, id, expID); err != nil {
+		return result, err
+	}
+	// intercept_pending.task_id is untyped text with no FK, so cascade cannot
+	// clean it. Leaving rows behind keeps a ghost approval in the UI and lets a
+	// deleted task's checkpoint be resumed.
+	if _, err := tx.Exec(`DELETE FROM intercept_pending WHERE COALESCE(task_id,'')=$1`, strconv.FormatInt(id, 10)); err != nil {
 		return result, err
 	}
 	// llm_usage (the token metering ledger) is intentionally NOT deleted with the

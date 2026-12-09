@@ -21,8 +21,11 @@ func (d *DB) CompleteTaskArchive(
 	archivePath, sha256 string,
 	originalSize, compressedSize int64,
 ) error {
-	if snapshot == nil || snapshot.FormatVersion != TaskArchiveFormatVersion {
+	if snapshot == nil || (snapshot.FormatVersion != 3 && snapshot.FormatVersion != TaskArchiveFormatVersion) {
 		return ErrTaskArchiveFormatMismatch
+	}
+	if err := snapshot.ValidateStreams(); err != nil {
+		return err
 	}
 	countsRaw, err := json.Marshal(snapshot.DataCounts)
 	if err != nil {
@@ -139,7 +142,7 @@ WHERE id=$1`, archiveID, ArchiveReady, archivePath, sha256, originalSize, compre
 // idempotent for accounting/traffic retry scenarios and returns non-fatal
 // warnings for global objects that intentionally are not recreated.
 func (d *DB) RestoreTaskArchive(archiveID int64, snapshot *TaskArchiveSnapshot, remainingTimeoutSeconds int64) ([]string, error) {
-	return d.restoreTaskArchive(archiveID, snapshot, remainingTimeoutSeconds, nil)
+	return d.RestoreTaskArchiveWithStreams(archiveID, snapshot, remainingTimeoutSeconds, nil, nil)
 }
 
 // RestoreTaskArchiveWithLLMRecords restores a v2 package whose heavyweight LLM
@@ -153,26 +156,22 @@ func (d *DB) RestoreTaskArchiveWithLLMRecords(
 	if llmRecords == nil {
 		return nil, errors.New("nil streamed LLM record reader")
 	}
-	return d.restoreTaskArchive(archiveID, snapshot, remainingTimeoutSeconds, llmRecords)
+	return d.RestoreTaskArchiveWithStreams(archiveID, snapshot, remainingTimeoutSeconds, llmRecords, nil)
 }
 
-func (d *DB) restoreTaskArchive(
+// RestoreTaskArchiveWithStreams reads only streams declared by a verified manifest.
+func (d *DB) RestoreTaskArchiveWithStreams(
 	archiveID int64,
 	snapshot *TaskArchiveSnapshot,
 	remainingTimeoutSeconds int64,
-	llmRecords io.Reader,
+	llmRecords, sessions io.Reader,
 ) ([]string, error) {
-	if snapshot == nil || !IsTaskArchiveFormatSupported(snapshot.FormatVersion) {
-		return nil, ErrTaskArchiveFormatMismatch
+	if err := snapshot.ValidateStreams(); err != nil {
+		return nil, err
 	}
 	streamedLLMRecords := snapshot.StreamedTables["llm_records"]
-	if (len(snapshot.StreamedTables) > 0 && snapshot.FormatVersion < 2) ||
-		len(snapshot.StreamedTables) > 1 ||
-		(len(snapshot.StreamedTables) == 1 && streamedLLMRecords != TaskArchiveLLMRecordsPath) {
-		return nil, fmt.Errorf("%w: unsupported streamed table metadata", ErrTaskArchiveFormatMismatch)
-	}
-	if streamedLLMRecords != "" && llmRecords == nil {
-		return nil, fmt.Errorf("%w: streamed LLM records are missing", ErrTaskArchiveFormatMismatch)
+	if (streamedLLMRecords != "") != (llmRecords != nil) || (snapshot.StreamedTables["eino_sessions"] != "") != (sessions != nil) {
+		return nil, fmt.Errorf("%w: archive streams do not match manifest", ErrTaskArchiveFormatMismatch)
 	}
 	// Import the large history before opening the atomic manifest transaction.
 	// Each batch and its checkpoint commit together; the cold task remains hidden
@@ -270,10 +269,17 @@ WHERE archive.id=$1 `, archiveID).Scan(&taskID, &expID, &state); err != nil {
 	} else {
 		warnings = append(warnings, warning...)
 	}
-	for _, table := range []string{"side_question_sessions", "side_question_requests", "eino_sessions"} {
+	for _, table := range []string{"side_question_sessions", "side_question_requests"} {
 		if err := insertArchiveRows(tx, table, remappedTables[table]); err != nil {
 			return nil, fmt.Errorf("restore %s: %w", table, err)
 		}
+	}
+	if sessions != nil {
+		if err := readSessionArchive(tx, sessions, taskID, expID, snapshot.DataCounts["eino_sessions"]); err != nil {
+			return nil, fmt.Errorf("restore eino_sessions: %w", err)
+		}
+	} else if err := restoreInlineSessions(tx, snapshot, taskID, expID); err != nil {
+		return nil, fmt.Errorf("restore inline eino_sessions: %w", err)
 	}
 	if warning, err := restoreTaskScopes(tx, remappedTables["task_scope"]); err != nil {
 		return nil, err
@@ -400,7 +406,7 @@ func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 		"exploration_nodes": true, "exploration_edges": true, "exploration_anchors": true,
 		"task_constraints": true, "activity": true, "task_asset_links": true, "findings": true,
 		"llm_records": true, "llm_usage": true, "skill_usage": true, "tool_usage": true,
-		"side_question_sessions": true, "side_question_requests": true, "eino_sessions": true,
+		"side_question_sessions": true, "side_question_requests": true,
 	}
 	if !allowed[table] {
 		return fmt.Errorf("archive restore table %q is not allowed", table)

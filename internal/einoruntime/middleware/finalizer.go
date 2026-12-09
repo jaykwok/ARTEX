@@ -7,6 +7,7 @@ import (
 
 	"github.com/cloudwego/eino/adk"
 	einotool "github.com/cloudwego/eino/components/tool"
+	"github.com/cloudwego/eino/schema"
 )
 
 // FinalizerContinuationPrompt is injected when a Worker attempts to finish with
@@ -34,21 +35,35 @@ func NewWorkerFinalizerMiddleware(pendingFn, writesFn func() int) *WorkerFinaliz
 	}
 }
 
+func isProbeToolName(name string) bool {
+	return name == "Bash" || name == "WebFetch" || strings.HasPrefix(name, "mcp__") || strings.HasPrefix(name, "recipe__")
+}
+
 func (m *WorkerFinalizerMiddleware) WrapInvokableToolCall(
 	_ context.Context,
 	endpoint adk.InvokableToolCallEndpoint,
 	tCtx *adk.ToolContext,
 ) (adk.InvokableToolCallEndpoint, error) {
-	if m == nil || tCtx == nil {
-		return endpoint, nil
-	}
-	name := tCtx.Name
-	isProbe := name == "Bash" || name == "WebFetch" || strings.HasPrefix(name, "mcp__") || strings.HasPrefix(name, "recipe__")
-	if !isProbe {
+	if m == nil || tCtx == nil || !isProbeToolName(tCtx.Name) {
 		return endpoint, nil
 	}
 	return func(ctx context.Context, args string, opts ...einotool.Option) (string, error) {
 		out, err := endpoint(ctx, args, opts...)
+		m.probed.Store(true)
+		return out, err
+	}, nil
+}
+
+func (m *WorkerFinalizerMiddleware) WrapEnhancedInvokableToolCall(
+	_ context.Context,
+	endpoint adk.EnhancedInvokableToolCallEndpoint,
+	tCtx *adk.ToolContext,
+) (adk.EnhancedInvokableToolCallEndpoint, error) {
+	if m == nil || tCtx == nil || !isProbeToolName(tCtx.Name) {
+		return endpoint, nil
+	}
+	return func(ctx context.Context, arg *schema.ToolArgument, opts ...einotool.Option) (*schema.ToolResult, error) {
+		out, err := endpoint(ctx, arg, opts...)
 		m.probed.Store(true)
 		return out, err
 	}, nil

@@ -1,5 +1,3 @@
-"use client";
-
 import * as React from "react";
 
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";

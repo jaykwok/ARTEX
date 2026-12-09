@@ -1,5 +1,3 @@
-"use client";
-
 import * as React from "react";
 import {
   CheckIcon,
@@ -21,6 +19,7 @@ import { Markdown } from "@/components/markdown";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { useScrollViewportRef } from "@/components/ui/scroll-area";
 import { ApprovalDetail } from "@/components/approval-records";
 import type { Activity, InterceptPending } from "@/lib/types";
 import { partitionSubagentHistory, type SubagentHistory } from "@/lib/subagent-history";
@@ -52,6 +51,7 @@ const chip = (worker: string) =>
 // IntersectionObserver is unavailable, e.g. SSR).
 function useInView(rootMargin = "400px"): [React.RefObject<HTMLDivElement | null>, boolean] {
   const ref = React.useRef<HTMLDivElement | null>(null);
+  const viewportRef = useScrollViewportRef();
   const [inView, setInView] = React.useState(false);
   React.useEffect(() => {
     if (inView) return; // latch: once seen, stop observing
@@ -61,7 +61,7 @@ function useInView(rootMargin = "400px"): [React.RefObject<HTMLDivElement | null
       setInView(true);
       return;
     }
-    const root = el.closest('[data-slot="scroll-area-viewport"]') as HTMLElement | null;
+    const root = viewportRef?.current ?? null;
     const ob = new IntersectionObserver(
       (entries) => {
         if (entries.some((e) => e.isIntersecting)) setInView(true);
@@ -70,7 +70,7 @@ function useInView(rootMargin = "400px"): [React.RefObject<HTMLDivElement | null
     );
     ob.observe(el);
     return () => ob.disconnect();
-  }, [inView, rootMargin]);
+  }, [inView, rootMargin, viewportRef]);
   return [ref, inView];
 }
 
@@ -140,7 +140,6 @@ function ActivityTime({ ts }: { ts: string }) {
       dateTime={date.toISOString()}
       title={date.toLocaleString("zh-CN")}
       className="text-[10px] text-muted-foreground tabular-nums"
-      suppressHydrationWarning
     >
       {date.toLocaleString("zh-CN", {
         month: "2-digit",
@@ -192,16 +191,21 @@ function InterceptCard({
   step: Activity;
   getDetail: (seq: number) => Promise<string>;
 }) {
-  // extract pending_id from summary: "工具 Bash 请求审批 (#42)"
+  // Prefer structured metadata.intercept_id / step.tool; keep regex fallback for legacy rows.
   const pendingId = React.useMemo(() => {
+    if (typeof step.metadata?.intercept_id === "number" && step.metadata.intercept_id > 0) {
+      return step.metadata.intercept_id;
+    }
     const m = /\(#(\d+)\)/.exec(step.summary);
     return m ? parseInt(m[1], 10) : null;
-  }, [step.summary]);
+  }, [step.metadata?.intercept_id, step.summary]);
 
   const toolName = React.useMemo(() => {
+    if (step.tool) return step.tool;
+    if (step.metadata?.tool) return step.metadata.tool;
     const m = /工具\s+(\S+)\s+请求/.exec(step.summary);
     return m ? m[1] : step.summary;
-  }, [step.summary]);
+  }, [step.tool, step.metadata?.tool, step.summary]);
 
   const [detail, setDetail] = React.useState<Record<string, unknown> | null>(null);
   const [decided, setDecided] = React.useState<"allowed" | "denied" | "timeout" | null>(null);
@@ -415,6 +419,7 @@ function ToolBlock({
   }, [open, detailKey, use, result, getDetail, toolName]);
 
   const scrolledRef = React.useRef(false);
+  const viewportRef = useScrollViewportRef();
   React.useEffect(() => {
     scrolledRef.current = false;
     if (focused) setOpen(true);
@@ -422,7 +427,7 @@ function ToolBlock({
   React.useEffect(() => {
     if (!focused || !open || detail === null || scrolledRef.current) return;
     const el = targetRef.current;
-    const viewport = el?.closest('[data-slot="scroll-area-viewport"]');
+    const viewport = viewportRef?.current ?? null;
     if (!el || !viewport) return;
     scrolledRef.current = true;
     const center = () => {
@@ -449,7 +454,7 @@ function ToolBlock({
       viewport.removeEventListener("touchstart", stop);
       viewport.removeEventListener("pointerdown", stop);
     };
-  }, [focused, open, detail]);
+  }, [focused, open, detail, viewportRef]);
 
   function toggle() {
     setOpen((o) => !o);
@@ -758,12 +763,51 @@ function ExecView({
   );
 }
 
+export interface LiveStreamDelta {
+  kind: "text" | "thinking";
+  text: string;
+  worker?: string;
+}
+
+function LiveDeltaBlock({ delta, chat }: { delta: LiveStreamDelta; chat?: boolean }) {
+  if (!delta.text) return null;
+  if (delta.kind === "thinking") {
+    return (
+      <div className="mb-1.5 mt-1 rounded-lg border border-border/60 bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+        <div className="mb-1 flex items-center gap-1.5 text-[11px] font-medium">
+          <span className="size-1.5 animate-pulse rounded-full bg-blue-500" />
+          <span>推理中…</span>
+        </div>
+        <div className="max-h-48 overflow-y-auto whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed">
+          {delta.text}
+        </div>
+      </div>
+    );
+  }
+  if (chat) {
+    return (
+      <div className="mb-2 mt-1 flex min-w-0 flex-col gap-1">
+        <div className="min-w-0 flex-1 break-words rounded-lg bg-muted px-3 py-2">
+          <Markdown text={delta.text} />
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="mb-1.5 mt-1 flex min-w-0 items-start gap-1.5 rounded-md border border-border/50 bg-muted/30 px-2.5 py-1.5 text-xs">
+      {delta.worker && <span className={chip(delta.worker)}>{delta.worker}</span>}
+      <div className="min-w-0 flex-1 whitespace-pre-wrap break-words text-foreground">{delta.text}</div>
+    </div>
+  );
+}
+
 // Transcript renders a session's activity as a compact grouped execution replay:
 // human turns, thinking, tool calls (command+result paired), and messages — for
 // the main agent (interactive) and worker/planner (read-only) alike.
 export function Transcript({
   activity,
   live,
+  liveDelta,
   taskId,
   chat,
   fetchDetail,
@@ -771,26 +815,29 @@ export function Transcript({
 }: {
   activity: Activity[];
   live?: boolean;
+  liveDelta?: LiveStreamDelta | null;
   taskId?: string;
   chat?: boolean;
   fetchDetail?: (seq: number) => Promise<string>;
   focusedSeq?: number;
 }) {
   const transcriptRef = React.useRef<HTMLDivElement>(null);
+  const viewportRef = useScrollViewportRef();
   const [focusPadding, setFocusPadding] = React.useState(0);
   React.useLayoutEffect(() => {
     if (focusedSeq == null) { setFocusPadding(0); return; }
-    const viewport = transcriptRef.current?.closest('[data-slot="scroll-area-viewport"]');
+    const viewport = viewportRef?.current ?? null;
     if (!viewport) return;
     const measure = () => setFocusPadding(viewport.clientHeight / 2);
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(viewport);
     return () => observer.disconnect();
-  }, [focusedSeq]);
+  }, [focusedSeq, viewportRef]);
   return (
     <div ref={transcriptRef} className="flex flex-col gap-1" style={focusPadding ? { paddingBlock: focusPadding } : undefined}>
       <ExecView activity={activity} taskId={taskId} chat={chat} fetchDetail={fetchDetail} focusedSeq={focusedSeq} />
+      {liveDelta?.text ? <LiveDeltaBlock delta={liveDelta} chat={chat} /> : null}
       {live && (
         <div className="flex items-center gap-2 pl-2 pt-1 text-xs text-muted-foreground">
           <span className="flex gap-1">

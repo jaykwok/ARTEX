@@ -12,8 +12,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Autumn-27/artex/intercept"
-	"github.com/Autumn-27/artex/internal/einoruntime/middleware"
+	"github.com/jaykwok/artex/intercept"
+	"github.com/jaykwok/artex/internal/einoruntime/middleware"
 )
 
 // AuditEntry records one gated tool call.
@@ -43,31 +43,7 @@ func NewWithInterceptor(ic *intercept.Interceptor) *Guard {
 	return &Guard{attrib: map[string]int{}, interceptor: ic}
 }
 
-type steerGuard struct {
-	*Guard
-	drain func() (string, bool)
-}
-
-// WithSteer wraps g with a per-run steering channel drainer without mutating g,
-// making it safe to share one Guard across concurrent workers.
-func WithSteer(g *Guard, drain func() (string, bool)) middleware.GuardEvaluator {
-	if g == nil {
-		g = New()
-	}
-	if drain == nil {
-		return g
-	}
-	return &steerGuard{Guard: g, drain: drain}
-}
-
-func (s *steerGuard) DrainSteer(_ context.Context) (string, bool) {
-	if s.drain == nil {
-		return "", false
-	}
-	return s.drain()
-}
-
-// DrainSteer is a no-op on a bare Guard; use WithSteer to bind a session steerBox.
+// DrainSteer is a no-op on a bare Guard; callers wrap Guard to bind a session steerBox.
 func (g *Guard) DrainSteer(_ context.Context) (string, bool) { return "", false }
 
 type pendingAskPayload struct {

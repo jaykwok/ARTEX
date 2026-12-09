@@ -1,5 +1,3 @@
-"use client";
-
 import * as React from "react";
 
 import { SearchIcon } from "lucide-react";
@@ -347,7 +345,7 @@ export function AssetDslSearch({
           onKeyDown={handleKeyDown}
           onFocus={() => refresh(query, cursorPos())}
           onClick={() => refresh(query, cursorPos())}
-          onBlur={() => setTimeout(() => setOpen(false), 120)}
+          onBlur={() => setOpen(false)}
           className="h-8 pl-8 font-mono text-xs"
         />
         {open && suggestions.length > 0 && (

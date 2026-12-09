@@ -126,7 +126,7 @@ func TestAnthropicStreamAndConcatAndThinkingReplay(t *testing.T) {
 		t.Fatalf("meta=%+v", msg1.ResponseMeta)
 	}
 	u := msg1.ResponseMeta.Usage
-	if u == nil || u.PromptTokens != 120 || u.CompletionTokens != 42 || u.PromptTokenDetails.CachedTokens != 80 || u.PromptTokenDetails.CacheWriteTokens != 20 {
+	if u == nil || u.PromptTokens != 220 || u.CompletionTokens != 42 || u.PromptTokenDetails.CachedTokens != 80 || u.PromptTokenDetails.CacheWriteTokens != 20 {
 		t.Fatalf("usage=%+v", u)
 	}
 
@@ -451,3 +451,62 @@ func TestRetryPolicyAndQuotaNoRetryAndGetBodySnapshot(t *testing.T) {
 type rtFunc func(*http.Request) (*http.Response, error)
 
 func (f rtFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestAnthropicMessageTailCacheAndSkipsUnsignedThinking(t *testing.T) {
+	t.Parallel()
+	cm, err := NewChatModel(Config{
+		Format:       FormatAnthropic,
+		BaseURL:      "https://api.anthropic.com",
+		APIKey:       "sk-test",
+		Model:        "claude-sonnet-4",
+		ThinkingType: "enabled",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ti, err := ToolInfoFromMap("Read", "read file", map[string]any{"type": "object", "properties": map[string]any{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmWithTools, err := cm.WithTools([]*schema.ToolInfo{ti})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate cross-provider failover: an assistant message with reasoning text
+	// from OpenAI/DeepSeek has NO Anthropic signature and must not be emitted as
+	// an unsigned thinking block (which Anthropic rejects with HTTP 400).
+	unsignedAsst := &schema.Message{
+		Role:             schema.Assistant,
+		ReasoningContent: "reasoning from openai without anthropic signature",
+		Content:          "first answer",
+	}
+	in := []*schema.Message{
+		schema.SystemMessage("static prompt"),
+		schema.UserMessage("q1"),
+		unsignedAsst,
+		schema.UserMessage("q2"),
+	}
+	raw, err := cmWithTools.(*ChatModel).buildAnthropicBody(in, cmWithTools.(*ChatModel).resolveOptions(nil), false)
+	if err != nil {
+		t.Fatalf("buildAnthropicBody: %v", err)
+	}
+	var body struct {
+		Tools    []anthropicTool    `json:"tools"`
+		Messages []anthropicMessage `json:"messages"`
+	}
+	if err := json.Unmarshal(raw, &body); err != nil {
+		t.Fatal(err)
+	}
+	if len(body.Tools) != 1 || body.Tools[0].CacheControl == nil || body.Tools[0].CacheControl.Type != "ephemeral" {
+		t.Fatalf("expected ephemeral cache_control on last tool, got %+v", body.Tools)
+	}
+	if strings.Contains(string(raw), `"type":"thinking"`) {
+		t.Fatalf("unsigned thinking block must be omitted on Anthropic replay: %s", raw)
+	}
+	lastMsg := body.Messages[len(body.Messages)-1]
+	lastBlk := lastMsg.Content[len(lastMsg.Content)-1]
+	if lastBlk.CacheCtrl == nil || lastBlk.CacheCtrl.Type != "ephemeral" {
+		t.Fatalf("expected sliding ephemeral cache_control on trailing message block, got %+v", lastMsg)
+	}
+}

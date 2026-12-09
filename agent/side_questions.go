@@ -5,8 +5,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/Autumn-27/artex/internal/einoruntime/runner"
-	"github.com/Autumn-27/artex/sidequestion"
+	"github.com/jaykwok/artex/internal/einoruntime/runner"
+	"github.com/jaykwok/artex/sidequestion"
 )
 
 func attachSideCapture(ctx context.Context, opts *runner.Options) context.Context {

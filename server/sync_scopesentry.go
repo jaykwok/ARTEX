@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/mcphttp"
+	"github.com/jaykwok/artex/db"
+	"github.com/jaykwok/artex/mcphttp"
 )
 
 // 资产同步（ScopeSentry 数据源）。
@@ -151,6 +151,7 @@ func (s *Server) syncSSDatasource(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	s.mcpSchemas.Invalidate(id)
 	m.ID = id
 	// Best-effort tool discovery so the status card shows tools right away.
 	if m.Enabled {

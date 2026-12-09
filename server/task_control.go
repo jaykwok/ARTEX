@@ -3,13 +3,14 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"strings"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
+	"github.com/jaykwok/artex/agent"
+	"github.com/jaykwok/artex/db"
 )
 
 const maxBatchControlIDs = 100
@@ -183,7 +184,7 @@ func (s *Server) applyIntentControl(ctx context.Context, t *Task, iid int64, act
 		if node.State != "running" {
 			return out, fmt.Errorf("仅运行中的意图可以暂停")
 		}
-		if err := s.engine.ControlWork(ctx, iid, "pause"); err != nil {
+		if err := s.stopControlledIntent(ctx, t, iid, "pause"); err != nil {
 			return out, err
 		}
 		out.State = "paused"
@@ -215,7 +216,7 @@ func (s *Server) applyIntentControl(ctx context.Context, t *Task, iid int64, act
 			return out, fmt.Errorf("请填写删除原因")
 		}
 		if node.State == "running" {
-			if err := s.engine.ControlWork(ctx, iid, "cancel"); err != nil {
+			if err := s.stopControlledIntent(ctx, t, iid, "cancel"); err != nil {
 				return out, err
 			}
 		}
@@ -241,6 +242,23 @@ func (s *Server) applyIntentControl(ctx context.Context, t *Task, iid int64, act
 		return out, fmt.Errorf("action must be pause|resume|cancel")
 	}
 	return out, nil
+}
+
+// An intent waiting for approval has released its goroutine. Revoke that
+// pending decision before reporting a successful pause or allowing deletion.
+func (s *Server) stopControlledIntent(ctx context.Context, t *Task, iid int64, action string) error {
+	err := s.engine.ControlWork(ctx, iid, action)
+	if !errors.Is(err, errNoLiveWork) {
+		return err
+	}
+	stopped, dbErr := t.Store.PauseIntentAwaitingApproval(ctx, iid)
+	if dbErr != nil {
+		return dbErr
+	}
+	if !stopped {
+		return err
+	}
+	return nil
 }
 
 func (s *Server) controlTasksBatch(w http.ResponseWriter, r *http.Request) {

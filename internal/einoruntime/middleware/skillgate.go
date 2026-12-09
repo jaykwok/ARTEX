@@ -16,6 +16,7 @@ import (
 	"github.com/cloudwego/eino/adk/middlewares/skill"
 	einotool "github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
+	einotools "github.com/jaykwok/artex/internal/einoruntime/tools"
 	"gopkg.in/yaml.v3"
 )
 
@@ -342,6 +343,23 @@ func (c *SkillGateController) WrapInvokableToolCall(
 			return fmt.Sprintf("Error: tool %q is skill-gated; load its corresponding skill via %s first.", toolName, c.skillToolName), nil
 		}
 		return endpoint(ctx, args, opts...)
+	}, nil
+}
+
+func (c *SkillGateController) WrapEnhancedInvokableToolCall(
+	_ context.Context,
+	endpoint adk.EnhancedInvokableToolCallEndpoint,
+	tCtx *adk.ToolContext,
+) (adk.EnhancedInvokableToolCallEndpoint, error) {
+	if c == nil || len(c.gated) == 0 || tCtx == nil {
+		return endpoint, nil
+	}
+	toolName := tCtx.Name
+	return func(ctx context.Context, arg *schema.ToolArgument, opts ...einotool.Option) (*schema.ToolResult, error) {
+		if c.isToolLocked(toolName) {
+			return einotools.ToolResultFromText(fmt.Sprintf("Error: tool %q is skill-gated; load its corresponding skill via %s first.", toolName, c.skillToolName)), nil
+		}
+		return endpoint(ctx, arg, opts...)
 	}, nil
 }
 

@@ -4,19 +4,36 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
-	einomodel "github.com/Autumn-27/artex/internal/einoruntime/model"
+	"github.com/jaykwok/artex/db"
+	einomodel "github.com/jaykwok/artex/internal/einoruntime/model"
+	"github.com/cloudwego/eino/components"
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
 )
 
 // Compile-time check that *ChatModelRecorder implements Eino's ToolCallingChatModel.
 var _ model.ToolCallingChatModel = (*ChatModelRecorder)(nil)
+
+// GetType exposes the model name (or inner component type) for Eino callbacks.RunInfo.
+func (r *ChatModelRecorder) GetType() string {
+	if r != nil {
+		if r.modelName != "" {
+			return r.modelName
+		}
+		if typer, ok := r.inner.(components.Typer); ok {
+			if t := typer.GetType(); t != "" {
+				return t
+			}
+		}
+	}
+	return "ChatModelRecorder"
+}
 
 // ChatModelRecorder wraps an Eino model.ToolCallingChatModel to record
 // lightweight llm_usage metering on every call and full normalized + raw wire
@@ -322,7 +339,7 @@ func (r *ChatModelRecorder) serializeEinoRequest(input []*schema.Message, opts [
 			system = append(system, msg.Content)
 			continue
 		}
-		messages = append(messages, msg)
+		messages = append(messages, redactMessageForRecord(msg))
 	}
 	m := map[string]any{
 		"system":   system,
@@ -358,4 +375,37 @@ func (r *ChatModelRecorder) serializeEinoRequest(input []*schema.Message, opts [
 	}
 	b, _ := json.Marshal(m)
 	return string(b)
+}
+
+func redactMessageForRecord(msg *schema.Message) *schema.Message {
+	if msg == nil || len(msg.UserInputMultiContent) == 0 {
+		return msg
+	}
+	hasB64 := false
+	for _, p := range msg.UserInputMultiContent {
+		if p.Image != nil && p.Image.Base64Data != nil && *p.Image.Base64Data != "" {
+			hasB64 = true
+			break
+		}
+	}
+	if !hasB64 {
+		return msg
+	}
+	cp := *msg
+	parts := make([]schema.MessageInputPart, len(msg.UserInputMultiContent))
+	for i, p := range msg.UserInputMultiContent {
+		if p.Image != nil && p.Image.Base64Data != nil && *p.Image.Base64Data != "" {
+			mt := p.Image.MIMEType
+			if mt == "" {
+				mt = "image/jpeg"
+			}
+			redacted := fmt.Sprintf("<redacted base64 %s, %d chars>", mt, len(*p.Image.Base64Data))
+			imgCopy := *p.Image
+			imgCopy.Base64Data = &redacted
+			p.Image = &imgCopy
+		}
+		parts[i] = p
+	}
+	cp.UserInputMultiContent = parts
+	return &cp
 }

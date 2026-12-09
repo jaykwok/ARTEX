@@ -18,7 +18,7 @@ type Tool struct {
 	Enabled     bool            `json:"enabled"`
 	Kind        string          `json:"kind"`     // builtin | command | script | http
 	Exec        json.RawMessage `json:"exec"`     // 自定义工具执行规格(kind!=builtin)
-	Deferred    bool            `json:"deferred"` // schema 延迟(走 SearchExtraTools/ExecuteExtraTool)
+	Deferred    bool            `json:"deferred"` // schema 延迟（走 Eino tool_search 动态加载）
 	Calls       int             `json:"calls"`    // runtime ledger aggregate; not stored in tools
 }
 
@@ -55,8 +55,8 @@ func (d *DB) AddAgentToToolBinding(agentKey string, keys []string) error {
 }
 
 // RemoveAgentFromToolBindings strips an agent key from every tool's `agents`
-// JSONB array — called when a custom agent is deleted so no tool keeps a dangling
-// binding. Uses jsonb `-` (remove array element) guarded by `?` (membership).
+// JSON array — called when a custom agent is deleted so no tool keeps a dangling
+// binding. Uses SQLite json_array_remove guarded by json_each membership.
 func (d *DB) RemoveAgentFromToolBindings(agentKey string) error {
 	_, err := d.Exec(`UPDATE tools SET updated_at=now(), agents = json_array_remove(agents, $1) WHERE $1 IN (SELECT value FROM json_each(agents))`, agentKey)
 	return err

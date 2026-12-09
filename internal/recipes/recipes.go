@@ -16,9 +16,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Autumn-27/artex/config"
-	einotools "github.com/Autumn-27/artex/internal/einoruntime/tools"
-	"github.com/Autumn-27/artex/internal/toolrun"
+	"github.com/jaykwok/artex/config"
+	einotools "github.com/jaykwok/artex/internal/einoruntime/tools"
+	"github.com/jaykwok/artex/internal/toolrun"
 	einotool "github.com/cloudwego/eino/components/tool"
 	"github.com/cloudwego/eino/schema"
 	"gopkg.in/yaml.v3"

@@ -12,13 +12,13 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/intercept"
-	"github.com/Autumn-27/artex/internal/einoruntime/middleware"
-	"github.com/Autumn-27/artex/internal/einoruntime/runner"
+	"github.com/jaykwok/artex/agent"
+	"github.com/jaykwok/artex/db"
+	"github.com/jaykwok/artex/intercept"
+	"github.com/jaykwok/artex/internal/einoruntime/middleware"
+	"github.com/jaykwok/artex/internal/einoruntime/runner"
+	"github.com/jaykwok/artex/internal/einoruntime/trace"
 	"github.com/cloudwego/eino/adk"
-	"github.com/cloudwego/eino/compose"
 	"github.com/cloudwego/eino/schema"
 )
 
@@ -69,6 +69,7 @@ const (
 )
 
 var errWorkControlConflict = errors.New("work control conflict")
+var errNoLiveWork = fmt.Errorf("%w: no live worker", errWorkControlConflict)
 
 // retryableWorkerModelError excludes errors already handled by the task router.
 // In particular, a quota error after partial streaming advances the task cursor
@@ -141,8 +142,7 @@ type Engine struct {
 	// resolve returns a task's dedicated planner/worker (wired by the server as the
 	// authoritative task-router). nil,nil means this task is deliberately unavailable
 	// (for example an exhausted failover chain) — there is no global-pair fallback.
-	resolve              func(t *Task) (*agent.Planner, *agent.Worker)
-	resolveAuthoritative bool
+	resolve func(t *Task) (*agent.Planner, *agent.Worker)
 	// readiness reports whether a global LLM provider is configured — the signal behind
 	// Ready()/the llm_configured indicator. Wired once at startup; nil → not ready.
 	readiness func() bool
@@ -150,10 +150,7 @@ type Engine struct {
 	// pauses on a StatefulInterrupt approval gate.
 	onInterrupt func(cpID string, recs []runner.InterruptRecord)
 
-	// Top-level Eino compose.Graph orchestrating gate -> planner -> goal_verify -> worker_dispatch.
-	graphOnce sync.Once
-	taskGraph compose.Runnable[*TaskGraphState, *TaskGraphState]
-	workWake  sync.Map // taskID -> chan struct{} (buf 1) for immediate worker wakeup
+	workWake sync.Map // taskID -> chan struct{} (buf 16) for immediate worker wakeup
 }
 
 // SetInterruptHandler registers a callback invoked whenever a worker pauses for
@@ -237,15 +234,38 @@ func (e *Engine) IsDeleting(taskID string) bool {
 // hold deleteMu for reading so StopTask cannot race WaitGroup.Add with Wait.
 func (e *Engine) registerTaskRoutines(parent context.Context, taskID string, count int) *taskRuntime {
 	e.runtimeMu.Lock()
-	defer e.runtimeMu.Unlock()
 	rt := e.runtimes[taskID]
+	if rt != nil && rt.ctx.Err() != nil {
+		// Prior run exited on terminal status; drain its finished goroutines
+		// before attaching a fresh taskRuntime for a revived run.
+		old := rt
+		delete(e.runtimes, taskID)
+		e.runtimeMu.Unlock()
+		old.wg.Wait()
+		e.runtimeMu.Lock()
+		rt = e.runtimes[taskID]
+	}
 	if rt == nil {
 		ctx, cancel := context.WithCancel(parent)
 		rt = &taskRuntime{ctx: ctx, cancel: cancel}
 		e.runtimes[taskID] = rt
 	}
 	rt.wg.Add(count)
+	e.runtimeMu.Unlock()
 	return rt
+}
+
+// releaseTerminalTask cancels a finished task's planner/worker loops so
+// terminal tasks do not keep idle goroutines alive indefinitely. StopTask can
+// still Wait on e.runtimes[taskID] safely, and reviveTask can restart via Run.
+func (e *Engine) releaseTerminalTask(taskID string) {
+	e.runtimeMu.Lock()
+	if rt := e.runtimes[taskID]; rt != nil {
+		rt.cancel()
+	}
+	e.runtimeMu.Unlock()
+	e.started.Delete(taskID)
+	e.workWake.Delete(taskID)
 }
 
 func runTaskRoutine(rt *taskRuntime, fn func(context.Context)) {
@@ -452,7 +472,7 @@ func (e *Engine) ControlWork(ctx context.Context, intentID int64, action string)
 	run := e.work[intentID]
 	if run == nil {
 		e.workMu.Unlock()
-		return fmt.Errorf("%w: 意图 %d 当前没有运行中的 work（可能已结束或未被领取）", errWorkControlConflict, intentID)
+		return fmt.Errorf("%w: 意图 %d 当前没有运行中的 work（可能已结束或未被领取）", errNoLiveWork, intentID)
 	}
 	if run.action != "" {
 		e.workMu.Unlock()
@@ -606,9 +626,7 @@ func (h steerHooks) PostToolUse(ctx context.Context, name string, input json.Raw
 }
 
 func (h steerHooks) CompletePending(pendingID int64, output string, isErr bool) {
-	if comp, ok := h.inner.(interface {
-		CompletePending(pendingID int64, output string, isErr bool)
-	}); ok {
+	if comp, ok := h.inner.(middleware.PendingCompleter); ok {
 		comp.CompletePending(pendingID, output, isErr)
 	}
 }
@@ -689,11 +707,39 @@ func (e *Engine) emitActivity(t *Task, r db.Activity) db.Activity {
 	return r
 }
 
-// appendActivity persists one activity row, retrying briefly on write failure.
-// Concurrent planner + worker inserts into the same exploration's activity log
-// occasionally fail; a couple of quick retries recover most. Crucially, every
-// failure is now LOGGED (it used to be swallowed by an `if err == nil`), so the
-// underlying DB error is finally visible for diagnosis.
+// publishTaskDelta fans a transient token-level streaming chunk out over the
+// task SSE broadcaster without writing to SQLite.
+func (e *Engine) publishTaskDelta(taskID, worker string, nodeID *int64, mainSeg *int, kind, delta string) {
+	if e == nil || e.bc == nil || delta == "" {
+		return
+	}
+	e.bc.PublishDelta(taskID, StreamDeltaPayload{
+		Worker:   worker,
+		Kind:     kind,
+		Delta:    delta,
+		IntentID: nodeID,
+		MainSeg:  mainSeg,
+	})
+}
+
+// taskContext returns the task's cancellation context (cancelled on stop/delete/
+// server shutdown), falling back to the engine's root context if no live runtime
+// is attached yet.
+func (e *Engine) taskContext(taskID string) context.Context {
+	if e == nil {
+		return context.Background()
+	}
+	e.runtimeMu.Lock()
+	rt := e.runtimes[taskID]
+	e.runtimeMu.Unlock()
+	if rt != nil && rt.ctx != nil {
+		return rt.ctx
+	}
+	return context.Background()
+}
+
+// appendActivity persists one activity row, retrying briefly on transient write
+// contention while failing fast on permanent constraint errors (FK/UNIQUE).
 func (e *Engine) appendActivity(t *Task, r db.Activity) (int64, error) {
 	var id int64
 	var err error
@@ -704,6 +750,9 @@ func (e *Engine) appendActivity(t *Task, r db.Activity) (int64, error) {
 					t.ID, attempt, r.Worker, r.Kind, r.Tool)
 			}
 			return id, nil
+		}
+		if isFKViolation(err) || db.IsUniqueViolation(err) {
+			return 0, err
 		}
 		log.Printf("[activity] task %s 写入失败 (第 %d/3 次, worker=%s kind=%s tool=%s expID=%d): %v",
 			t.ID, attempt, r.Worker, r.Kind, r.Tool, t.Store.ID(), err)
@@ -720,15 +769,12 @@ func (e *Engine) SetReadiness(fn func() bool) { e.readiness = fn }
 // Called once at startup before any task loop runs, so no lock is needed on reads.
 func (e *Engine) SetAgentResolver(fn func(t *Task) (*agent.Planner, *agent.Worker)) {
 	e.resolve = fn
-	e.resolveAuthoritative = false
 }
 
-// SetAuthoritativeAgentResolver installs a resolver whose nil result must not
-// fall through to the global provider. Task-level failover chains use this so a
-// fully exhausted chain cannot silently bypass its configured boundary.
+// SetAuthoritativeAgentResolver installs a per-task planner/worker resolver.
+// Deprecated alias kept for callers migrating to SetAgentResolver.
 func (e *Engine) SetAuthoritativeAgentResolver(fn func(t *Task) (*agent.Planner, *agent.Worker)) {
 	e.resolve = fn
-	e.resolveAuthoritative = true
 }
 
 // snapshotFor returns the planner/worker a task should run on, from the task-router
@@ -736,10 +782,7 @@ func (e *Engine) SetAuthoritativeAgentResolver(fn func(t *Task) (*agent.Planner,
 // failover chain); there is no global-pair fallback.
 func (e *Engine) snapshotFor(t *Task) (*agent.Planner, *agent.Worker) {
 	if e.resolve != nil {
-		p, w := e.resolve(t)
-		if (p != nil && w != nil) || e.resolveAuthoritative {
-			return p, w
-		}
+		return e.resolve(t)
 	}
 	return nil, nil
 }
@@ -821,7 +864,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 	heartbeat := time.NewTimer(interval)
 	defer heartbeat.Stop()
 
-	// runRound 跑一轮规划(含 debounce 合并)，经 Eino compose.Graph 执行 gate -> planner -> goal_verify -> worker_dispatch。
+	// runRound 跑一轮规划(含 debounce 合并)，顺序执行 gate -> planner -> goal_verify -> worker_dispatch。
 	runRound := func(src string) {
 		timer := time.NewTimer(e.debounce)
 	drain:
@@ -838,6 +881,10 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 	}
 
 	for {
+		if isTerminalStatus(e.m.TaskStatus(t.ID)) {
+			e.releaseTerminalTask(t.ID)
+			return
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -846,6 +893,10 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		case <-heartbeat.C:
 			// 周期兜底:死锁兜底 + 唤醒去监督飞行中的 worker(steer/kill) + 周期复查。
 			runRound("heartbeat")
+		}
+		if isTerminalStatus(e.m.TaskStatus(t.ID)) {
+			e.releaseTerminalTask(t.ID)
+			return
 		}
 		// 每次唤醒(边沿或心跳)后重臂心跳:任意规划触发都重算这段静置计时。
 		resetPlannerTimer(heartbeat, interval)
@@ -882,10 +933,8 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, name string) {
 			continue // 任务超时收尾中:不再领新意图(在跑的自行收尾,协调器等其 drain)
 		}
 		if isTerminalStatus(e.m.TaskStatus(t.ID)) {
-			if sleepCtx(ctx, 1000*time.Millisecond) {
-				return
-			}
-			continue // 任务已终态(done/failed/timeout):停止领取遗留意图,别在完成后空跑 frontier
+			e.releaseTerminalTask(t.ID)
+			return
 		}
 		if !e.beginTaskOperation(t.ID) {
 			return
@@ -893,7 +942,7 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, name string) {
 		claimed := e.runWorkerStep(ctx, t, name, worker)
 		e.decInflight(t.ID)
 		if !claimed {
-			timer := time.NewTimer(800 * time.Millisecond)
+			timer := time.NewTimer(2500 * time.Millisecond)
 			select {
 			case <-ctx.Done():
 				timer.Stop()
@@ -958,6 +1007,14 @@ func (e *Engine) runIntentWithResume(ctx context.Context, t *Task, name string, 
 	if e.onInterrupt != nil {
 		workCtx = agent.WithInterruptHandler(workCtx, e.onInterrupt)
 	}
+	workCtx = trace.WithRoot(workCtx, trace.RootMeta{
+		TaskID:    t.ID,
+		SessionID: fmt.Sprintf("intent:%d", iid),
+	})
+	workCtx = agent.WithDeltaSink(workCtx, func(kind, delta string) {
+		nid := iid
+		e.publishTaskDelta(t.ID, name, &nid, nil, kind, delta)
+	})
 	hooks := steerHooks{
 		inner:  t.Guard,
 		drain:  func() (string, bool) { return e.drainSteer(iid) },
@@ -1173,9 +1230,8 @@ func (e *Engine) resumeInterruptedIntent(ctx context.Context, t *Task, intentID 
 			e.decInflight(t.ID)
 		}
 	}()
-	_, worker := e.snapshotFor(t)
-	if worker == nil {
-		return fmt.Errorf("worker 尚未就绪")
+	if !e.taskAcceptsApproval(t) {
+		return fmt.Errorf("%w: task no longer accepts approval", db.ErrIntentStateConflict)
 	}
 	node, err := t.Store.GetNode(intentID)
 	if err != nil {
@@ -1185,8 +1241,11 @@ func (e *Engine) resumeInterruptedIntent(ctx context.Context, t *Task, intentID 
 		return fmt.Errorf("intent not found")
 	}
 	if node.State != "running" {
-		_, _ = t.Store.CompareAndSetIntentState(intentID, node.State, "running")
-		node.State = "running"
+		return fmt.Errorf("%w: interrupted intent is now %s", db.ErrIntentStateConflict, node.State)
+	}
+	_, worker := e.snapshotFor(t)
+	if worker == nil {
+		return fmt.Errorf("worker 尚未就绪")
 	}
 	workerName := node.Owner
 	if workerName == "" {

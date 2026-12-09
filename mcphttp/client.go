@@ -1,4 +1,6 @@
-// Package mcphttp contains remote Streamable HTTP and legacy SSE MCP clients.
+// Package mcphttp contains remote Streamable HTTP, legacy SSE, and stdio MCP
+// clients supporting MCP 2026-07-28 (per-request _meta + server/discover) with
+// automatic fallback to 2025-11-25 / 2025-06-18 and legacy SSE 2024-11-05.
 //
 // The core mcp package only speaks stdio; this adapts an HTTP/JSON-RPC MCP server
 // to the same tool.CoreTool shape (mcp__server__tool) WITHOUT touching the SDK.
@@ -23,14 +25,12 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Autumn-27/artex/config"
-	einotools "github.com/Autumn-27/artex/internal/einoruntime/tools"
-	"github.com/Autumn-27/artex/internal/tooloutput"
+	"github.com/jaykwok/artex/config"
+	einotools "github.com/jaykwok/artex/internal/einoruntime/tools"
+	"github.com/jaykwok/artex/internal/tooloutput"
 	einotool "github.com/cloudwego/eino/components/tool"
+	"github.com/cloudwego/eino/schema"
 )
-
-const protocolVersion = "2025-06-18"
-const legacySSEProtocolVersion = "2024-11-05"
 
 // ToolName mirrors mcp.ToolName so remote tools share the mcp__server__tool scheme.
 func ToolName(server, name string) string { return "mcp__" + server + "__" + name }
@@ -79,6 +79,7 @@ type Client struct {
 	pending      map[int]chan *rpcResponse
 	streamErr    chan error
 	protocol     string
+	modern       bool
 }
 
 func normalizeHeaders(headers map[string]string) (map[string]string, error) {
@@ -114,7 +115,7 @@ func New(ctx context.Context, server, url string, headers map[string]string, ins
 		url:      url,
 		headers:  cleanHeaders,
 		http:     hc,
-		protocol: protocolVersion,
+		protocol: protocolVersionModern,
 	}
 	if err := c.initialize(ctx); err != nil {
 		return nil, err
@@ -264,22 +265,72 @@ func (c *Client) readLegacySSE(r *bufio.Reader) {
 }
 
 func (c *Client) initialize(ctx context.Context) error {
-	version := c.protocol
-	if version == "" {
-		version = protocolVersion
+	// Streamable HTTP: probe MCP 2026-07-28 (stateless server/discover + _meta)
+	// first without tripping the circuit breaker on legacy 4xx/method-not-found.
+	if !c.legacySSE {
+		c.setProtocol(protocolVersionModern, false)
+		raw, err := c.callWithBreaker(ctx, "server/discover", withModernMeta(nil), false)
+		if err == nil && isValidDiscoverResult(raw) {
+			c.setProtocol(protocolVersionModern, true)
+			return nil
+		}
+		// Fallback to stateful 2025-11-25 → 2025-06-18 initialize handshake.
+		var initErr error
+		for i, ver := range []string{protocolVersionLegacy2025Nov, protocolVersion} {
+			c.setProtocol(ver, false)
+			record := i == 1
+			resRaw, err := c.callWithBreaker(ctx, "initialize", map[string]any{
+				"protocolVersion": ver,
+				"capabilities":    map[string]any{},
+				"clientInfo":      map[string]any{"name": mcpClientName, "version": mcpClientVersion},
+			}, record)
+			if err == nil {
+				c.setProtocol(parseNegotiatedProtocol(resRaw, ver), false)
+				return c.notify(ctx, "notifications/initialized", map[string]any{})
+			}
+			initErr = err
+		}
+		return initErr
 	}
-	if _, err := c.call(ctx, "initialize", map[string]any{
+
+	version := c.currentProtocol()
+	if version == "" {
+		version = legacySSEProtocolVersion
+	}
+	resRaw, err := c.call(ctx, "initialize", map[string]any{
 		"protocolVersion": version,
 		"capabilities":    map[string]any{},
-		"clientInfo":      map[string]any{"name": "artex", "version": "0.2"},
-	}); err != nil {
+		"clientInfo":      map[string]any{"name": mcpClientName, "version": mcpClientVersion},
+	})
+	if err != nil {
 		return err
 	}
+	c.setProtocol(parseNegotiatedProtocol(resRaw, version), false)
 	return c.notify(ctx, "notifications/initialized", map[string]any{})
 }
 
-// Tools lists the server's tools and adapts them to native Eino InvokableTools.
-func (c *Client) Tools(ctx context.Context) ([]einotool.InvokableTool, error) {
+func (c *Client) setProtocol(version string, modern bool) {
+	c.mu.Lock()
+	c.protocol = version
+	c.modern = modern
+	c.mu.Unlock()
+}
+
+func (c *Client) currentProtocol() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.protocol
+}
+
+func (c *Client) isModern() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.modern
+}
+
+// Tools lists the server's tools and adapts them to native Eino EnhancedInvokableTools
+// so both text and multimodal image content blocks flow directly to the LLM.
+func (c *Client) Tools(ctx context.Context) ([]einotool.EnhancedInvokableTool, error) {
 	raw, err := c.call(ctx, "tools/list", map[string]any{})
 	if err != nil {
 		return nil, err
@@ -290,7 +341,7 @@ func (c *Client) Tools(ctx context.Context) ([]einotool.InvokableTool, error) {
 	if err := json.Unmarshal(raw, &res); err != nil {
 		return nil, err
 	}
-	out := make([]einotool.InvokableTool, 0, len(res.Tools))
+	out := make([]einotool.EnhancedInvokableTool, 0, len(res.Tools))
 	for _, rt := range res.Tools {
 		out = append(out, c.wrap(rt))
 	}
@@ -303,49 +354,28 @@ type remoteTool struct {
 	InputSchema map[string]any `json:"inputSchema"`
 }
 
-func (c *Client) wrap(rt remoteTool) einotool.InvokableTool {
+func (c *Client) wrap(rt remoteTool) einotool.EnhancedInvokableTool {
 	sc := rt.InputSchema
 	if sc == nil {
 		sc = map[string]any{"type": "object"}
 	}
 	full := ToolName(c.server, rt.Name)
-	return einotools.NewFuncTool(
+	return einotools.NewEnhancedFuncTool(
 		full,
 		rt.Description,
 		sc,
 		false,
 		false,
-		func(ctx context.Context, in string) (string, error) {
+		func(ctx context.Context, in string) (*schema.ToolResult, error) {
 			var args any
 			if strings.TrimSpace(in) != "" {
 				_ = json.Unmarshal([]byte(in), &args)
 			}
 			raw, err := c.call(ctx, "tools/call", map[string]any{"name": rt.Name, "arguments": args})
 			if err != nil {
-				return tooloutput.Capture(ctx, "Error: "+err.Error()), nil
+				return einotools.ToolResultFromText(tooloutput.Capture(ctx, "Error: "+err.Error())), nil
 			}
-			var res struct {
-				Content []struct {
-					Type string `json:"type"`
-					Text string `json:"text"`
-				} `json:"content"`
-				IsError bool `json:"isError"`
-			}
-			if err := json.Unmarshal(raw, &res); err != nil {
-				return "Error: bad MCP response: " + err.Error(), nil
-			}
-			var text strings.Builder
-			for _, blk := range res.Content {
-				text.WriteString(blk.Text)
-			}
-			out := text.String()
-			if res.IsError && !strings.HasPrefix(out, "Error:") {
-				out = "Error: " + out
-			}
-			// 与内置/自定义工具一致：超长输出走 Capture——按会话 MaxOutputChars（默认
-			// 30000）截断，配了 OutputDir 时全量溢写到磁盘只留 head + 指针，避免大
-			// MCP 结果整段灌爆上下文。
-			return tooloutput.Capture(ctx, out), nil
+			return parseMCPToolResult(ctx, full, raw), nil
 		},
 	)
 }
@@ -419,9 +449,16 @@ func (c *Client) Close() error {
 
 // --- JSON-RPC over Streamable HTTP ---
 
-func (c *Client) call(ctx context.Context, method string, params any) (result json.RawMessage, callErr error) {
+func (c *Client) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	if c.isModern() {
+		params = withModernMeta(params)
+	}
+	return c.callWithBreaker(ctx, method, params, true)
+}
+
+func (c *Client) callWithBreaker(ctx context.Context, method string, params any, useBreaker bool) (result json.RawMessage, callErr error) {
 	caller := ctx
-	if c.breaker != nil {
+	if useBreaker && c.breaker != nil {
 		done, err := c.breaker.enter(ctx)
 		if err != nil {
 			return nil, err
@@ -481,9 +518,9 @@ func (c *Client) roundTrip(ctx context.Context, body rpcRequest, expectResp bool
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
-	version := c.protocol
+	version := c.currentProtocol()
 	if version == "" {
-		version = protocolVersion
+		version = protocolVersionModern
 	}
 	req.Header.Set("MCP-Protocol-Version", version)
 	for k, v := range c.headers {

@@ -1,10 +1,11 @@
 package agent
 
 import (
+	"context"
 	"strings"
 	"time"
 
-	"github.com/Autumn-27/artex/internal/einoruntime/middleware"
+	"github.com/jaykwok/artex/internal/einoruntime/middleware"
 )
 
 // 收尾提示词(wrap-up / settlement prompt):当 agent 因【步数耗尽(MaxTurns)】或
@@ -13,16 +14,6 @@ import (
 //
 // 每个 agent 的收尾提示词可在后台按需覆盖(存 agents.wrapup_prompt),留空则用这里的
 // 内置默认。仅【提示词正文】可编辑;禁用哪些工具、收尾自身给几轮预算属代码固定策略。
-
-// WrapupOverride, if set, returns the stored wrap-up prompt for an agent key and
-// whether a non-empty one exists. Wired by the server to the agents table (like
-// PromptOverride for system prompts). nil / empty → the built-in default is used.
-var WrapupOverride func(agentKey string) (string, bool)
-
-// WrapupMaxTurnsOverride, if set, returns the admin-configured turn budget for the
-// wrap-up phase of an agent and whether a positive one exists. Wired to the agents
-// table. nil / ≤0 → the built-in per-agent default (wrapupTurnDefaults) is used.
-var WrapupMaxTurnsOverride func(agentKey string) (int, bool)
 
 // 内置默认收尾提示词,按 agent key 索引。worker 复用历史上硬编码的 settleWrapUpPrompt
 // (定义在 worker.go),planner/mainagent 各有一版;未命中的(自定义 agent)走通用兜底。
@@ -42,7 +33,7 @@ var wrapupTurnDefaults = map[string]int{
 
 const genericWrapupTurns = 10
 
-const plannerWrapUpDefault = "你本轮规划的步数即将用尽——注意只是【这一轮】结束,系统之后仍会随态势变化再次唤醒你继续规划,并非任务终止,你无需在此收束整个规划。请把本轮已经想清楚的结论落地、别让这一轮白跑,但也【不要为了收尾硬凑意图】(本轮 0 个意图仍是完全正常的结果)：(1) 若已判断出【当前就该派发】的探索方向,用一次 add_intent 批量提交(想好的别憋着不发);(2) 对已被某发现/事实证明达成的目标,调 prove_goal 标记 met(别漏判);(3) 若识别出需要分步的串行利用链,用 TodoWrite 记下,便于下次唤醒接着派。做完直接结束本轮,无需输出总结文本。"
+const plannerWrapUpDefault = "你本轮规划的步数即将用尽——注意只是【这一轮】结束,系统之后仍会随态势变化再次唤醒你继续规划,并非任务终止,你无需在此收束整个规划。请把本轮已经想清楚的结论落地、别让这一轮白跑,但也【不要为了收尾硬凑意图】(本轮 0 个意图仍是完全正常的结果)：(1) 若已判断出【当前就该派发】的探索方向,用一次 add_intent 批量提交(想好的别憋着不发);(2) 对已被某发现/事实证明达成的目标,调 prove_goal 标记 met(别漏判);(3) 若识别出需要分步的串行利用链,用 TaskCreate 记下（跨唤醒保留，下次用 TaskList 查看）,便于下次唤醒接着派。做完直接结束本轮,无需输出总结文本。"
 
 const mainAgentWrapUpDefault = "你的步数即将用尽,本次交互就要结束。不要再发起新的探索/操作。请**单独用一句话纯文本**向用户总结当前进展、关键结论,以及建议的下一步。"
 
@@ -68,34 +59,30 @@ func WrapupTurnsDefault(agentKey string) int {
 
 // resolveWrapup returns the effective wrap-up prompt: the DB override (if set and
 // non-empty) over the built-in default.
-func resolveWrapup(agentKey string) string {
-	if WrapupOverride != nil {
-		if t, ok := WrapupOverride(agentKey); ok && strings.TrimSpace(t) != "" {
-			return t
-		}
+func resolveWrapup(ctx context.Context, agentKey string) string {
+	if t := policyFor(ctx, agentKey).WrapupPrompt; strings.TrimSpace(t) != "" {
+		return t
 	}
 	return WrapupDefault(agentKey)
 }
 
 // resolveWrapupTurns returns the effective wrap-up turn budget: a positive DB
 // override over the built-in per-agent default.
-func resolveWrapupTurns(agentKey string) int {
-	if WrapupMaxTurnsOverride != nil {
-		if v, ok := WrapupMaxTurnsOverride(agentKey); ok && v > 0 {
-			return v
-		}
+func resolveWrapupTurns(ctx context.Context, agentKey string) int {
+	if v := policyFor(ctx, agentKey).WrapupMaxTurns; v > 0 {
+		return v
 	}
 	return WrapupTurnsDefault(agentKey)
 }
 
 // wrapupSettlement builds the settlement config for an agent's run.
-func wrapupSettlement(agentKey string, disabledTools []string, maxTurns int, maxDuration time.Duration) *middleware.SettlementConfig {
+func wrapupSettlement(ctx context.Context, agentKey string, disabledTools []string, maxTurns int, maxDuration time.Duration) *middleware.SettlementConfig {
 	return &middleware.SettlementConfig{
-		MaxTurns:        maxTurns,
-		MaxDuration:     maxDuration,
-		Prompt:          resolveWrapup(agentKey),
-		DisabledTools:   disabledTools,
-		WrapupMaxTurns:  resolveWrapupTurns(agentKey),
+		MaxTurns:       maxTurns,
+		MaxDuration:    maxDuration,
+		Prompt:         resolveWrapup(ctx, agentKey),
+		DisabledTools:  disabledTools,
+		WrapupMaxTurns: resolveWrapupTurns(ctx, agentKey),
 	}
 }
 
@@ -104,13 +91,6 @@ func wrapupSettlement(agentKey string, disabledTools []string, maxTurns int, max
 // 与 per-run 收尾词是【两套】：per-run 是"你这一次 run 的预算用完了"；任务超时是
 // "整个任务到点、即将结束"。语义常相反（尤其 planner：per-run 说"别停继续规划"，
 // 任务超时说"到点停止规划、做最后判定"）。只给 worker/planner 配置。
-
-// WrapupTaskTimeoutOverride / …TurnsOverride：任务超时收尾词与轮数的 DB 覆盖
-// （wire 到 agents.task_timeout_wrapup_prompt / _max_turns，仅 worker/planner）。
-var (
-	WrapupTaskTimeoutOverride      func(agentKey string) (string, bool)
-	WrapupTaskTimeoutTurnsOverride func(agentKey string) (int, bool)
-)
 
 var taskTimeoutWrapupDefaults = map[string]string{
 	"worker":  workerTaskTimeoutDefault,
@@ -128,22 +108,18 @@ func TaskTimeoutWrapupDefault(agentKey string) string {
 
 // resolveTaskTimeoutWrapup：DB 覆盖(非空) > 内置默认。空串表示该 agent 无任务超时词
 // （非 worker/planner），此时调用方应回退 per-run 词。
-func resolveTaskTimeoutWrapup(agentKey string) string {
-	if WrapupTaskTimeoutOverride != nil {
-		if t, ok := WrapupTaskTimeoutOverride(agentKey); ok && strings.TrimSpace(t) != "" {
-			return t
-		}
+func resolveTaskTimeoutWrapup(ctx context.Context, agentKey string) string {
+	if t := policyFor(ctx, agentKey).TaskTimeoutWrapup; strings.TrimSpace(t) != "" {
+		return t
 	}
 	return TaskTimeoutWrapupDefault(agentKey)
 }
 
-func resolveTaskTimeoutTurns(agentKey string) int {
-	if WrapupTaskTimeoutTurnsOverride != nil {
-		if v, ok := WrapupTaskTimeoutTurnsOverride(agentKey); ok && v > 0 {
-			return v
-		}
+func resolveTaskTimeoutTurns(ctx context.Context, agentKey string) int {
+	if v := policyFor(ctx, agentKey).TaskTimeoutWrapupTurns; v > 0 {
+		return v
 	}
-	return resolveWrapupTurns(agentKey) // 默认沿用 per-run 轮数
+	return resolveWrapupTurns(ctx, agentKey) // 默认沿用 per-run 轮数
 }
 
 // wrapupSettlementForTask builds settlement for a worker/planner run that is aware
@@ -153,22 +129,22 @@ func resolveTaskTimeoutTurns(agentKey string) int {
 //   - clamped=false → 任务还早：两种 reason 都用 per-run 词（即退化为 wrapupSettlement）。
 //
 // 交给 harness 的 PromptByReason 在收尾时按【实际】reason 现场挑，无 build 时错配。
-func wrapupSettlementForTask(agentKey string, disabledTools []string, maxTurns int, maxDuration time.Duration, clamped bool) *middleware.SettlementConfig {
-	perRun := resolveWrapup(agentKey)
+func wrapupSettlementForTask(ctx context.Context, agentKey string, disabledTools []string, maxTurns int, maxDuration time.Duration, clamped bool) *middleware.SettlementConfig {
+	perRun := resolveWrapup(ctx, agentKey)
 	st := &middleware.SettlementConfig{
 		MaxTurns:       maxTurns,
 		MaxDuration:    maxDuration,
 		Prompt:         perRun,
 		DisabledTools:  disabledTools,
-		WrapupMaxTurns: resolveWrapupTurns(agentKey),
+		WrapupMaxTurns: resolveWrapupTurns(ctx, agentKey),
 	}
 	if clamped {
-		if tt := resolveTaskTimeoutWrapup(agentKey); tt != "" {
+		if tt := resolveTaskTimeoutWrapup(ctx, agentKey); tt != "" {
 			st.PromptByReason = map[middleware.TerminalReason]string{
 				middleware.ReasonTimeout:  tt,     // 任务到点
 				middleware.ReasonMaxTurns: perRun, // 步数先耗尽、任务还剩时间
 			}
-			st.WrapupMaxTurns = resolveTaskTimeoutTurns(agentKey)
+			st.WrapupMaxTurns = resolveTaskTimeoutTurns(ctx, agentKey)
 		}
 	}
 	return st

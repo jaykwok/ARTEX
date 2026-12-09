@@ -11,7 +11,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/Autumn-27/artex/db"
+	"github.com/cloudwego/eino/compose"
+	"github.com/jaykwok/artex/db"
 )
 
 const (
@@ -85,12 +86,24 @@ func (t *Trace) Start(id, tool string, input []byte) {
 }
 
 // WithCall claims the event before model review starts, so subsequent tools
-// cannot change this approval's context while the judge is running.
+// cannot change this approval's context while the judge is running. Under Eino,
+// compose.GetToolCallID(ctx) provides exact O(1) correlation even for identical
+// concurrent calls; input-digest matching remains only as a standalone fallback.
 func WithCall(ctx context.Context, tool string, input []byte) context.Context {
 	t, _ := ctx.Value(traceKey{}).(*Trace)
 	a := db.InterceptAudit{Correlation: "unavailable", InputDigest: digestInput(input), CapturedAt: time.Now().UTC()}
 	if t != nil {
 		t.mu.Lock()
+		if callID := compose.GetToolCallID(ctx); callID != "" {
+			if c := t.calls[callID]; c != nil {
+				c.claimed = true
+				a = c.audit
+			} else {
+				a.RunID, a.UserMessage, a.UserTruncated = t.runID, t.user, t.userCut
+			}
+			t.mu.Unlock()
+			return context.WithValue(ctx, callKey{}, a)
+		}
 		var candidates []*tracedCall
 		for _, c := range t.calls {
 			if !c.claimed && c.key == tool+":"+a.InputDigest {
@@ -159,6 +172,12 @@ func auditFor(ctx context.Context, dec Decision, input []byte, status string) *d
 	}
 	a.InitialAction, a.InitialReason = dec.Action, dec.Message
 	a.ModelFallback = dec.ModelFallback
+	switch {
+	case dec.ModelFallback:
+		a.DecisionSource = "model"
+	case dec.RuleID != 0:
+		a.DecisionSource = "rule"
+	}
 	a.ModelInput, a.ModelInputDigest = dec.ModelInput, dec.ModelInputDigest
 	a.RuleName, a.ConfigDigest, a.ProfileID = dec.RuleName, dec.ConfigDigest, dec.ProfileID
 	a.ExecutionStatus = "not_started"

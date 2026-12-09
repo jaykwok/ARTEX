@@ -123,7 +123,15 @@ func (r *businessRows) Next(dest []driver.Value) error {
 	names := r.Columns()
 	for i, v := range dest {
 		if s, ok := v.(string); ok {
-			if r.ColumnTypeDatabaseTypeName(i) == "JSON" || (len(s) > 0 && (s[0] == '{' || s[0] == '[') && json.Valid([]byte(s))) {
+			dbType := strings.ToUpper(r.ColumnTypeDatabaseTypeName(i))
+			if dbType == "JSON" {
+				dest[i] = []byte(s)
+				continue
+			}
+			// Only probe json.Valid on untyped computed SQL expressions (e.g.
+			// json_object / COALESCE); skip explicit TEXT columns like
+			// activity.detail or llm_records.raw_request to avoid multi-MB copies.
+			if dbType == "" && len(s) > 0 && (s[0] == '{' || s[0] == '[') && json.Valid([]byte(s)) {
 				dest[i] = []byte(s)
 				continue
 			}

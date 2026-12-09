@@ -1,5 +1,3 @@
-"use client";
-
 import * as React from "react";
 
 import { LibraryIcon, PlusIcon, SaveIcon, Settings2Icon, Trash2Icon } from "lucide-react";
@@ -196,7 +194,7 @@ function TaskTemplateManager({
   return (
     <>
       <Sheet open={open} onOpenChange={onOpenChange}>
-        <SheetContent className="grid h-full w-full! max-w-none! grid-rows-[auto_minmax(0,1fr)_auto] gap-0 overflow-hidden p-0 sm:w-[48rem]! sm:max-w-[48rem]!">
+        <SheetContent size="xl" className="grid h-full grid-rows-[auto_minmax(0,1fr)_auto] gap-0 overflow-hidden p-0">
           <SheetHeader className="border-b px-6 py-5">
             <SheetTitle>任务模板管理</SheetTitle>
             <SheetDescription>模板保存描述、目标与分类；修改不会影响已经创建的任务。</SheetDescription>

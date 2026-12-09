@@ -5,15 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/Autumn-27/artex/config"
-	einotools "github.com/Autumn-27/artex/internal/einoruntime/tools"
+	"github.com/jaykwok/artex/config"
+	einotools "github.com/jaykwok/artex/internal/einoruntime/tools"
 	einotool "github.com/cloudwego/eino/components/tool"
-	"github.com/cloudwego/eino/schema"
 	"github.com/google/uuid"
 )
 
@@ -57,9 +55,6 @@ func (m *Manager) BindTasks(tasks *einotools.TaskManager) {
 		return
 	}
 	m.shell = tasks
-	if m.opts.NoOutputSeconds > 0 {
-		go m.watchShell(tasks)
-	}
 }
 
 func (m *Manager) Close() {
@@ -89,32 +84,8 @@ func (m *Manager) Pending() int {
 	return n
 }
 
-func (m *Manager) watchShell(shell *einotools.TaskManager) {
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-m.ctx.Done():
-			return
-		case now := <-ticker.C:
-			for _, task := range shell.List() {
-				if task.Status.Terminal() {
-					continue
-				}
-				last := task.StartTime
-				if st, err := os.Stat(task.OutputPath); err == nil && st.ModTime().After(last) {
-					last = st.ModTime()
-				}
-				if now.Sub(last) > time.Duration(m.opts.NoOutputSeconds)*time.Second {
-					shell.Kill(task.ID)
-				}
-			}
-		}
-	}
-}
-
 type wrapped struct {
-	inner   einotool.InvokableTool
+	einotools.ToolDecorator
 	name    string
 	manager *Manager
 	async   bool
@@ -129,43 +100,11 @@ func (m *Manager) Wrap(t einotool.BaseTool) einotool.BaseTool {
 	}
 	name := einotools.ToolName(t)
 	return &wrapped{
-		inner:   inv,
-		name:    name,
-		manager: m,
-		async:   strings.HasPrefix(name, "mcp__") || strings.HasPrefix(name, "recipe__"),
+		ToolDecorator: einotools.ToolDecorator{Inner: inv},
+		name:          name,
+		manager:       m,
+		async:         strings.HasPrefix(name, "mcp__") || strings.HasPrefix(name, "recipe__"),
 	}
-}
-
-func (t *wrapped) Info(ctx context.Context) (*schema.ToolInfo, error) {
-	return t.inner.Info(ctx)
-}
-
-func (t *wrapped) ShortDescription() string {
-	if s, ok := t.inner.(interface{ ShortDescription() string }); ok {
-		return s.ShortDescription()
-	}
-	return ""
-}
-
-func (t *wrapped) AllowedAgent(agent string) bool {
-	if a, ok := t.inner.(interface{ AllowedAgent(string) bool }); ok {
-		return a.AllowedAgent(agent)
-	}
-	return true
-}
-
-func (t *wrapped) ReadOnly() bool {
-	if ro, ok := t.inner.(einotools.ReadOnlyTool); ok {
-		return ro.ReadOnly()
-	}
-	return false
-}
-
-func (t *wrapped) ConcurrencySafe() bool {
-	if cs, ok := t.inner.(einotools.ConcurrencySafeTool); ok {
-		return cs.ConcurrencySafe()
-	}
-	return false
 }
 
 func (t *wrapped) InvokableRun(ctx context.Context, input string, opts ...einotool.Option) (string, error) {
@@ -174,7 +113,7 @@ func (t *wrapped) InvokableRun(ctx context.Context, input string, opts ...einoto
 		m.BindTasks(rc.Tasks)
 	}
 	if !t.async {
-		return t.inner.InvokableRun(ctx, input, opts...)
+		return t.Inner.InvokableRun(ctx, input, opts...)
 	}
 	if err := ctx.Err(); err != nil {
 		return "Error: " + err.Error(), nil
@@ -207,12 +146,12 @@ func (t *wrapped) InvokableRun(ctx context.Context, input string, opts ...einoto
 		)
 		select {
 		case m.sem <- struct{}{}:
-			out, err = t.inner.InvokableRun(runCtx, input, opts...)
+			out, err = t.Inner.InvokableRun(runCtx, input, opts...)
 			<-m.sem
 		case <-runCtx.Done():
 			err = runCtx.Err()
 		}
-		isErr := err != nil || strings.HasPrefix(out, "Error:")
+		isErr := err != nil || einotools.IsErrorOutput(out)
 		if err != nil {
 			out = "Error: " + err.Error()
 		}

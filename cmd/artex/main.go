@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -16,10 +17,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/config"
-	"github.com/Autumn-27/artex/selfupdate"
-	"github.com/Autumn-27/artex/server"
+	"github.com/jaykwok/artex/agent"
+	"github.com/jaykwok/artex/config"
+	"github.com/jaykwok/artex/selfupdate"
+	"github.com/jaykwok/artex/server"
 )
 
 // version is the build version, injected at release time via
@@ -38,8 +39,12 @@ const banner = `
 func printBanner(addr string) {
 	fmt.Print(banner)
 	fmt.Println("  AI 自主渗透测试系统")
-	fmt.Printf("  版本 %s  ·  %s/%s  ·  %s  ·  监听 %s\n\n",
+	fmt.Printf("  版本 %s  ·  %s/%s  ·  %s  ·  监听 %s\n",
 		version, runtime.GOOS, runtime.GOARCH, runtime.Version(), addr)
+	if u := browserURL(addr); u != "" && server.HasEmbeddedUI {
+		fmt.Printf("  访问 %s\n", u)
+	}
+	fmt.Println()
 }
 
 // main only maps run's result onto the process exit code. The exit code is part
@@ -56,6 +61,7 @@ func run() int {
 		addr          = flag.String("addr", ":8787", "HTTP listen address")
 		dataDir       = flag.String("data", filepath.Join(config.BaseDir(), "data"), "data directory for SQLite stores (default: data/ next to the executable)")
 		proxy         = flag.String("proxy", "127.0.0.1:8788", "traffic recording proxy address (empty to disable)")
+		openUI        = flag.Bool("open", server.HasEmbeddedUI, "automatically open web UI in default browser on startup (use -open=false to disable)")
 	)
 	flag.Parse()
 	if *resetPassword {
@@ -128,12 +134,23 @@ func run() int {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
+	ln, err := net.Listen("tcp", *addr)
+	if err != nil {
+		log.Fatalf("listen %s: %v", *addr, err)
+	}
+	boundAddr := ln.Addr().String()
 	go func() {
 		log.Printf("ARTEX %s backend listening on %s (data=%s, workers=%d)", version, *addr, *dataDir, mgr.Workers())
-		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := httpSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("serve: %v", err)
 		}
 	}()
+	if shouldAutoOpenBrowser(*openUI, upState) {
+		if u := browserURL(boundAddr); u != "" {
+			log.Printf("[ui] 正在打开浏览器: %s", u)
+			openBrowser(u)
+		}
+	}
 
 	// Two ways out: a signal (normal stop → exit 0, the start script stops looping)
 	// or a staged update / rollback (→ exit 75, the script relaunches us and the

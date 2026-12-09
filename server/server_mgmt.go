@@ -23,10 +23,10 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/Autumn-27/artex/agent"
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/internal/einoruntime/middleware"
-	einomodel "github.com/Autumn-27/artex/internal/einoruntime/model"
+	"github.com/jaykwok/artex/agent"
+	"github.com/jaykwok/artex/db"
+	"github.com/jaykwok/artex/internal/einoruntime/middleware"
+	einomodel "github.com/jaykwok/artex/internal/einoruntime/model"
 )
 
 // validSkillName checks the agentskills.io name constraints, widened so a skill can
@@ -877,12 +877,14 @@ func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	s.mcpSchemas.Invalidate(id)
 	// On initial add, auto-discover + cache the tool list so the UI shows it right
 	// away (bounded so a slow/broken server can't hang the request). Skipped on
 	// plain updates (e.g. enable toggles) to avoid re-spawning the server each time.
 	if isNew && m.Enabled {
 		m.ID = id
-		ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+		s.mcpSchemas.Invalidate(id)
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 		if derr := s.discoverAndCacheMCP(ctx, &m); derr != nil {
 			log.Printf("[mcp] %s 添加后工具发现失败: %v", m.Name, derr)
 		}
@@ -901,6 +903,7 @@ func (s *Server) pgDeleteMCP(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	s.mcpSchemas.Invalidate(id)
 	writeJSON(w, 200, map[string]any{"deleted": id})
 }
 
@@ -928,6 +931,7 @@ func (s *Server) pgRefreshMCP(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "MCP 不存在")
 		return
 	}
+	s.mcpSchemas.Invalidate(id)
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
 	if err := s.discoverAndCacheMCP(ctx, target); err != nil {
@@ -1798,8 +1802,9 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	// would get wrong — legacy/partial clients that never send it stay streaming.
 	var body struct {
 		db.LLMProfile
-		APIKey    string `json:"api_key"`
-		Streaming *bool  `json:"streaming"`
+		APIKey         string `json:"api_key"`
+		Streaming      *bool  `json:"streaming"`
+		SupportsVision *bool  `json:"supports_vision"`
 	}
 	if err := decode(r, &body); err != nil {
 		writeErr(w, 400, err.Error())
@@ -1808,6 +1813,7 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	p := body.LLMProfile
 	p.APIKey = body.APIKey
 	p.Streaming = body.Streaming == nil || *body.Streaming
+	p.SupportsVision = body.SupportsVision == nil || *body.SupportsVision
 	// 输出上限:负数无意义,归零(= 不发送该字段)。字段名开关只有 Chat Completions
 	// 用得上——anthropic 与 openai-responses 各自定死了字段名,存下来只会误导后续读者,
 	// 故非 openai 格式一律清空。未知取值同样清空,避免把 DB CHECK 的报错甩给用户。

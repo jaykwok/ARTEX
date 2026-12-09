@@ -19,8 +19,7 @@ web/tsconfig.tsbuildinfo
 *.local
 
 # development tools
-.playwright-mcp/
-.playwright-cli/
+.stealthcdp/
 .idea/
 .vscode/
 *.swp

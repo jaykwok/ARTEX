@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -205,14 +206,17 @@ func (m *TaskManager) start(cfg Config, command string, timeout time.Duration) (
 	cmd.Env = mergeEnv(os.Environ(), cfg.BashEnv)
 	cmd.Stdout = f
 	cmd.Stderr = f
-	prepareCommand(cmd)
+	PrepareCommand(cmd)
 
 	if err := cmd.Start(); err != nil {
 		_ = f.Close()
 		cancel()
 		return nil, err
 	}
-	release, _ := containCommand(cmd)
+	release, _ := ContainCommand(cmd)
+	// CommandContext kills only the direct process; also terminate the whole
+	// process group when the task is cancelled or times out.
+	stopKill := context.AfterFunc(taskCtx, func() { KillCommand(cmd) })
 
 	bt := &BackgroundTask{
 		ID:         id,
@@ -237,6 +241,7 @@ func (m *TaskManager) start(cfg Config, command string, timeout time.Duration) (
 			defer release()
 		}
 		waitErr := cmd.Wait()
+		stopKill()
 		now := time.Now()
 		m.mu.Lock()
 		defer m.mu.Unlock()
@@ -314,51 +319,76 @@ func NewBashTool(cfg Config) *FuncTool {
 				}
 				bt, err := c.Tasks.start(c, in.Command, timeout)
 				if err != nil {
-					return fmt.Sprintf("Error starting background command: %v", err), nil
+					return fmt.Sprintf("Error: starting background command: %v", err), nil
 				}
 				return fmt.Sprintf("Started background task %s (output: %s). Use TaskOutput or TaskStop to inspect or cancel.", bt.ID, bt.OutputPath), nil
 			}
-
-			runCtx, cancel := context.WithTimeout(ctx, timeout)
-			defer cancel()
-			bin, args := shellCommand(in.Command)
-			cmd := exec.CommandContext(runCtx, bin, args...)
-			cmd.Dir = c.WorkingDir
-			cmd.Env = mergeEnv(os.Environ(), c.BashEnv)
-			var buf bytes.Buffer
-			cmd.Stdout = &buf
-			cmd.Stderr = &buf
-			prepareCommand(cmd)
-
-			if err := cmd.Start(); err != nil {
-				return fmt.Sprintf("Error executing command: %v", err), nil
-			}
-			release, _ := containCommand(cmd)
-			if release != nil {
-				defer release()
-			}
-			// Ensure the whole process group is killed on context cancellation.
-			stopKill := context.AfterFunc(runCtx, func() {
-				killCommand(cmd)
-			})
-			err := cmd.Wait()
-			stopKill()
-
-			out := buf.String()
-			if err != nil {
-				if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
-					out += fmt.Sprintf("\n[command timed out after %s]", timeout)
-				} else if ctx.Err() != nil {
-					out += "\n[command cancelled]"
-				} else {
-					out += fmt.Sprintf("\n[exit error: %v]", err)
-				}
-			}
-			if strings.TrimSpace(out) == "" {
-				out = "(no output)"
-			}
-			return CaptureOutput(c.OutputDir, c.WorkingDir, c.MaxOutputChars, out), nil
+			out, _ := RunBash(ctx, c, in.Command, timeout)
+			return out, nil
 		})
+}
+
+// RunBash executes one shell command in c's working directory and environment,
+// returning bounded output and an authoritative isErr flag derived from the
+// actual process exit/timeout/cancel outcome rather than stdout prefix guessing.
+func RunBash(ctx context.Context, cfg Config, command string, timeout time.Duration) (string, bool) {
+	rc := RunContextFrom(ctx)
+	c := cfg
+	if c.WorkingDir == "" {
+		c.WorkingDir = rc.WorkingDir
+	}
+	if c.OutputDir == "" {
+		c.OutputDir = rc.OutputDir
+	}
+	if c.MaxOutputChars <= 0 {
+		c.MaxOutputChars = rc.MaxOutputChars
+	}
+	if len(c.BashEnv) == 0 {
+		c.BashEnv = rc.Env
+	}
+	if timeout <= 0 {
+		timeout = 120 * time.Second
+	}
+
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	bin, args := shellCommand(command)
+	cmd := exec.CommandContext(runCtx, bin, args...)
+	cmd.Dir = c.WorkingDir
+	cmd.Env = mergeEnv(os.Environ(), c.BashEnv)
+	buf := &limitedBuffer{limit: 4 << 20}
+	cmd.Stdout = buf
+	cmd.Stderr = buf
+	PrepareCommand(cmd)
+
+	if err := cmd.Start(); err != nil {
+		return fmt.Sprintf("Error: executing command: %v", err), true
+	}
+	release, _ := ContainCommand(cmd)
+	if release != nil {
+		defer release()
+	}
+	stopKill := context.AfterFunc(runCtx, func() {
+		KillCommand(cmd)
+	})
+	err := cmd.Wait()
+	stopKill()
+
+	out := buf.String()
+	isErr := err != nil
+	if err != nil {
+		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+			out += fmt.Sprintf("\n[command timed out after %s]", timeout)
+		} else if ctx.Err() != nil {
+			out += "\n[command cancelled]"
+		} else {
+			out += fmt.Sprintf("\n[exit error: %v]", err)
+		}
+	}
+	if strings.TrimSpace(out) == "" {
+		out = "(no output)"
+	}
+	return CaptureOutput(c.OutputDir, c.WorkingDir, c.MaxOutputChars, out), isErr
 }
 
 // NewTaskOutputTool retrieves status and output for a background Bash task.
@@ -406,7 +436,7 @@ func NewTaskOutputTool(m *TaskManager, cfg Config) *FuncTool {
 			m.mu.Lock()
 			status, exitCode, outPath, errMsg := t.Status, t.ExitCode, t.OutputPath, t.Error
 			m.mu.Unlock()
-			data, _ := os.ReadFile(outPath)
+			data := readFileBounded(outPath, 4<<20)
 			header := fmt.Sprintf("task_id=%s status=%s exit_code=%d", in.TaskID, status, exitCode)
 			if errMsg != "" {
 				header += " error=" + errMsg
@@ -471,4 +501,76 @@ func mergeEnv(base, extra []string) []string {
 		out = append(out, kv)
 	}
 	return out
+}
+
+// limitedBuffer caps captured stdout/stderr bytes in memory so runaway commands
+// cannot OOM the server process.
+type limitedBuffer struct {
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	limit   int
+	dropped int64
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.limit <= 0 {
+		return b.buf.Write(p)
+	}
+	rem := b.limit - b.buf.Len()
+	if rem <= 0 {
+		b.dropped += int64(len(p))
+		return len(p), nil
+	}
+	if len(p) <= rem {
+		_, _ = b.buf.Write(p)
+		return len(p), nil
+	}
+	_, _ = b.buf.Write(p[:rem])
+	b.dropped += int64(len(p) - rem)
+	return len(p), nil
+}
+
+func (b *limitedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.dropped <= 0 {
+		return b.buf.String()
+	}
+	return fmt.Sprintf("%s\n[output truncated in memory: omitted %d bytes above %d-byte limit]", b.buf.String(), b.dropped, b.limit)
+}
+
+// readFileBounded reads up to maxBytes from path (preserving head + tail when
+// the file is larger) so TaskOutput cannot OOM on multi-hundred-MB logs.
+func readFileBounded(path string, maxBytes int64) []byte {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || maxBytes <= 0 || st.Size() <= maxBytes {
+		b, _ := io.ReadAll(io.LimitReader(f, maxBytes+1))
+		return b
+	}
+	half := maxBytes / 2
+	head := make([]byte, half)
+	nh, _ := io.ReadFull(f, head)
+	head = head[:nh]
+
+	tail := make([]byte, half)
+	if _, err := f.Seek(-half, io.SeekEnd); err == nil {
+		nt, _ := io.ReadFull(f, tail)
+		tail = tail[:nt]
+	} else {
+		tail = nil
+	}
+	omitted := st.Size() - int64(len(head)) - int64(len(tail))
+	var out bytes.Buffer
+	out.Grow(len(head) + len(tail) + 96)
+	out.Write(head)
+	fmt.Fprintf(&out, "\n... [omitted %d bytes from %s] ...\n", omitted, path)
+	out.Write(tail)
+	return out.Bytes()
 }

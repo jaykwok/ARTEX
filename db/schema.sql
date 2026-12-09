@@ -190,6 +190,7 @@ CREATE TABLE IF NOT EXISTS llm_profiles (
     pool_exclude     BOOLEAN NOT NULL DEFAULT false,
 
     streaming        BOOLEAN NOT NULL DEFAULT true,
+    supports_vision  BOOLEAN NOT NULL DEFAULT true,
 
     max_tokens       INTEGER NOT NULL DEFAULT 0,
 
@@ -590,6 +591,38 @@ CREATE TABLE IF NOT EXISTS eino_checkpoints (
 CREATE INDEX IF NOT EXISTS idx_eino_checkpoints_task ON eino_checkpoints(task_id, exploration_id);
 CREATE INDEX IF NOT EXISTS idx_eino_checkpoints_conv ON eino_checkpoints(conversation_id);
 CREATE INDEX IF NOT EXISTS idx_eino_checkpoints_kind ON eino_checkpoints(runner_kind, updated_at);
+CREATE INDEX IF NOT EXISTS idx_intercept_pending_checkpoint ON intercept_pending(checkpoint_id) WHERE status='pending';
+
+-- Covers both the live cancellation path and a worker already parked for review.
+CREATE TRIGGER IF NOT EXISTS revoke_checkpoints_on_intent_stop
+AFTER UPDATE OF state ON exploration_nodes
+WHEN NEW.kind='intent' AND OLD.state='running' AND NEW.state IN ('paused','deleted','stopped')
+BEGIN
+    UPDATE intercept_pending SET status='denied', decided_at=now()
+    WHERE status='pending' AND checkpoint_id IN (
+        SELECT id FROM eino_checkpoints WHERE exploration_id=NEW.exploration_id AND runner_kind='worker'
+          AND runner_ref=printf('exp%d-worker-i%d',NEW.exploration_id,NEW.id));
+    DELETE FROM eino_checkpoints WHERE exploration_id=NEW.exploration_id AND runner_kind='worker'
+          AND runner_ref=printf('exp%d-worker-i%d',NEW.exploration_id,NEW.id);
+END;
+
+-- A manual task pause revokes pending checkpoint decisions in the same
+-- transaction, regardless of which task control entry point set the flag.
+CREATE TRIGGER IF NOT EXISTS revoke_checkpoints_on_task_pause
+AFTER UPDATE OF paused ON tasks WHEN NEW.paused AND NOT OLD.paused
+BEGIN
+    UPDATE exploration_nodes SET state='paused', completed_at=NULL,
+        blocked_reason=NULL, content_version=content_version+1
+    WHERE exploration_id=NEW.exploration_id AND kind='intent' AND state='running'
+      AND EXISTS (SELECT 1 FROM eino_checkpoints c JOIN intercept_pending p ON p.checkpoint_id=c.id
+                  WHERE c.task_id=NEW.id AND c.exploration_id=NEW.exploration_id AND c.runner_kind='worker'
+                    AND c.runner_ref=printf('exp%d-worker-i%d',NEW.exploration_id,exploration_nodes.id)
+                    AND p.status='pending');
+    UPDATE intercept_pending SET status='denied', decided_at=now()
+    WHERE status='pending' AND (task_id=CAST(NEW.id AS TEXT)
+        OR checkpoint_id IN (SELECT id FROM eino_checkpoints WHERE task_id=NEW.id));
+    DELETE FROM eino_checkpoints WHERE task_id=NEW.id;
+END;
 
 CREATE TABLE IF NOT EXISTS eino_sessions (
     session_id      TEXT PRIMARY KEY,

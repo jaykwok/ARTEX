@@ -1,9 +1,6 @@
-"use client";
-
 import * as React from "react";
 
-import Link from "next/link";
-import { useRouter, useSearchParams } from "next/navigation";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 
 import { ArchiveIcon, ArrowLeftIcon, BrainIcon, CheckIcon, CircleAlertIcon, PauseIcon, PlayIcon } from "lucide-react";
 import { toast } from "sonner";
@@ -38,6 +35,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
 import { useQueryTab } from "@/hooks/use-query-tab";
+import { useVisibleInterval } from "@/hooks/use-visible-interval";
 import type { LLMProfile, Task } from "@/lib/types";
 
 import { AssetsTab } from "./_tabs/assets-tab";
@@ -203,9 +201,9 @@ function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: L
   );
 }
 
-function TaskDetailInner() {
-  const router = useRouter();
-  const searchParams = useSearchParams();
+export default function TaskDetailPage() {
+  const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
   const id = searchParams.get("id") ?? "";
   const [task, setTask] = React.useState<Task | null>(null);
   const [paused, setPaused] = React.useState(false);
@@ -222,24 +220,19 @@ function TaskDetailInner() {
       .catch(() => setProfiles([]));
   }, []);
 
-  React.useEffect(() => {
-    let alive = true;
-    const load = () =>
-      api
-        .interceptTask(id)
-        .then((rows) => {
-          if (alive) setInterceptPendingCount(rows.filter((r) => r.status === "pending").length);
-        })
-        .catch(() => {
-          // Polling is best-effort; the next interval retries automatically.
-        });
-    void load();
-    const t = setInterval(load, 5000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-    };
+  const loadInterceptCount = React.useCallback(() => {
+    api
+      .interceptTask(id)
+      .then((rows) => {
+        setInterceptPendingCount(rows.filter((r) => r.status === "pending").length);
+      })
+      .catch(() => {
+        // Polling is best-effort; the next interval retries automatically.
+      });
   }, [id]);
+  React.useEffect(() => {
+    loadInterceptCount();
+  }, [loadInterceptCount]);
 
   const taskLoadInFlight = React.useRef<string | null>(null);
   const load = React.useCallback(() => {
@@ -272,9 +265,10 @@ function TaskDetailInner() {
   }, [id]);
   React.useEffect(() => {
     load();
-    const timer = setInterval(load, 5000);
-    return () => clearInterval(timer);
   }, [load]);
+  const isTerminalTask = !!task && ["done", "failed", "timeout"].includes(task.status);
+  useVisibleInterval(load, isTerminalTask ? 15_000 : 5_000);
+  useVisibleInterval(loadInterceptCount, isTerminalTask ? null : 5_000);
 
   async function togglePause() {
     if (task && ["done", "failed", "timeout"].includes(task.status)) return;
@@ -294,7 +288,7 @@ function TaskDetailInner() {
     try {
       await api.archiveTask(task.id);
       toast.success("任务已加入归档队列");
-      router.push("/function/tasks");
+      void navigate("/function/tasks");
     } catch (error) {
       toast.error(`归档失败：${(error as Error).message}`);
       setArchiving(false);
@@ -307,7 +301,7 @@ function TaskDetailInner() {
         <p className="text-muted-foreground">{loaded ? `任务 ${id} 已被删除、归档或不存在` : "加载中…"}</p>
         {loaded && (
           <Button asChild variant="outline">
-            <Link href="/function/tasks">
+            <Link to="/function/tasks">
               <ArrowLeftIcon /> 返回任务列表
             </Link>
           </Button>
@@ -355,7 +349,7 @@ function TaskDetailInner() {
         <div className="flex items-center gap-2">
           <SidebarTrigger className="-ml-1" />
           <Button asChild variant="ghost" size="icon" className="size-7">
-            <Link href="/function/tasks" aria-label="返回任务列表">
+            <Link to="/function/tasks" aria-label="返回任务列表">
               <ArrowLeftIcon />
             </Link>
           </Button>
@@ -450,14 +444,5 @@ function TaskDetailInner() {
         </TabsContent>
       </div>
     </Tabs>
-  );
-}
-
-// useSearchParams must sit under a Suspense boundary for static export.
-export default function TaskDetailPage() {
-  return (
-    <React.Suspense fallback={null}>
-      <TaskDetailInner />
-    </React.Suspense>
   );
 }

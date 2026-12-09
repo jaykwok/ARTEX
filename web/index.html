@@ -1,0 +1,74 @@
+<!doctype html>
+<html
+  lang="zh-CN"
+  data-theme-mode="light"
+  data-theme-preset="default"
+  data-content-layout="full-width"
+  data-navbar-style="sticky"
+  data-sidebar-variant="floating"
+  data-sidebar-collapsible="icon"
+  data-font="geist"
+  data-ui-scale="auto"
+>
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ARTEX — 自主渗透测试控制台</title>
+    <meta name="description" content="LLM 驱动的自主渗透测试系统控制台" />
+    <link rel="icon" href="/favicon.ico" />
+    <link rel="apple-touch-icon" href="/logo.png" />
+    <script>
+      (function () {
+        const DEFAULTS = {
+          theme_mode: "light",
+          theme_preset: "default",
+          font: "geist",
+          ui_scale: "auto",
+          content_layout: "full-width",
+          navbar_style: "sticky",
+          sidebar_variant: "floating",
+          sidebar_collapsible: "icon",
+        };
+        function readCookie(name) {
+          const match = document.cookie.split("; ").find((c) => c.startsWith(`${name}=`));
+          return match ? decodeURIComponent(match.split("=")[1]) : null;
+        }
+        const VALID_FONTS = { geist: true, geistMono: true, system: true };
+        const VALID_SCALES = { auto: true, "90": true, "100": true, "110": true, "125": true };
+        function readPref(key) {
+          const v = readCookie(key);
+          if (key === "font") return v && VALID_FONTS[v] ? v : DEFAULTS.font;
+          if (key === "ui_scale") return v && VALID_SCALES[v] ? v : DEFAULTS.ui_scale;
+          return v && typeof v === "string" ? v : DEFAULTS[key];
+        }
+        try {
+          const root = document.documentElement;
+          const rawMode = readPref("theme_mode");
+          const mode = rawMode === "dark" || rawMode === "light" || rawMode === "system" ? rawMode : DEFAULTS.theme_mode;
+          const resolvedMode =
+            mode === "system" && window.matchMedia
+              ? window.matchMedia("(prefers-color-scheme: dark)").matches
+                ? "dark"
+                : "light"
+              : mode;
+          root.classList.toggle("dark", resolvedMode === "dark");
+          root.setAttribute("data-theme-mode", mode);
+          root.setAttribute("data-theme-preset", readPref("theme_preset"));
+          root.setAttribute("data-font", readPref("font"));
+          root.setAttribute("data-ui-scale", readPref("ui_scale"));
+          root.setAttribute("data-content-layout", readPref("content_layout"));
+          root.setAttribute("data-navbar-style", readPref("navbar_style"));
+          root.setAttribute("data-sidebar-variant", readPref("sidebar_variant"));
+          root.setAttribute("data-sidebar-collapsible", readPref("sidebar_collapsible"));
+          root.style.colorScheme = resolvedMode === "dark" ? "dark" : "light";
+        } catch (e) {
+          console.warn("ThemeBootScript error:", e);
+        }
+      })();
+    </script>
+  </head>
+  <body class="min-h-screen antialiased">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

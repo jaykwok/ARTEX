@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# ARTEX 更新脚本：① Docker 更新（拉新镜像重建）  ② 本地编译更新（重建二进制）
+# ARTEX 更新脚本：① Docker 更新（从源码重建镜像）  ② 本地编译更新（重建二进制）
 # 与 install.sh 对应：install 负责首次落地，update 负责升级到新版本。
 # 当前版本使用全新 SQLite 实例，不导入旧 PostgreSQL 数据或配置。
 set -euo pipefail
@@ -47,7 +47,7 @@ update_local(){
   if command -v npm >/dev/null 2>&1; then
     info "重建前端静态产物…"
     ( cd web && npm ci && npm run build:static )
-    rm -rf server/webui/dist && cp -r web/out server/webui/dist
+    rm -rf server/webui/dist && mkdir -p server/webui/dist && cp -R web/out/. server/webui/dist/
     info "重新编译内嵌单二进制…"
     CGO_ENABLED=0 go build -tags embedui -trimpath -ldflags "-X main.version=$ARTEX_BUILD_VERSION" -o artex ./cmd/artex
   else
@@ -60,7 +60,7 @@ update_local(){
 
 echo "=============================="
 echo "  ARTEX 更新"
-echo "  1) Docker 更新（拉新镜像重建）"
+echo "  1) Docker 更新（从源码重建镜像）"
 echo "  2) 本地更新（go 重新编译）"
 echo "=============================="
 case "$(ask '选择' 1)" in

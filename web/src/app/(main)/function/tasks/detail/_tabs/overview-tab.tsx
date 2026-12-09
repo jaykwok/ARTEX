@@ -1,5 +1,3 @@
-"use client";
-
 import * as React from "react";
 
 import {
@@ -29,6 +27,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { Progress } from "@/components/ui/progress";
+import { useVisibleInterval } from "@/hooks/use-visible-interval";
 import { api } from "@/lib/api";
 import type {
   Finding,
@@ -374,70 +373,72 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     }
   };
 
+  const overviewInFlightRef = React.useRef(false);
+  const overviewTaskIdRef = React.useRef(taskId);
+  overviewTaskIdRef.current = taskId;
+  React.useEffect(() => () => {
+    overviewTaskIdRef.current = "";
+  }, []);
+
+  const loadOverview = React.useCallback(async () => {
+    if (overviewInFlightRef.current) return;
+    const id = taskId;
+    overviewInFlightRef.current = true;
+    try {
+      const [taskResp, statsResp, intentsResp, findingsResp] = await Promise.all([
+        api.task(id),
+        api.stats(id),
+        api.intents(id),
+        api.findings(id),
+      ]);
+      if (overviewTaskIdRef.current !== id) return;
+      const activeTask = statsResp.active_task;
+      setTask(
+        activeTask
+          ? {
+              ...taskResp,
+              in_flight: activeTask.in_flight,
+              goals_total: activeTask.goals_total,
+              goals_met: activeTask.goals_met,
+              engine_mode: statsResp.engine_mode ?? activeTask.engine_mode,
+              paused: activeTask.paused,
+            }
+          : taskResp,
+      );
+      setStats(statsResp);
+      setIntents(intentsResp);
+      setFindings(findingsResp);
+      // coverage is independent + may 503 when no asset store — fetch separately so
+      // its failure never blocks the others.
+      api
+        .taskCoverage(id)
+        .then((c) => {
+          if (overviewTaskIdRef.current === id) setCoverage(c);
+        })
+        .catch(() => {
+          // A transient coverage failure is retried by the next poll.
+        });
+    } catch {
+      // transient errors are ignored; the next poll will retry
+    } finally {
+      overviewInFlightRef.current = false;
+    }
+  }, [taskId]);
+
   React.useEffect(() => {
-    let cancelled = false;
-    let loading = false;
-
-    const load = async () => {
-      if (loading) return;
-      loading = true;
-      try {
-        const [taskResp, statsResp, intentsResp, findingsResp] = await Promise.all([
-          api.task(taskId),
-          api.stats(taskId),
-          api.intents(taskId),
-          api.findings(taskId),
-        ]);
-        if (cancelled) return;
-        const activeTask = statsResp.active_task;
-        setTask(
-          activeTask
-            ? {
-                ...taskResp,
-                in_flight: activeTask.in_flight,
-                goals_total: activeTask.goals_total,
-                goals_met: activeTask.goals_met,
-                engine_mode: statsResp.engine_mode ?? activeTask.engine_mode,
-                paused: activeTask.paused,
-              }
-            : taskResp,
-        );
-        setStats(statsResp);
-        setIntents(intentsResp);
-        setFindings(findingsResp);
-        // coverage is independent + may 503 when no asset store — fetch separately so
-        // its failure never blocks the others.
-        api
-          .taskCoverage(taskId)
-          .then((c) => {
-            if (!cancelled) setCoverage(c);
-          })
-          .catch(() => {
-            // A transient coverage failure is retried by the next poll.
-          });
-      } catch {
-        // transient errors are ignored; the next poll will retry
-      } finally {
-        loading = false;
-      }
-    };
-
-    void load();
+    void loadOverview();
     void loadScope();
     void loadTokens();
     void loadGoals();
     void loadConstraints();
-    const timer = setInterval(() => {
-      void load();
-      void loadTokens();
-      void loadGoals();
-      void loadConstraints();
-    }, 3000);
-    return () => {
-      cancelled = true;
-      clearInterval(timer);
-    };
-  }, [taskId, loadScope, loadTokens, loadGoals, loadConstraints]);
+  }, [loadOverview, loadScope, loadTokens, loadGoals, loadConstraints]);
+
+  useVisibleInterval(() => {
+    void loadOverview();
+    void loadTokens();
+    void loadGoals();
+    void loadConstraints();
+  }, 4000);
 
   const running = intents.filter((i) => i.state === "running");
   const open = intents.filter((i) => i.state === "open");

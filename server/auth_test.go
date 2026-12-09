@@ -5,6 +5,8 @@ import (
 	"golang.org/x/crypto/bcrypt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -168,5 +170,78 @@ func TestCORSAuthorizationAndPatchPreflight(t *testing.T) {
 	h.ServeHTTP(w, r)
 	if w.Code != 204 || !strings.Contains(w.Header().Get("Access-Control-Allow-Methods"), "PATCH") || !strings.Contains(w.Header().Get("Access-Control-Allow-Headers"), "Authorization") {
 		t.Fatalf("bad preflight: %d %v", w.Code, w.Header())
+	}
+}
+
+func TestExtractTokenRejectsQueryParamAndWrongOldPasswordReturns400(t *testing.T) {
+	t.Setenv("ARTEX_DB_PATH", filepath.Join(t.TempDir(), "auth-policy.db"))
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { m.Close() })
+
+	s := &Server{m: m, jwtKey: []byte("0123456789abcdef0123456789abcdef")}
+	initRec := httptest.NewRecorder()
+	s.authInit(initRec, httptest.NewRequest(http.MethodPost, "/api/auth/init", strings.NewReader(`{"password":"old-password-1"}`)))
+	if initRec.Code != 200 {
+		t.Fatalf("authInit: %d %s", initRec.Code, initRec.Body.String())
+	}
+	var initBody struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(initRec.Body.Bytes(), &initBody)
+
+	// 1) Query-string ?token= must be rejected by requireAuth (Header/Cookie only).
+	protected := s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	qReq := httptest.NewRequest(http.MethodGet, "/api/logs/stream?token="+initBody.Token, nil)
+	qRec := httptest.NewRecorder()
+	protected.ServeHTTP(qRec, qReq)
+	if qRec.Code != http.StatusUnauthorized {
+		t.Fatalf("query token status=%d, want 401", qRec.Code)
+	}
+
+	// 2) Cookie auth still succeeds for same-origin EventSource.
+	cReq := httptest.NewRequest(http.MethodGet, "/api/logs/stream", nil)
+	cReq.AddCookie(&http.Cookie{Name: "artex_token", Value: initBody.Token})
+	cRec := httptest.NewRecorder()
+	protected.ServeHTTP(cRec, cReq)
+	if cRec.Code != http.StatusNoContent {
+		t.Fatalf("cookie auth status=%d, want 204", cRec.Code)
+	}
+
+	// 3) Wrong old_password in change-password returns 400 (not 401), keeping session intact.
+	chgReq := httptest.NewRequest(http.MethodPost, "/api/auth/change-password",
+		strings.NewReader(`{"old_password":"wrong-password","new_password":"new-password-2"}`))
+	chgReq.Header.Set("Authorization", "Bearer "+initBody.Token)
+	chgRec := httptest.NewRecorder()
+	s.authChangePassword(chgRec, chgReq)
+	if chgRec.Code != http.StatusBadRequest {
+		t.Fatalf("wrong old password status=%d body=%s, want 400", chgRec.Code, chgRec.Body.String())
+	}
+}
+
+func TestLoadOrCreateJWTKeyCleansResidualLegacyCopy(t *testing.T) {
+	keyDir := t.TempDir()
+	dataDir := t.TempDir()
+	existing := strings.Repeat("a", 32)
+	if err := os.WriteFile(filepath.Join(keyDir, jwtKeyFilename), []byte(existing), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	legacyPath := filepath.Join(dataDir, jwtKeyFilename)
+	if err := os.WriteFile(legacyPath, []byte(existing), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := loadOrCreateJWTKey(keyDir, dataDir)
+	if err != nil {
+		t.Fatalf("loadOrCreateJWTKey: %v", err)
+	}
+	if string(got) != existing {
+		t.Fatalf("key mismatch: got %q", string(got))
+	}
+	if _, err := os.Stat(legacyPath); !os.IsNotExist(err) {
+		t.Fatalf("residual legacy jwt.key still exists in dataDir: err=%v", err)
 	}
 }

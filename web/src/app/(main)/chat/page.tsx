@@ -1,6 +1,5 @@
-"use client";
-
 import * as React from "react";
+import { useSearchParams } from "react-router-dom";
 
 import {
   ArrowUpIcon,
@@ -24,9 +23,8 @@ import { toast } from "sonner";
 
 import { MentionTextarea } from "@/components/mention-textarea";
 import { SideQuestionButton, SideQuestionWorkspace } from "@/components/side-question-workspace";
-import { TodoPopover } from "@/components/todo-popover";
 import { ApprovalExecutionFocus, useApprovalFocus, useApprovalHistory } from "@/components/approval-execution-focus";
-import { Transcript } from "@/components/transcript";
+import { type LiveStreamDelta, Transcript } from "@/components/transcript";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -53,10 +51,12 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
 import { useSideQuestions } from "@/hooks/use-side-questions";
-import { mergeActivities } from "@/lib/activity-merge";
-import { api } from "@/lib/api";
+import { useVisibleInterval } from "@/hooks/use-visible-interval";
+import { mergeActivities, reduceLiveDelta } from "@/lib/activity-merge";
+import { api, sseUrl } from "@/lib/api";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
+import { MOCK } from "@/lib/mock/enabled";
 import { isBtwCommand } from "@/lib/side-questions";
 import type { Activity, Agent, ChatAttachment, Conversation, LLMProfile } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -486,6 +486,7 @@ function ChatView({
 }) {
   const approvalFocus = useApprovalFocus({ conversationId: conv.id });
   const [messages, setMessages] = React.useState<Activity[]>([]);
+  const [liveDelta, setLiveDelta] = React.useState<LiveStreamDelta | null>(null);
   const [running, setRunning] = React.useState(false);
   const [input, setInput] = React.useState(initial?.input ?? "");
   const [sending, setSending] = React.useState(false);
@@ -515,15 +516,6 @@ function ChatView({
   // conversation-scoped detail fetcher for the reused Transcript renderer.
   const fetchDetail = React.useCallback((seq: number) => api.conversationMsgDetail(conv.id, seq), [conv.id]);
 
-  // seq of the most-recent TodoWrite tool call (for the Todo popover); null if none.
-  const latestTodoSeq = React.useMemo(() => {
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const a = messages[i];
-      if (a.kind === "tool_use" && a.tool === "TodoWrite") return a.seq;
-    }
-    return null;
-  }, [messages]);
-
   // reset + load whenever the selected conversation changes. Load only the LATEST
   // page on open — a long thread's final answer sits at the very end, so the newest
   // page shows it immediately (issue #3: opening/refresh used to load the oldest
@@ -535,6 +527,7 @@ function ChatView({
     hasMoreRef.current = false;
     setHasMore(false);
     setMessages([]);
+    setLiveDelta(null);
     setHistoryLoaded(false);
     setRunning(false);
     let live = true;
@@ -566,9 +559,55 @@ function ChatView({
     if (conv.running) setRunning(true);
   }, [conv.running]);
 
-  // poll while a turn is running: pull new steps after the cursor.
+  // Stream live steps & running-state transitions over SSE in real backend mode;
+  // fall back to 1s polling only in demo MOCK mode where no SSE server exists.
+  const runningRef = React.useRef(running);
+  runningRef.current = running;
+
   React.useEffect(() => {
-    if (!running) return;
+    if (MOCK || !historyLoaded) return;
+    const es = new EventSource(sseUrl(`/api/conversations/${conv.id}/stream?since=${cursorRef.current}`));
+    es.onmessage = (ev) => {
+      try {
+        const item = JSON.parse(ev.data) as Activity;
+        setMessages((prev) => mergeActivities(prev, [item]));
+        cursorRef.current = Math.max(cursorRef.current, item.seq);
+        if (item.kind !== "usage") setLiveDelta(null);
+      } catch {
+        /* ignore malformed frame */
+      }
+    };
+    const onDelta = (ev: MessageEvent) => {
+      try {
+        const data = JSON.parse(String(ev.data)) as { kind?: string; delta?: string; worker?: string };
+        setLiveDelta((prev) => reduceLiveDelta(prev, data));
+      } catch {
+        /* ignore malformed delta frame */
+      }
+    };
+    const onStatus = (ev: MessageEvent) => {
+      try {
+        const data = JSON.parse(String(ev.data)) as { running?: boolean };
+        if (typeof data.running !== "boolean") return;
+        const wasRunning = runningRef.current;
+        setRunning(data.running);
+        if (!data.running) setLiveDelta(null);
+        if (wasRunning && !data.running) onTitleMaybeChanged(); // first-turn auto-title landed
+      } catch {
+        /* ignore malformed status frame */
+      }
+    };
+    es.addEventListener("delta", onDelta as EventListener);
+    es.addEventListener("status", onStatus as EventListener);
+    return () => {
+      es.removeEventListener("delta", onDelta as EventListener);
+      es.removeEventListener("status", onStatus as EventListener);
+      es.close();
+    };
+  }, [conv.id, historyLoaded, onTitleMaybeChanged]);
+
+  React.useEffect(() => {
+    if (!MOCK || !running) return;
     let live = true;
     let timer: ReturnType<typeof setTimeout>;
     const tick = async () => {
@@ -608,11 +647,9 @@ function ChatView({
 
   // ---- transcript auto-scroll (open → bottom; stick to bottom unless scrolled up) ----
   const contentRef = React.useRef<HTMLDivElement | null>(null);
+  const viewportRef = React.useRef<HTMLDivElement | null>(null);
   const atBottomRef = React.useRef(true);
-  const viewport = React.useCallback(
-    () => (contentRef.current?.closest('[data-slot="scroll-area-viewport"]') as HTMLElement | null) ?? null,
-    [],
-  );
+  const viewport = React.useCallback(() => viewportRef.current, []);
   // Scroll-up loads one older page and prepends it, preserving the visual position
   // so the view doesn't jump (record height/offset before, restore the delta after).
   const loadEarlier = React.useCallback(async () => {
@@ -660,13 +697,13 @@ function ChatView({
       atBottomRef.current = true;
     }
   }, [conv.id, viewport]);
-  // new activity → stick to bottom only if the user is already pinned there
-  // biome-ignore lint/correctness/useExhaustiveDependencies: message and running changes intentionally retrigger bottom anchoring.
+  // new activity or streaming token delta → stick to bottom only if the user is already pinned there
+  // biome-ignore lint/correctness/useExhaustiveDependencies: message, running, and streaming delta changes intentionally retrigger bottom anchoring.
   React.useLayoutEffect(() => {
     if (approvalFocus.state || !atBottomRef.current) return;
     const vp = viewport();
     if (vp) vp.scrollTop = vp.scrollHeight;
-  }, [messages, running, viewport, approvalFocus.state]);
+  }, [messages, running, liveDelta, viewport, approvalFocus.state]);
 
   // Per-conversation token total, live — same accounting as the main-agent
   // console: completed runs' `result` sum + the in-progress run's latest `usage`.
@@ -783,7 +820,7 @@ function ChatView({
       <ApprovalExecutionFocus focus={approvalFocus} history={focusHistory} />
 
       {/* messages */}
-      <ScrollArea type="auto" className="min-h-0 min-w-0 flex-1 [&_[data-slot=scroll-area-viewport]>div]:block!">
+      <ScrollArea type="auto" viewportRef={viewportRef} contentBlock className="min-h-0 min-w-0 flex-1">
         <div className="min-w-0 max-w-full px-4 py-3" ref={contentRef}>
           {messages.length === 0 && !running ? (
             <div className="text-muted-foreground py-10 text-center text-sm">
@@ -794,7 +831,14 @@ function ChatView({
               {hasMore && (
                 <div className="text-muted-foreground/70 pb-2 text-center text-[11px]">向上滚动加载更早的消息…</div>
               )}
-              <Transcript activity={messages} live={running} chat fetchDetail={fetchDetail} focusedSeq={focusHistory.ready ? approvalFocus.state?.source?.seq : undefined} />
+              <Transcript
+                activity={messages}
+                live={running}
+                liveDelta={running ? liveDelta : null}
+                chat
+                fetchDetail={fetchDetail}
+                focusedSeq={focusHistory.ready ? approvalFocus.state?.source?.seq : undefined}
+              />
             </>
           )}
         </div>
@@ -820,7 +864,6 @@ function ChatView({
         selected={currentProfileId}
         onChange={changeProfile}
         disabled={running || sending}
-        rightSlot={<TodoPopover seq={latestTodoSeq} fetchDetail={fetchDetail} />}
       />
     </SideQuestionWorkspace>
   );
@@ -1033,22 +1076,37 @@ function AgentGroupHeader({
 }
 
 export default function ChatPage() {
+  const [searchParams, setSearchParams] = useSearchParams();
   const [agents, setAgents] = React.useState<Agent[]>([]);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [convs, setConvs] = React.useState<Conversation[]>([]);
   const [agentFilter, setAgentFilter] = React.useState<string | null>(null);
-  const [selectedId, setSelectedId] = React.useState<number | null>(null);
-  const [sourceRequested, setSourceRequested] = React.useState(false);
+  const [selectedId, setSelectedId] = React.useState<number | null>(() => {
+    const c = searchParams.get("c");
+    const id = c ? Number(c) : NaN;
+    return Number.isFinite(id) && id > 0 ? id : null;
+  });
+  const [sourceRequested, setSourceRequested] = React.useState(() => searchParams.has("approval"));
   const [convsLoaded, setConvsLoaded] = React.useState(false);
-  const selectConversation = React.useCallback((id: number | null) => {
-    if (id !== selectedId) {
-      const url = new URL(window.location.href);
-      url.searchParams.delete("approval");
-      setSourceRequested(false);
-      window.history.replaceState(null, "", url);
-    }
-    setSelectedId(id);
-  }, [selectedId]);
+  const selectConversation = React.useCallback(
+    (id: number | null) => {
+      if (id !== selectedId) {
+        setSourceRequested(false);
+      }
+      setSelectedId(id);
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          if (id !== selectedId) next.delete("approval");
+          if (id != null) next.set("c", String(id));
+          else next.delete("c");
+          return next;
+        },
+        { replace: true },
+      );
+    },
+    [selectedId, setSearchParams],
+  );
 
   const [renamingId, setRenamingId] = React.useState<number | null>(null);
   const [renameText, setRenameText] = React.useState("");
@@ -1060,9 +1118,16 @@ export default function ChatPage() {
   const [bulkDeleteOpen, setBulkDeleteOpen] = React.useState(false);
   const [bulkDeleting, setBulkDeleting] = React.useState(false);
   const [visibleConversationCount, setVisibleConversationCount] = React.useState(CONVERSATION_LIST_PAGE);
-  // Collapsed agent groups. Hydrated from localStorage after mount (not a lazy
-  // useState init) so the server and client render the same first pass.
-  const [collapsedAgents, setCollapsedAgents] = React.useState<Set<string>>(() => new Set());
+  const [collapsedAgents, setCollapsedAgents] = React.useState<Set<string>>(() => {
+    const raw = getLocalStorageValue(COLLAPSED_AGENTS_KEY);
+    if (!raw) return new Set();
+    try {
+      const keys = JSON.parse(raw);
+      return Array.isArray(keys) ? new Set(keys.filter((key): key is string => typeof key === "string")) : new Set();
+    } catch {
+      return new Set();
+    }
+  });
   // Pending text + uploaded attachments handed off from a draft that created a
   // conversation via the paperclip, keyed by the new conversation id (consumed once
   // by ChatView on mount; ids never repeat, so leftover entries are harmless).
@@ -1095,22 +1160,17 @@ export default function ChatPage() {
       });
   }, []);
 
-  // One list poll supplies runtime state for all sidebar rows, including the
-  // unselected ones. Await completion so slow requests do not overlap.
+  // Sidebar list refresh: immediate load on mount, then visibility-aware 5s poll
+  // (pauses in hidden tabs; active conversation streams live over SSE).
   React.useEffect(() => {
-    let disposed = false;
-    let timer: ReturnType<typeof setTimeout>;
-    async function poll() {
-      await reloadConvs();
-      if (!disposed) timer = setTimeout(() => void poll(), 2000);
-    }
-    void poll();
+    void reloadConvs();
     return () => {
-      disposed = true;
       conversationListSeq.current++;
-      clearTimeout(timer);
     };
   }, [reloadConvs]);
+  useVisibleInterval(() => {
+    void reloadConvs();
+  }, 5000);
 
   React.useEffect(() => {
     setSelectedConversationIds((current) => {
@@ -1121,18 +1181,6 @@ export default function ChatPage() {
     });
   }, [convs]);
 
-  React.useEffect(() => {
-    const raw = getLocalStorageValue(COLLAPSED_AGENTS_KEY);
-    if (!raw) return;
-    try {
-      const keys = JSON.parse(raw);
-      if (Array.isArray(keys))
-        setCollapsedAgents(new Set(keys.filter((key): key is string => typeof key === "string")));
-    } catch {
-      // Corrupted entry → start with everything expanded.
-    }
-  }, []);
-
   const toggleAgentCollapsed = React.useCallback((key: string) => {
     setCollapsedAgents((current) => {
       const next = new Set(current);
@@ -1142,26 +1190,15 @@ export default function ChatPage() {
     });
   }, []);
 
-  // Restore the open conversation from the URL (?c=<id>) on mount, so a refresh
-  // returns to the same thread instead of the empty draft view. Runs after
-  // hydration (not a lazy useState init) to avoid a server/client mismatch.
+  // Keep state aligned when navigating to /chat?c=<id>&approval=<id> via SPA links.
   React.useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    setSourceRequested(params.has("approval"));
-    const c = params.get("c");
+    const c = searchParams.get("c");
     const id = c ? Number(c) : NaN;
-    if (Number.isFinite(id)) setSelectedId(id);
-  }, []);
-  // Mirror the current selection into the URL (replaceState → no history spam). A
-  // selectedId with no matching conversation (e.g. a stale ?c=, or a just-created
-  // one before reloadConvs lands) simply renders the draft view — harmless — so we
-  // deliberately do NOT auto-clear it here (that raced new-conversation creation).
-  React.useEffect(() => {
-    const url = new URL(window.location.href);
-    if (selectedId != null) url.searchParams.set("c", String(selectedId));
-    else url.searchParams.delete("c");
-    window.history.replaceState(null, "", url);
-  }, [selectedId]);
+    if (Number.isFinite(id) && id > 0 && id !== selectedId) {
+      setSelectedId(id);
+    }
+    setSourceRequested(searchParams.has("approval"));
+  }, [searchParams, selectedId]);
 
   const selected = React.useMemo(() => convs.find((c) => c.id === selectedId) ?? null, [convs, selectedId]);
   const agentByKey = React.useMemo(() => new Map(agents.map((agent) => [agent.key, agent])), [agents]);
@@ -1246,7 +1283,7 @@ export default function ChatPage() {
     async (id: number) => {
       try {
         await api.deleteConversation(id);
-        setSelectedId((current) => (current === id ? null : current));
+        if (selectedId === id) selectConversation(null);
         setSelectedConversationIds((current) => {
           if (!current.has(id)) return current;
           const next = new Set(current);
@@ -1258,7 +1295,7 @@ export default function ChatPage() {
         toast.error("删除失败：" + (e as Error).message);
       }
     },
-    [reloadConvs],
+    [reloadConvs, selectConversation, selectedId],
   );
 
   async function deleteSelectedConversations() {
@@ -1415,7 +1452,8 @@ export default function ChatPage() {
           <ScrollArea
             key={agentFilter === null ? "all" : `agent:${agentFilter}`}
             type="auto"
-            className="min-h-0 min-w-0 flex-1 [&_[data-slot=scroll-area-viewport]>div]:block!"
+            contentBlock
+            className="min-h-0 min-w-0 flex-1"
           >
             <div className="flex min-w-0 flex-col gap-0.5 p-2">
               {filteredConversations.length === 0 && (
@@ -1525,7 +1563,7 @@ export default function ChatPage() {
                   const insertAt = firstUnpinned < 0 ? prev.length : firstUnpinned;
                   return [...prev.slice(0, insertAt), c, ...prev.slice(insertAt)];
                 });
-                setSelectedId(c.id);
+                selectConversation(c.id);
                 void reloadConvs();
               }}
             />

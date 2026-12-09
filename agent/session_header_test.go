@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	einomodel "github.com/Autumn-27/artex/internal/einoruntime/model"
+	einomodel "github.com/jaykwok/artex/internal/einoruntime/model"
 )
 
 // fakeRT records the request it saw and returns a minimal 200 response.
@@ -29,7 +29,7 @@ func newReq(ctx context.Context) *http.Request {
 
 func TestSessionHeaderInjectedFromContext(t *testing.T) {
 	base := &fakeRT{}
-	rt := quotaAwareTransport{base: base, sessionHeaderKey: "x-session-id"}
+	rt := captureTransport{base: base, sessionHeaderKey: "x-session-id"}
 	ctx := einomodel.WithSessionID(context.Background(), "conv-42")
 	if _, err := rt.RoundTrip(newReq(ctx)); err != nil {
 		t.Fatalf("RoundTrip: %v", err)
@@ -41,7 +41,7 @@ func TestSessionHeaderInjectedFromContext(t *testing.T) {
 
 func TestSessionHeaderSkippedWhenKeyEmpty(t *testing.T) {
 	base := &fakeRT{}
-	rt := quotaAwareTransport{base: base} // no key configured
+	rt := captureTransport{base: base} // no key configured
 	ctx := einomodel.WithSessionID(context.Background(), "conv-42")
 	if _, err := rt.RoundTrip(newReq(ctx)); err != nil {
 		t.Fatalf("RoundTrip: %v", err)
@@ -55,7 +55,7 @@ func TestSessionHeaderSkippedWhenKeyEmpty(t *testing.T) {
 
 func TestSessionHeaderSkippedWhenNoSessionID(t *testing.T) {
 	base := &fakeRT{}
-	rt := quotaAwareTransport{base: base, sessionHeaderKey: "x-session-id"}
+	rt := captureTransport{base: base, sessionHeaderKey: "x-session-id"}
 	// Context carries no session id (transcript persistence off).
 	if _, err := rt.RoundTrip(newReq(context.Background())); err != nil {
 		t.Fatalf("RoundTrip: %v", err)
