@@ -2,98 +2,85 @@
 
 # ARTEX
 
-AI 自主渗透测试系统（Go 后端 + React / Vite 前端）
+**AI 自主渗透测试系统**
 
-基于原版 ARTEX v0.3.15（`e6ec569`）的自维护修改版
+Go 单体后端（CloudWeGo Eino ADK） · React 19 / Vite SPA · 内嵌 SQLite · StealthCDP
+
+基于原版 ARTEX `v0.3.15`（`e6ec569`）的自维护分支
+
+[核心能力](#核心能力) · [界面预览](#界面预览) · [快速开始](#快速开始) · [配置与部署](#配置与部署) · [更新升级](#更新升级) · [本地开发](#本地开发与测试) · [系统架构](#系统架构) · [许可与免责](#开源协议与免责声明)
 
 </div>
 
----
-
-## 自维护版本说明（v1.0.1 起）
-
-本仓库 [`jaykwok/ARTEX`](https://github.com/jaykwok/ARTEX) 是 **ARTEX 的自维护修改版**。自 **v1.0.1** 起单独打标签发布，用于与原始项目的提交和版本号区分。
-
-- **原始版本**：ARTEX **v0.3.15**，对应原始项目提交 [`e6ec569`](https://github.com/Autumn-27/ARTEX/commit/e6ec56999175509551a1e43a3ee3b053d0941bd9)（2026-10-07；原仓库已删除，链接可能返回 404）。`v0.3.15` 及更早的版本号属于原始项目；`e6ec569` 之后提交的内容均为本仓库的修改。
-- **自维护版本**：**v1.0.1 及之后的所有版本均由本仓库独立维护**，以原版 `e6ec569` 为基础持续开发，完整变更记录见 [CHANGELOG.md](CHANGELOG.md)。
-- YAML 工具配方见 [工具说明](tools/README.md)，浏览器请求导入见 [扩展说明](plugins/artex-browser-extension/README.md)。
-
-> **从 v1.0.1 开始，所有版本均为本仓库的自维护版本，与原始项目独立发布。** 当前版本按全新 SQLite 实例安装，不提供原 PostgreSQL 数据、配置或旧版部署的兼容及迁移。
-
-### 恢复到原始版本（v0.3.15 / `e6ec569`）
-
-如果需要未做上述修改的原始版本，检出 `e6ec569` 即可：
-
-```bash
-git clone https://github.com/jaykwok/ARTEX.git
-cd ARTEX
-git checkout e6ec569
-```
-
-也可以直接下载该提交的源码包：
-
-- <https://github.com/jaykwok/ARTEX/archive/e6ec569.zip>
-- <https://github.com/jaykwok/ARTEX/archive/e6ec569.tar.gz>
-
-原始版本同时也以 **`e6ec569`** Release 提供各平台预编译包（Release 标题为 v0.3.15），可直接从 [Releases](https://github.com/jaykwok/ARTEX/releases) 下载。
-
-原始项目：[Autumn-27/ARTEX](https://github.com/Autumn-27/ARTEX)（原作者已删库，链接可能返回 404）。`v0.3.15` 对应原始提交 `e6ec569`，其提交哈希与本仓库完全一致。
-
-> 原始版本使用 PostgreSQL。需要运行原始版本时，请单独安装，并使用独立的配置与数据目录。
+> [!NOTE]
+> **自维护版本说明**：本仓库 [`jaykwok/ARTEX`](https://github.com/jaykwok/ARTEX) 自 **`v1.0.1`** 起以独立版本号与标签持续维护（完整变更见 [CHANGELOG.md](CHANGELOG.md)）。当前版本内嵌纯 Go SQLite，按全新数据目录运行，不提供旧版 PostgreSQL 数据或配置的迁移兼容。
+>
+> <details>
+> <summary>查看原始版本（v0.3.15 / <code>e6ec569</code>）溯源与恢复方式</summary>
+>
+> - **原始项目**：`Autumn-27/ARTEX`（原仓库已删除）；原始版本 **`v0.3.15`** 对应提交 `e6ec56999175509551a1e43a3ee3b053d0941bd9`（2026-10-07），哈希与本仓库 `e6ec569` 完全一致。
+> - **检出源码**：`git clone https://github.com/jaykwok/ARTEX.git && cd ARTEX && git checkout e6ec569`
+> - **直接下载源码包**：[e6ec569.zip](https://github.com/jaykwok/ARTEX/archive/e6ec569.zip) · [e6ec569.tar.gz](https://github.com/jaykwok/ARTEX/archive/e6ec569.tar.gz)
+> - **预编译包**：[Releases](https://github.com/jaykwok/ARTEX/releases) 中保留了标题为 `v0.3.15` 的 `e6ec569` 预编译包。注意原始版本依赖 PostgreSQL，如需运行请使用独立配置与数据目录。
+>
+> </details>
 
 ---
 
-## 截图预览
+## 核心能力
 
-| 仪表盘（总览 / Token 消耗 / 活动流） | 任务列表 |
+| 能力模块 | 说明 |
+| --- | --- |
+| **双图事件驱动探索** | 基于 **CloudWeGo Eino ADK** 构建 `goals` / `planner` / `worker` / `mainagent` / `retester` 多 Agent 协同；资产图（全局真值库）与探索图（任务推进血缘链）通过锚点互联，支持资产覆盖度统计与力导向覆盖图。 |
+| **原生多模态直接读图** | 主模型默认开启直接读图（`supports_vision`），全面兼容 Anthropic、OpenAI Responses 与 OpenAI Chat Completions；本地截图（`Read`）、MCP 返回图片（自动落盘 `cmd-output/mcp-images/`）与对话上传附件均经统一压缩直达主模型，并自动裁剪历史原图与脱敏日志；纯文本模型可按需绑定独立「视觉兜底」。 |
+| **StealthCDP 与 MCP `2026-07-28`** | 内置低痕迹浏览器工具链 **StealthCDP**（无 WebDriver、零 `Runtime.enable`、穿透开/闭 Shadow DOM 与 OOPIF、Set-of-Marks 标注截图直连多模态读图）；MCP 客户端支持 Streamable HTTP / stdio 自动协商 `2026-07-28` 并回退 `2025-*` / SSE `2024-11-05`。 |
+| **实时流式、审批与追踪** | 全站同源 Cookie SSE 实时推送推理/正文分片与活动流；内置工具审批门（全局审批记录、任务拦截审批与对话审批卡片均支持展开详情）；支持全链路 Span 追踪（`GET /api/traces`）与 MITM 流量录制留痕。 |
+| **手动漏洞复测（`retester`）** | 漏洞列表（平铺 / 按任务 / 资产视图）、漏洞详情与任务「复测」页签均支持一键发起独立复测会话，无需重启原扫描任务；结论为「已修复」时自动同步漏洞处置状态，原始证据与报告完整保留。 |
+| **外部数据源与扩展生态** | 支持 **ScopeSentry** 按项目/任务一键同步资产并归并公司范围；支持声明式 YAML 工具配方（见 [tools/README.md](tools/README.md)）及 Chrome/Edge DevTools 请求导入扩展（见 [plugins/artex-browser-extension/README.md](plugins/artex-browser-extension/README.md)）。 |
+| **开箱即用单二进制** | 前端（Vite + React 19）通过 `go:embed` 内嵌进单个无 CGO 二进制，内置纯 Go SQLite，零外部数据库依赖；桌面启动默认自动打开 Web UI，支持页面一键在线更新与自动回滚。 |
+
+---
+
+## 界面预览
+
+| 仪表盘（总览 / Token 消耗 / 活动流） | 任务 · 执行过程（会话 / 工具调用） |
 | :---: | :---: |
-| ![仪表盘](screenshots/dashboard.png) | ![任务](screenshots/tasks.png) |
+| ![仪表盘](screenshots/dashboard.png) | ![执行过程](screenshots/sessions.png) |
 
-| 任务 · 执行过程（会话 / 工具调用） | 探索链路 |
+| 探索链路 | 资产覆盖图（力导向布局 · 已测高亮 · 节点折叠） |
 | :---: | :---: |
-| ![执行过程](screenshots/sessions.png) | ![探索链路](screenshots/graph.png) |
+| ![探索链路](screenshots/graph.png) | ![资产覆盖图](screenshots/assets_test.png) |
 
-| 发现 | 资产 |
+<details>
+<summary>展开查看其余界面截图（9 张：任务 / 发现 / 资产 / 流量 / 对话 / Agent / LLM / 拦截 / 日志）</summary>
+
+| 任务列表 | 发现 |
 | :---: | :---: |
-| ![发现](screenshots/findings.png) | ![资产](screenshots/assets.png) |
+| ![任务](screenshots/tasks.png) | ![发现](screenshots/findings.png) |
 
-| 资产覆盖图（力导向布局 · 已测高亮 · 节点折叠展开） |
+| 资产 | 流量录制 |
+| :---: | :---: |
+| ![资产](screenshots/assets.png) | ![流量](screenshots/traffic.png) |
+
+| 人在环路对话 | Agent 管理 |
+| :---: | :---: |
+| ![对话](screenshots/chat.png) | ![Agent](screenshots/agents.png) |
+
+| LLM 配置 | 拦截审批 |
+| :---: | :---: |
+| ![LLM](screenshots/llm.png) | ![拦截](screenshots/intercept.png) |
+
+| 后端日志 |
 | :---: |
-| ![资产覆盖图](screenshots/assets_test.png) |
+| ![日志](screenshots/logs.png) |
 
-| 流量录制 | 人在环路对话 |
-| :---: | :---: |
-| ![流量](screenshots/traffic.png) | ![对话](screenshots/chat.png) |
-
-| Agent 管理 | LLM 配置 |
-| :---: | :---: |
-| ![Agent](screenshots/agents.png) | ![LLM](screenshots/llm.png) |
-
-| 拦截审批 | 后端日志 |
-| :---: | :---: |
-| ![拦截](screenshots/intercept.png) | ![日志](screenshots/logs.png) |
-
+</details>
 
 ---
 
-## 审批记录详情
+## 快速开始
 
-全局「审批记录」、任务内「拦截审批」及对话中的审批卡片均支持展开查看详情。
-
-
-## 资产同步（ScopeSentry）
-
-支持从 ScopeSentry 直接同步资产数据，免去重复收集：
-
-- 在「**资产同步**」页填 ScopeSentry 的地址与 API Key，接入数据源；
-- 按**项目**或**任务**维度选择要同步的目标与资产类型（域名 / 子域 / IP / 端口 / 站点 / 端点…）；
-- 一键导入并按公司资产范围归并，直接进入 ARTEX 的资产图供 agent 探索使用。
-
----
-
-## 安装
-
-> 数据库 **SQLite 已内嵌在程序中，无需安装数据库服务**；探索需配置 **LLM**（`ANTHROPIC_API_KEY` 或 `OPENAI_API_KEY`，也可在 UI 里配）。
+> SQLite 已内嵌在程序中，**无需单独安装数据库服务**；启动后打开 **http://localhost:8787**，首次进入 `/setup` 设置管理员密码，并在「系统 → LLM 配置」填入 API Key（或通过环境变量提供）。
 
 ### 方式一：一键安装脚本（推荐）
 
@@ -103,182 +90,82 @@ cd ARTEX
 ./install.sh
 ```
 
-脚本会：检测 / 自动安装 Docker → 让你选 **① 全部 Docker** 或 **② 本地编译运行**：
+脚本会检测环境并引导选择运行方式：
+- **① 全部 Docker**：自动生成 `.env` → 构建并启动 ARTEX 容器。
+- **② 本地编译运行**：本地构建前端与内嵌单二进制 → 使用 `data/artex.sqlite` 直接启动。
 
-- **① 全部 Docker**：自动生成 `.env` → 构建并启动一个 ARTEX 容器。
-- **② 本地运行**：自动使用 `data/artex.sqlite` → `go` 编译内嵌单二进制 → 启动，无需 Docker 或数据库服务。
-
-装好后打开 **http://localhost:8787**（首次进入 `/setup` 设置管理员密码）。
-
-### 方式二：Docker Compose（手动）
+### 方式二：Docker Compose
 
 ```bash
 git clone https://github.com/jaykwok/ARTEX.git
 cd ARTEX
 cp .env.example .env          # 可选：填写 LLM API Key
-docker compose up -d --build  # 从源码构建并启动 ARTEX，自动创建 SQLite 文件
-# → http://localhost:8787
+docker compose up -d --build  # 构建并启动容器 → http://localhost:8787
 ```
 
-镜像已含常用工具（ripgrep/curl/vim/npm/nmap…）；`./skills` 与 `./data` 以绑定挂载持久化。
+容器镜像预装 Node.js 24、系统 Chromium（含 root 沙箱与 MITM 代理证书包装）、**StealthCDP** 以及常用网络/侦察工具（`ripgrep` / `curl` / `nmap` / `whois` 等）；`./data` 与 `./skills` 通过绑定挂载持久化。
 
-远程 MCP 可在系统设置中选择 `http`（Streamable HTTP）或 `sse`（旧版 SSE）。
-旧版 SSE 服务通常使用 `GET /sse` 建立事件流，再通过服务返回的
-`/message?sessionId=...` 接收 JSON-RPC 请求；配置时将 URL 填为 `/sse`，请求头按
-`Authorization=Bearer <token>` 填写。
+### 方式三：下载预编译单二进制（Releases）
 
-### 方式三：下载预编译二进制（Releases）
-
-到 [Releases](https://github.com/jaykwok/ARTEX/releases) 下载对应平台的 zip，解压后得到 `artex` + `start.sh`（Windows 为 `start.bat`）+ `skills/` + `tools/` + `plugins/` + `config.example.json`：
+前往 [Releases](https://github.com/jaykwok/ARTEX/releases) 下载对应平台的 zip（内含 `artex`、`start.sh` / `start.bat`、`skills/`、`tools/`、`plugins/`、`config.example.json`）：
 
 ```bash
-# 无需数据库配置；可选：复制 config.example.json 自定义 SQLite 文件路径
-./start.sh                           # → http://localhost:8787
+./start.sh                    # Windows 双击或运行 start.bat → http://localhost:8787
+# 后台常驻：nohup ./start.sh >artex.log 2>&1 &
 ```
 
-> 请用 `start.sh` / `start.bat` 启动，而不是直接跑 `./artex`。它是个守护脚本：程序退出后按退出码决定是否重新拉起，**页面上的[一键更新](#方式一页面一键更新推荐)靠它完成换装**。直接运行 `./artex` 时更新完就不会被拉起了。
-> 后台常驻：`nohup ./start.sh >artex.log 2>&1 &`。
+> [!TIP]
+> 建议始终通过 `start.sh` / `start.bat` 启动而非直接执行 `./artex`：守护脚本负责优雅转发停止信号并在[页面一键更新](#页面一键更新推荐)后自动换装拉起新版本。
 
-### 方式四：从源码编译单二进制
+<details>
+<summary>方式四 / 五：从源码编译单二进制 & 构建跨平台 Release 压缩包</summary>
+
+**从源码编译单二进制**（需 Go ≥ 1.27.5、Node.js ≥ 22）：
 
 ```bash
-# 1) 前端静态导出
 cd web && npm ci && npm run build:static && cd ..
-# 2) 拷进内嵌目录
 mkdir -p server/webui/dist && cp -R web/out/. server/webui/dist/
-# 3) 编译（-tags embedui 才内嵌前端）
 CGO_ENABLED=0 go build -tags embedui -o artex ./cmd/artex
 ./start.sh
 ```
 
-### 方式五：构建跨平台 Release 压缩包
-
-`build.sh` 会先构建并嵌入前端，再使用 Go linker 去除调试信息，并将发布文件压缩为 zip。Release 模式默认生成 Linux amd64/arm64、macOS amd64/arm64 和 Windows amd64 的 zip 包：
+**构建跨平台 Release 压缩包**（默认产出 Linux amd64/arm64、macOS amd64/arm64、Windows amd64 五平台 zip）：
 
 ```bash
 ./build.sh --release
-# 产物：dist/artex-1.1.0-*.zip（在 v1.1.0 tag 上构建时）
-```
-
-UPX 自解压二进制可能与部分 Linux 内核、虚拟化环境或安全策略不兼容，因此默认不启用。可用 `ARTEX_TARGETS` 自定义目标；确认目标运行环境兼容时，可显式传入 `--upx` 进一步缩小二进制：
-
-```bash
+# 自定义目标平台，或在确认环境兼容时显式启用 UPX（默认关闭以确保兼容性）：
 ARTEX_TARGETS=linux/amd64,windows/amd64 ./build.sh --release
 ./build.sh --target linux/amd64 --upx
 ```
 
----
-
-## 更新升级
-
-> 业务库保存在 `data/artex.sqlite`，流量库、证据和归档保存在 `data/` 的各自目录中。更新程序前请停止 ARTEX 并完整备份 `data/` 与 `skills/`。数据库表结构由程序自动初始化；本自维护版本按全新 SQLite 数据目录使用。
-
-### 本仓库的私有 Release 更新源
-
-页面一键更新固定从 [jaykwok/ARTEX Releases](https://github.com/jaykwok/ARTEX/releases) 检查和下载版本（写死在 `selfupdate/github.go` 的 `Repo`）。克隆、Go module（`github.com/jaykwok/artex`）与 Git 更新源码均统一使用 `jaykwok/ARTEX`。
-
-> 安全提示：一键更新会安装该仓库 Release 里的任意二进制，`SHA256SUMS` 与安装包来自同一个 Release，只防传输损坏、不防发布者。**只能指向自己完全控制的仓库**，不要改成第三方 fork。
-
-这是私有仓库。请为运行 ARTEX 的后端进程设置 `ARTEX_UPDATE_GITHUB_TOKEN`，令牌只需本仓库的 **Contents: read** 权限。令牌由后端用于查询 Release 和下载附件，不发送给浏览器，也不要提交到 Git。
-
-```bash
-# 先在当前 shell 或服务环境中安全设置 ARTEX_UPDATE_GITHUB_TOKEN
-./start.sh
-```
-
-本地直接启动时，`start.sh` 不会自动读取 `.env`；必须将变量导出到进程环境。Docker Compose 部署从源码本地构建镜像，版本号缺省为 `dev`，而 `dev` 构建会禁用页面一键更新——Docker 下请用 `./update.sh` 或 `git pull && docker compose up -d --build artex` 升级。
-
-需要先在本仓库发布非 draft、非 prerelease 的正式 Release，并附上 `artex-<版本>-<os>-<arch>.zip` 和 `SHA256SUMS`，页面才能提供可安装更新。仓库里只有源码时还不能在线升级。现有 Release 工作流会在推送 `v*` tag 时为当前仓库生成这些附件，例如发布 v1.1.0：
-
-```bash
-git tag -a v1.1.0 -m "ARTEX v1.1.0"
-git push origin v1.1.0
-```
-
-### 方式一：页面一键更新（推荐）
-
-在 **系统配置** 页（侧边栏「系统配置」→ `/system/settings`）的**版本与更新**卡片里，可以直接检查并安装新版本，无需登录服务器。
-
-点「更新」后：下载当前平台的发布包 → 比对 Release 的 `SHA256SUMS` → 用 `-h` 冒烟测试新二进制 → 暂存为 `artex.new` → 程序退出，由 `start.sh` / `start.bat` 重新拉起并完成换装。页面会自动等到新版本上线后刷新。
-
-- **失败不会留下坏程序**：校验或冒烟不通过就丢弃暂存件、继续跑当前版本；换装后的新版若连续 3 次启动失败，会自动回滚到 `artex.old`（失败的那个留作 `artex.failed` 供排查）。
-- **随时可回退**：上一版本保留为 `artex.old`，卡片上有「回滚到上一版本」。注意数据库结构不会回退。
-- **更新会中断正在运行的任务**——更新即重启，请在空闲时进行。
-- **开发构建不给更新**：版本号是 `dev` 或 `git describe` 带后缀时禁用，避免正式版覆盖掉本地调试的二进制。
-- **Docker 下只换程序、不换镜像**：镜像里的 stealthcdp / chromium / nmap 等工具链不会跟着升级，且 `docker compose up -d` 重建容器后会退回镜像自带的版本。要连镜像一起升级请用 `git pull && docker compose up -d --build artex`。
-- 访问 GitHub 需要代理时，在同一页面配置**全局代理**即可，更新链路会走它。更新只从 GitHub 域名下载并强制 HTTPS。
-
-### 方式二：一键更新脚本
-
-```bash
-cd ARTEX
-./update.sh
-```
-
-脚本先可选 `git pull` 拉取最新代码，再让你选 **① Docker 更新** 或 **② 本地编译更新**（与 `install.sh` 对应）：
-
-- **① Docker**：用拉取后的源码本地重建 artex 镜像（`docker compose build artex`）→ `docker compose up -d artex`（换新镜像启动时检查 SQLite schema）。
-- **② 本地**：重建前端静态产物 → 重新编译 `./artex`（完成后重启进程生效）。
-
-### 方式三：Docker Compose（手动）
-
-```bash
-cd ARTEX
-git pull                       # 拉取最新源码（可 git checkout v1.0.1 固定版本；原始版本用 e6ec569）
-docker compose build artex     # 从源码本地重建镜像
-docker compose up -d artex     # 换新镜像启动 → 检查 SQLite schema
-docker image prune -f          # 清理旧镜像（可选）
-```
-
-### 方式四：预编译二进制（Releases）
-
-到 [Releases](https://github.com/jaykwok/ARTEX/releases) 下载新版本 zip，停掉旧进程后覆盖 `artex` 与 `skills/`（保留你的 `config.json` 与 `data/`），重启即可：
-
-```bash
-cp -r <解压目录>/skills ./ && cp <解压目录>/artex ./
-./start.sh
-```
-
-### 方式五：从源码编译
-
-```bash
-git pull
-cd web && npm ci && npm run build:static && cd ..
-mkdir -p server/webui/dist && cp -R web/out/. server/webui/dist/
-CGO_ENABLED=0 go build -tags embedui -o artex ./cmd/artex
-# 重启 ./start.sh
-```
+</details>
 
 ---
 
-## 配置
+## 配置与部署
 
-**数据库**：默认自动创建数据目录中的 `artex.sqlite`；无需配置。`-data` 可修改整个数据目录。可通过 `ARTEX_DB_PATH` 或 `config.json` 单独覆盖业务库路径（相对路径相对启动工作目录）：
+### 常用参数与环境变量
 
-```json
-{
-  "database": { "path": "data/artex.sqlite" }
-}
-```
+| 类别 | 配置项 | 说明 |
+| --- | --- | --- |
+| **启动参数** | `-addr :8787` / `-proxy 127.0.0.1:8788` / `-data ./data` / `-open=false` | `start.sh` / `start.bat` 会原样透传参数。`-proxy ''` 关闭流量录制代理；`-open=false`（或 `ARTEX_NO_OPEN=1`）禁止桌面启动自动拉起浏览器；忘记密码可执行 `./reset-password.sh`（底层调用 `-reset-password`）。 |
+| **数据库** | `ARTEX_DB_PATH` 或 `config.json` 的 `database.path` | 默认在数据目录自动创建 `data/artex.sqlite`。备份前请先停止 ARTEX，再完整复制整个 `data/`（含 `-wal` / `-shm`、流量、证据与归档）；归档还原未完成前系统会锁定该任务防止误删。 |
+| **LLM 配置** | `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` | 亦可在 UI「系统 → LLM 配置」中管理多套模型配置。可选环境变量：`ARTEX_LLM_PROVIDER`、`ARTEX_LLM_MODEL`、`ARTEX_LLM_BASE_URL`、`ARTEX_LLM_PROXY`。 |
+| **并发与配方** | UI「系统设置」 / `config.json` `runtime` 段 | 单任务并发 Worker 数默认 3（UI 可调）；工具等待/总超时、MCP 并发与熔断、YAML 配方目录均可在 [config.example.json](config.example.json) 定制。 |
 
-支持本机单个 ARTEX 后端实例；数据库文件保存在本地磁盘。备份前停止 ARTEX，再复制整个 `data/`（包括存在的 `-wal`/`-shm`、流量、证据和归档），不要在运行中只复制业务库主文件。
+### 远程 MCP 接入
 
-任务归档还原时，LLM 历史按批次提交，读取归档文件时不占用业务库写锁。导入进度随批次持久化，失败重试或进程重启后可从已提交位置继续；任务在所有数据还原成功前保持归档状态。SQLite 仍为单写入者，单条特别大的记录及最后的任务元数据事务仍可能短暂占用写锁。
+在「系统 → MCP」中除内置 `stdio`（默认预置 `browser` / StealthCDP，按需启用）外，还支持接入远程 MCP：
+- **`http`（Streamable HTTP）**：自动优先协商 MCP `2026-07-28`（`server/discover`），不兼容时无缝回退 `2025-11-25` / `2025-06-18`。
+- **`sse`（旧版 SSE `2024-11-05`）**：填写事件流入口（通常为 `/sse`），按需在请求头填入 `Authorization=Bearer <token>`，客户端自动沿服务端下发的 `/message?sessionId=...` 发送 JSON-RPC 请求。
 
-归档还原未完成时（包括失败及等待重试），不能删除该任务或其 LLM 历史；保护持续到归档包消费完成。完成还原前会在同一事务中核对实际记录数与记录 ID 摘要，发现数据缺失或 ID 不一致则还原失败并保留归档包。
+### 资产同步（ScopeSentry）
 
-**LLM**：`export ANTHROPIC_API_KEY=sk-...`（或 `OPENAI_API_KEY`），也可在 UI 的「LLM 配置」页填写。
-可选：`ARTEX_LLM_PROVIDER` / `ARTEX_LLM_MODEL` / `ARTEX_LLM_BASE_URL` / `ARTEX_LLM_PROXY`。
+在「**资产同步**」页配置 ScopeSentry 地址与 API Key 后，可按**项目**或**任务**维度筛选资产类型（域名 / 子域 / IP / 端口 / 站点 / 端点等），一键导入并按公司范围归并至 ARTEX 资产图。
 
-**并发**：每个任务的 work agent 数在「系统设置」里配置（默认 3）。
+### 反向代理部署（HTTPS / Nginx）
 
-**常用参数**：`./start.sh -addr :8787 -proxy :8788`（`-addr` 前端+API，`-proxy` 流量录制代理，`-open=false` 关闭桌面启动自动拉起浏览器）。启动脚本会把参数原样透传给 `artex`。
-
-### 反向代理部署（HTTPS / 只开放 443）
-
-前端和 API/SSE 都由同一个后端端口（默认 `:8787`）提供，实时活动流与日志流均走**同源**地址并复用会话 Cookie 鉴权（不将登录 JWT 放入 URL），公网只开放 443、把 8787 留在内网即可。
-
-SSE 是长连接 + 持续推送，反代**必须关闭缓冲**，否则浏览器能连上却收不到事件（表现为活动流一直转圈）。Nginx 示例：
+前端静态资源、API 与实时 SSE 流全部由同一个后端端口（默认 `:8787`）同源提供，SSE 复用会话 Cookie 鉴权（不把 JWT 写入 URL）。公网仅需暴露 `443`，**务必关闭反代缓冲**，否则浏览器能连上 SSE 却收不到实时事件：
 
 ```nginx
 server {
@@ -303,100 +190,117 @@ server {
 
 ---
 
+## 更新升级
 
+> 更新前建议先停止正在运行的任务，并备份 `data/` 与 `skills/`。
 
-## 开发
+### 页面一键更新（推荐）
 
-### 手动漏洞复测
+在「**系统配置 → 版本与更新**」（`/system/settings`）卡片中可直接检查并安装 [jaykwok/ARTEX Releases](https://github.com/jaykwok/ARTEX/releases) 的最新正式版：
 
-任务详情的「复测」页签可分页选择本任务的漏洞、查看历次结论和证据，并手动发起复测。启动后保留当前页签，显示转圈图标和「复测中」；确认修复后同步更新漏洞状态。
+- **安全换装与回滚**：自动下载对应平台压缩包 → 校验 `SHA256SUMS` → `-h` 冒烟测试 → 暂存 `artex.new` 并由 `start.sh` / `start.bat` 接管重启。校验失败不覆盖原程序；新版连续 3 次启动失败自动回滚至 `artex.old`（也可在页面手动回滚，注意数据库 schema 不会回退）。
+- **网络与令牌**：公开仓库默认无需令牌即可检查更新；如使用私有 fork 或遇到 GitHub API 限流，可为后端进程导出只读环境变量 `ARTEX_UPDATE_GITHUB_TOKEN`（权限 `Contents: read`，不发往浏览器）。需代理访问 GitHub 时直接在系统配置页设置全局代理即可。
+- **适用边界**：开发构建（版本号为 `dev` 或带 git 后缀）自动禁用页面更新；Docker 下在线更新只替换二进制、不更新镜像内的 `stealthcdp` / `chromium` / `nmap` 工具链，容器用户推荐重建镜像升级。
 
-在漏洞列表每行操作区点击「复测」，或在漏洞详情的「漏洞复测」区域点击「发起复测」，填写可选的修复版本、测试条件或限制，系统会创建独立的复测 Agent 会话，启动后保留当前页面。列表的平铺、按任务分组和资产视图均支持该入口；复测运行时显示转圈图标和「复测中」，需要查看时点击进入对应会话，结束后恢复「复测」。复测无需重新启动原扫描任务，结论分为「仍可复现」「已修复」「无法确认」，每次的结论、证据和会话链接保存在漏洞详情中。
+### 其他升级方式
 
-新版后端首次启动会预置可编辑的「漏洞复测」（`retester`）Agent，可在 Agent 管理中配置提示词、LLM、运行预算和工具。默认使用其绑定的 LLM，未绑定则使用全局激活配置。复测会话成功完成且结论为「已修复」时，系统自动将漏洞处置状态改为「已修复」；执行中、失败、停止或其他结论保留原状态。原始证据和报告始终保留。也可在状态下拉菜单中手动选择「已修复」。同一漏洞正在复测时复用已有会话，停止、失败或服务重启后可重新发起。
-
-本版历史记录通过漏洞详情和会话查看，暂未纳入漏洞报告导出或任务归档包，也未自动关联流量包。演示模式只生成明确标注的模拟记录，不请求真实目标。
-
-### 本地运行与测试
-
-```bash
-./dev.sh    # 后端(:8787) + 流量代理(:8788) + 前端 Vite dev(:5173) → http://localhost:5173
-```
-
-- 后端：`go run ./cmd/artex`（不带 `-tags embedui` 则不内嵌前端）
-- 前端：`cd web && npm run dev`（`/api` 原生反代到后端，支持 SSE 与热更新）
-- 测试：`go test ./...`
-- Mock 预览（无后端）：`cd web && VITE_MOCK=1 npm run dev`（兼容 `NEXT_PUBLIC_MOCK=1`）
+| 部署方式 | 升级命令 |
+| --- | --- |
+| **一键脚本** | `cd ARTEX && ./update.sh`（可选 `git pull`，支持 ① Docker 重建镜像 / ② 本地重编单二进制） |
+| **Docker Compose** | `git pull && docker compose build artex && docker compose up -d artex` |
+| **预编译包** | 从 [Releases](https://github.com/jaykwok/ARTEX/releases) 下载新版 zip，停服后覆盖 `artex` 与 `skills/`（保留 `config.json` 与 `data/`）再启动 `./start.sh` |
+| **源码编译** | `git pull` 后按上方[源码编译](#快速开始)步骤重编并重启 `./start.sh` |
 
 ---
 
-## 系统技术架构
+## 本地开发与测试
 
-ARTEX 使用 Go 单体后端、内嵌的 Vite + React SPA 前端和 SQLite。Agent 运行在 CloudWeGo Eino ADK 上。SQLite 保存资产图、探索图以及按意图或独立对话归属的会话历史。
+```bash
+./dev.sh                         # 一键拉起后端(:8787) + 流量代理(:8788) + 前端 Vite(:5173)
+```
+
+| 场景 | 命令 |
+| --- | --- |
+| 仅跑 Go 后端 | `go run ./cmd/artex`（不带 `-tags embedui` 时不内嵌前端） |
+| 仅跑前端开发服 | `cd web && npm run dev`（`/api` 原生反代到 `:8787`，支持 SSE 与热更新） |
+| 无后端 Mock 预览 | `cd web && VITE_MOCK=1 npm run dev` |
+| 后端全量单测 / 静态检查 | `go test ./...` / `CGO_ENABLED=0 go vet ./...` |
+| 前端门禁 | `cd web && npm run typecheck && npm run lint && npm test` |
+
+---
+
+## 系统架构
+
+ARTEX 采用 Go 单体后端、内嵌 Vite + React SPA 与纯 Go SQLite，Agent 内核运行在 **CloudWeGo Eino ADK** 之上，SQLite 统一持久化资产图、探索图、会话历史与人工审批中断检查点（`eino_sessions` / `eino_checkpoints`）。
 
 ### 总体分层
 
 ```mermaid
 flowchart TB
-  subgraph FE["前端 React / Vite SPA（go:embed 内嵌单二进制）"]
-    UI["仪表盘 · 任务 · 资产 · 覆盖图 · 流量 · 工作空间 · 系统配置"]
+  subgraph FE["前端 React 19 / Vite SPA（go:embed 内嵌单二进制）"]
+    UI["仪表盘 · 任务 · 资产 · 覆盖图 · 流量 · 对话 · 系统配置"]
   end
   subgraph SRV["server（Go net/http）"]
-    API["REST /api/*　JWT 鉴权　SSE"]
+    API["REST /api/* · JWT Cookie 鉴权 · 同源 SSE"]
     ENG["engine 调度循环"]
-    MGR["Manager　任务/引擎/store 生命周期"]
+    MGR["Manager · 任务/引擎/store 生命周期"]
   end
-  subgraph AG["agent（Eino ADK）"]
-    GO["goals　目标分解 + 提取范围"]
-    PL["planner　规划者（唯一意图生成者）"]
-    WK["worker　执行者 ×N"]
-    MA["mainagent　人在环路"]
+  subgraph AG["agent（CloudWeGo Eino ADK）"]
+    GO["goals · 目标分解与范围提取"]
+    PL["planner · 规划者（唯一意图生成者）"]
+    WK["worker · 执行者 ×N"]
+    MA["mainagent · 人在环路"]
+    RT["retester · 独立漏洞复测"]
   end
-  subgraph DB["SQLite"]
-    AGRAPH["资产图　assets / companies / task_scope"]
-    EGRAPH["探索图　exploration_nodes / anchors / activity"]
+  subgraph DB["SQLite（纯 Go · WAL）"]
+    AGRAPH["资产图 · assets / companies / task_scope"]
+    EGRAPH["探索图 · exploration_nodes / anchors / activity"]
+    SESS["会话与检查点 · eino_sessions / eino_checkpoints"]
   end
   subgraph SUB["支撑子系统"]
-    PROXY["流量记录代理　MITM + CA 留痕"]
-    GUARD["guard / intercept　工具审批门"]
-    ENR["enrich　DNS / HTTP 异步补全"]
-    EXT["MCP · skills · memory · report"]
+    PROXY["流量记录代理 · MITM + CA 留痕"]
+    GUARD["guard / intercept · 工具审批门"]
+    ENR["enrich · DNS / HTTP 异步补全"]
+    EXT["MCP(2026-07-28) · StealthCDP · skills · recipes · trace"]
   end
 
-  UI -->|HTTP| API
+  UI -->|HTTP / SSE| API
   API --> MGR --> ENG
   ENG --> PL
   ENG --> WK
   API --> MA
   API --> GO
+  API --> RT
   PL --> DB
   WK --> DB
   MA --> DB
   GO --> DB
-  WK -->|"Bash / HTTP 全程留痕"| PROXY
+  RT --> DB
+  WK -->|"Bash / HTTP / 浏览器全程留痕"| PROXY
   WK --> GUARD
   WK --> ENR
   PL -.-> EXT
   WK -.-> EXT
   MA -.-> EXT
+  RT -.-> EXT
 ```
 
 | 层 | 职责 |
 | --- | --- |
-| **前端** | Vite + React 19 + React Router SPA，`go:embed` 内嵌进单二进制；可视化任务/资产/探索链路/覆盖图，人在环路对话 |
-| **server** | `net/http` 路由 + JWT 鉴权 + SSE；`Manager` 托管任务、引擎、DB store 的生命周期 |
-| **engine** | 每任务一个 `plannerLoop` + N 个 worker goroutine；意图领取、超时/暂停/drain |
-| **agent** | goals / planner / worker / mainagent，`ToolSet` 把双图暴露成 LLM 工具 |
-| **db** | 双图与业务数据的 SQLite 存储（纯 Go）；WAL、外键、短写事务及版本化 schema |
-| **支撑** | 记录型 MITM 代理、审批门、异步补全、MCP/技能/记忆/报告 |
+| **前端** | Vite + React 19 + React Router SPA，`go:embed` 内嵌单二进制；实时流式展示任务、资产、探索链路、覆盖图与人在环路对话 |
+| **server** | `net/http` 路由、JWT Cookie 鉴权与同源 SSE（含瞬态 token 分片广播与连接撤销）；`Manager` 托管任务、引擎与存储生命周期 |
+| **engine** | 每任务一个 `plannerLoop` + N 个 worker goroutine；负责意图领取、超时收尾、暂停与优雅 drain |
+| **agent** | `goals` / `planner` / `worker` / `mainagent` / `retester`，通过 `ToolSet` 将双图暴露为 Eino 工具（含多模态直读与动态早退） |
+| **db** | 纯 Go SQLite（WAL、`synchronous=NORMAL`、外键、版本化 schema），保存双图、业务数据、会话历史与审批检查点 |
+| **支撑** | 记录型 MITM 代理、审批门、DNS/HTTP 异步补全、MCP `2026-07-28` / StealthCDP、Skills / YAML 配方、Span 追踪与报告导出 |
 
 ### 双图架构：探索图 + 资产图
 
-系统把「**目标是什么**」和「**测到了什么程度**」拆成两张相互独立、又通过锚点相连的图：
+系统将「**目标是什么**」与「**测到了什么程度**」拆成两张通过锚点相连的图：
 
-- **资产图（Asset Graph，全局共享）**：跨任务同一份的资产真值库。节点为 `root_domain / subdomain / ip / service / app / endpoint`，归属公司；域名→子域→服务→端点的父子关系与去重 key 全部由程序计算，agent 只提交原始信息。
-- **探索图（Exploration Graph，每任务独立）**：一次任务的“思考与推进”过程。节点为 `goal（目标）/ intent（意图）/ fact（事实）/ finding（漏洞）/ hint（提示）`，靠 `spawns / derived_from / yields / proves` 等边连成**血缘链**，回答“哪个方向派生自哪些事实、产出了什么”。
-- **两图靠锚点相连**：`exploration_anchors(node_id, asset_id)` 把意图/事实/漏洞锚定到具体资产上——于是既能从“探索方向”看它打的是哪些资产，也能从“某个资产”反查它在本任务被哪些意图测过、得出过哪些事实。这也支撑了**资产测试覆盖度**与**资产覆盖图**（范围内资产 + 已测高亮）。
+- **资产图（Asset Graph，全局共享）**：跨任务共享的资产真值库，节点涵盖 `root_domain / subdomain / ip / service / app / endpoint` 并归属公司；父子层级与去重 key 由程序权威计算。
+- **探索图（Exploration Graph，每任务独立）**：记录任务推进血缘，节点为 `goal / intent / fact / finding / hint`，通过 `spawns / derived_from / yields / proves` 边串联。
+- **锚点关联**：`exploration_anchors(node_id, asset_id)` 将探索节点锚定至具体资产，双向支撑探索聚焦与**资产测试覆盖度 / 覆盖图**。
 
 ```mermaid
 flowchart LR
@@ -426,11 +330,11 @@ flowchart LR
   FD -. anchor .-> EP
 ```
 
-> 分工：**planner** 读探索图态势、判目标、只在有未覆盖的新方向时派**意图**进 frontier；**worker** 领**一条意图**、用真实工具执行、把新资产/事实/漏洞写回两图后即停。资产图是共享事实，探索图是每任务的推进链。
+> 分工：**planner** 读态势、判目标，仅在出现未覆盖方向时派**意图**进 frontier；**worker** 领取单条意图、用工具执行并把新资产/事实/漏洞写回两图后即停。
 
-### 引擎与意图生命周期（一次探索的闭环）
+### 引擎闭环、过程复用与攻击链推进
 
-引擎是**事件驱动**的闭环：图一变就唤醒 planner，planner 派意图，worker 领意图执行并写回，写回又触发下一轮——直到目标被证明（`prove_goal`）。
+引擎采用**事件驱动闭环**：图变更经防抖唤醒 `planner`，`planner` 派发意图，`worker` 领取执行并写回，直至所有目标通过 `prove_goal` 核验完成。
 
 ```mermaid
 sequenceDiagram
@@ -443,26 +347,26 @@ sequenceDiagram
   participant DB as 双图 + activity
 
   EV-->>P: 唤醒
-  P->>DB: 读态势(graph_overview 预取 + coverage/scope)
-  P->>FR: 派 0..N 个意图(带 asset_ids)
-  Note over P,FR: 大多数唤醒派 0 个——无新方向即结束
+  P->>DB: 读态势（graph_overview 预取 + coverage/scope）
+  P->>FR: 派 0..N 个意图（带 asset_ids）
+  Note over P,FR: 无新方向时派 0 个即结束
   W->>FR: claimNext 领一条意图
-  W->>DB: 取意图 asset_ids 的原始资产作为初始信息
-  W->>PX: 真实工具执行(Kali / Bash / HTTP)
-  PX-->>W: 响应(全程留痕 + CA 验证)
+  W->>DB: 取意图关联资产作为初始上下文
+  W->>PX: 真实工具执行（Bash / HTTP / StealthCDP）
+  PX-->>W: 响应（全程留痕 + CA 验证）
   W->>DB: 写回 fact / asset / finding + 每步 activity
   DB-->>EV: 图变更
-  EV-->>P: 再次唤醒(闭环)
+  EV-->>P: 再次唤醒（闭环）
 ```
 
-### worker 间的过程级信息交换
+<details>
+<summary>展开查看：Worker 跨过程信息复用 & Planner 跨唤醒共享 Todolist 设计</summary>
 
-一次深入的探索里，很多有价值的观察（某个报错、某段响应、某个隐藏参数）出现在一个 worker 的**执行过程**中，却未必被写成正式 fact。为避免重复劳动、让链路上的 worker 能站在彼此的肩膀上，worker 具备**跨 work 检索过程**的能力：
+#### Worker 间的过程级信息交换
 
-- `search_all_worker_traces(q)`：在**本任务其他 work 的执行过程**里按关键字检索（自动排除自己这条意图的步骤），命中项带 `intent_id`；
-- `list_worker_traces` / `get_worker_trace(intent_id, step_ids=[…])`：先看有哪些 work 跑过，再取某个 work 具体几步的完整内容做细节交换。
-
-这样即便探索图上还没有对应的 fact，后续 worker 也能复用他人过程中的观察——**信息在 worker 之间以“执行过程”为粒度流动**，而边界不变（每个 worker 仍只做自己领到的那条意图）。
+探索过程中有价值的观察（报错、响应片段、隐藏参数）未必都已写成正式 fact。Worker 可按执行过程粒度横向查阅其他同任务 Worker 的记录（自动排除自身意图）：
+- `search_all_worker_traces(q)`：关键字检索其他 work 的命中步骤（含 `intent_id`）；
+- `list_worker_traces` / `get_worker_trace(intent_id, step_ids=[…])`：按步骤拉取完整细节。
 
 ```mermaid
 flowchart LR
@@ -474,43 +378,37 @@ flowchart LR
   ACT ==>|"4) 返回完整过程内容"| WC
 ```
 
-### planner 多轮共享 todolist → 稳定的攻击链路
+#### Planner 跨唤醒共享 Todolist
 
-真实攻击链往往是**有前后依赖的多步序列**（如：发现注入点 → 拿到凭据 → 横向 → 提权），一次性把这些并行派下去只会乱套。planner 因此持有一份**按任务保留、跨唤醒共享的规划待办（todolist）**：
-
-- planner 是事件驱动的——图一变就被唤醒，但**每次唤醒是全新会话**；共享的 todolist 让它把一条串行利用链**记录一次**、然后在后续多轮里**按依赖逐步派意图**，而不是把整条链在一轮里全部前置展开；
-- 每轮只对「前置步骤已完成、其依赖的 fact 已存在」的下一步派意图，并随进展更新清单（把已被 fact 满足的步骤标完成）。
+`planner` 每次唤醒为无状态新会话；通过按任务持久化的共享待办（Eino `plantask`），多步串行利用链（发现注入 → 获取凭据 → 横向 → 提权）只需记录一次，每轮仅对前置 fact 已满足的下一步派发意图，避免并发乱序与重复派发。
 
 ```mermaid
 flowchart TB
   subgraph TODO["共享 todolist（按任务保留 · 跨唤醒常驻）"]
     direction LR
-    T1["1 注入点　[已完成]"]
-    T2["2 取凭据　[进行中]"]
-    T3["3 横向　[待前置]"]
-    T4["4 提权　[待前置]"]
+    T1["1 注入点 [已完成]"]
+    T2["2 取凭据 [进行中]"]
+    T3["3 横向 [待前置]"]
+    T4["4 提权 [待前置]"]
     T1 -.前置满足.-> T2 -.-> T3 -.-> T4
   end
-  R1["第 1 轮唤醒　派意图①"] --> T1
-  R2["第 2 轮（①产出 fact）　派意图②"] --> T2
-  R3["第 3 轮（②产出 fact）　派意图③"] --> T3
+  R1["第 1 轮唤醒 · 派意图①"] --> T1
+  R2["第 2 轮（①产出 fact）· 派意图②"] --> T2
+  R3["第 3 轮（②产出 fact）· 派意图③"] --> T3
 ```
 
-于是攻击链在“事件驱动 + 无状态会话”的环境下依然**稳定推进、不重复、不错序**——这是 ARTEX 能自主走完多步利用链的关键。
+</details>
 
 ---
 
-## 许可与免责声明
+## 开源协议与免责声明
 
 ### 开源协议
 
-本项目采用 **GNU Affero General Public License v3.0（AGPL-3.0）** 授权，完整条款见仓库根目录的 [LICENSE](LICENSE) 文件。
+本项目采用 **GNU Affero General Public License v3.0（AGPL-3.0）** 授权，完整条款见仓库根目录的 [LICENSE](LICENSE) 文件。任何人都可以自由使用、修改和分发本项目，但**衍生作品必须同样以 AGPL-3.0 开源**；若修改本项目并通过网络（如在线服务）向用户提供，也必须向这些用户公开对应的完整源码。
 
-这意味着任何人都可以自由使用、修改和分发本项目，但**衍生作品必须同样以 AGPL-3.0 开源**；特别地，**若你修改本项目并通过网络（如部署为在线服务）向用户提供，也必须向这些用户公开对应的完整源码**。
-
-
-
-### **⚠ARTEX 仅供个人学习、代码研究与本地技术验证使用，不得用于对任何线上系统或网站发起实际测试。**
+> [!CAUTION]
+> **ARTEX 仅供个人学习、代码研究与本地技术验证使用，不得用于对任何线上系统或网站发起实际测试。**
 
 ### 允许使用范围
 

@@ -1,8 +1,16 @@
-# ARTEX 工具配方 v1
+# ARTEX 工具配方（v1）
 
-启动/装配会话时读取 runtime.recipe_dir（默认可执行文件同级 tools/）的 *.yaml。文件须不超过 128 KiB、仅一个 YAML 文档；未知字段、重复名称、缺失可执行文件均跳过并记录日志。修改后新会话加载新定义。
+ARTEX 支持通过声明式 YAML 将本机命令行工具以安全、严格受控的参数表暴露给 Agent，无需改动 Go 代码即可扩展能力。
 
-这是 ARTEX 的严格 argv 格式，不直接兼容 CyberStrikeAI 的 template / additional_args。模板插值、shell 拼接和自由追加参数不支持。静态子命令放在 args 中。
+## 加载规则
+
+- 启动或装配会话时扫描 `config.json` 中 `runtime.recipe_dir`（默认可执行文件同级 `tools/`）下的 `*.yaml` 文件。
+- 单文件上限 **128 KiB**，且仅允许包含单个 YAML 文档；存在未知字段、重复名称或缺失可执行程序时自动跳过并记日志。
+- 修改配方文件后，**新会话**自动加载最新定义。
+- 配方最终以 `recipe__<name>` 名称注册，默认分配给 `worker` / `retester`，可通过 `agents` 显式指定适用角色。
+- 内置配方 `http_headers` 依赖 `curl`，`tls_certificate` 依赖 `openssl`；缺少其中任意一个不会阻止 ARTEX 启动。
+
+## 示例
 
 ```yaml
 version: 1
@@ -21,11 +29,12 @@ parameters:
     description: 完整 HTTP/HTTPS URL
 ```
 
-- 类型：string / integer / boolean；拒绝未知参数。integer 可使用 minimum / maximum，非布尔参数可使用字符串 enum。
-- flag 或 position 必须且只能设置一个。position 从 0 排序，位置参数放在所有 flag 参数后；不允许位置值以 `-` 开头。固定子命令放在 args，不能让模型选择可执行程序。
-- flag 的普通形式为两个 argv 元素；combined: true 使用单个 `--flag=value`。boolean 为 true 添加 flag，为 false 省略。
-- 短描述最多 200 字符，初始工具目录只展示名称和短描述；SearchExtraTools 返回完整 schema。
-- 配方名称发布为 recipe__<name>，默认只分配 worker/retester；可通过 agents 明确指定。
-- `config.json` 的 `runtime` 段配置执行时限：默认等待 120 秒后转后台，总时限 1800 秒；`no_output_seconds` 默认为 0，关闭无输出超时。输出原文保存在本次运行目录，模型只接收有界预览。先在隔离测试目录中验证自定义配方。
+## 参数与执行约束
 
-内置 http_headers 依赖 curl，tls_certificate 依赖 openssl；本机缺少其中一个不会阻止 ARTEX 启动。
+- **严格 argv 格式**：不支持模板插值、shell 拼接或自由追加参数；固定子命令请写在 `args` 中，不允许由模型动态选择可执行程序。
+- **参数类型与校验**：支持 `string` / `integer` / `boolean`，拒绝未知参数；`integer` 支持 `minimum` / `maximum`，非布尔参数支持字符串 `enum`。
+- **传递方式**：每个参数必须在 `flag` 与 `position` 中二选一且仅设其一。
+  - `flag` 默认拆分为两个 argv 元素；设置 `combined: true` 时合并为单个 `--flag=value`；`boolean` 参数为 `true` 时附加 flag、`false` 时省略。
+  - `position` 按 `0` 起排序并排在全部 flag 参数之后，且不允许值以 `-` 开头（防止参数注入）。
+- **延迟加载**：`short_description` 最多 200 字符；初始工具目录仅展示名称与短描述，模型按需通过 `tool_search` 加载完整 schema。
+- **运行时限与输出**：由 `config.json` 的 `runtime` 段统一控制——默认前台等待 `120s` 后转后台，总时限 `1800s`，`no_output_seconds` 默认 `0`（关闭无输出超时）；完整输出落盘在本次运行目录，模型仅接收有界预览。自定义配方建议先在隔离测试目录验证。
