@@ -15,7 +15,7 @@ const (
 	legacySSEProtocolVersion     = "2024-11-05"
 
 	mcpClientName    = "artex"
-	mcpClientVersion = "1.1.0"
+	mcpClientVersion = "1.1.1"
 )
 
 func modernMeta() map[string]any {
@@ -65,6 +65,7 @@ func isValidDiscoverResult(raw json.RawMessage) bool {
 	for _, key := range []string{
 		"protocolVersion",
 		"protocolVersions",
+		"supportedVersions",
 		"supportedProtocolVersions",
 		"capabilities",
 		"serverInfo",

@@ -25,7 +25,7 @@ COPY web/ ./
 RUN npm run build:static
 
 # ── 源码编译：内嵌前端的 Go 单二进制 ────────────────
-FROM golang:1.27.4-bookworm AS gobuild
+FROM golang:1.27.5-bookworm AS gobuild
 # .dockerignore 排除了 .git，镜像内拿不到 git describe，版本号由构建参数传入。
 # 缺省 dev：页面一键更新会对 dev 构建禁用，Docker 部署本就应通过重建镜像升级。
 ARG ARTEX_VERSION=dev
@@ -62,7 +62,7 @@ RUN printf '%s\n' \
 ENV CHROME_PATH=/usr/local/bin/artex-chromium
 # 预装 StealthCDP（全局提供 stealthcdp / stealthcdp-mcp 6 工具 MCP 服务与零 Token CLI），
 # 运行时直接命中全局二进制，不再联网下载。
-RUN npm install -g stealthcdp@0.1.2 \
+RUN npm install -g stealthcdp@0.2.5 \
     && stealthcdp --help >/dev/null
 WORKDIR /app
 # 守护启动脚本：进程退出后按退出码决定是否重新拉起，页面一键更新靠它完成换装。

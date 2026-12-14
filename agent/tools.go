@@ -9,6 +9,7 @@ import (
 
 	"github.com/jaykwok/artex/db"
 	einotools "github.com/jaykwok/artex/internal/einoruntime/tools"
+	"github.com/cloudwego/eino/adk"
 	einotool "github.com/cloudwego/eino/components/tool"
 )
 
@@ -1147,7 +1148,7 @@ func (t *ToolSet) proveGoal() einotool.BaseTool {
 			"evidence_id": idp("证明它的发现/事实节点 id"),
 			"reason":      str("为什么这个证据满足该目标"),
 		}, "goal_id", "evidence_id"),
-		func(_ context.Context, in json.RawMessage) (string, error) {
+		func(ctx context.Context, in json.RawMessage) (string, error) {
 			var a struct {
 				GoalID     json.RawMessage `json:"goal_id"`
 				EvidenceID json.RawMessage `json:"evidence_id"`
@@ -1186,6 +1187,12 @@ func (t *ToolSet) proveGoal() einotool.BaseTool {
 				if allMet {
 					t.GoalMet = true
 					t.Reason = fmt.Sprintf("所有 %d 个目标均已 met（最后由 goal %d 触发）", len(goals), goal)
+					if t.worker == "planner" {
+						// Eino v0.9.24: all goals are verified, so end this Planner round
+						// right after the current tool batch instead of spending another
+						// full-context LLM turn just to emit a closing message.
+						_ = adk.SetToolReturnDirectly(ctx)
+					}
 					return toolText(fmt.Sprintf("goal %d marked met；本任务所有目标均已达成，任务自动判定完成", goal)), nil
 				}
 			}
@@ -1196,7 +1203,7 @@ func (t *ToolSet) proveGoal() einotool.BaseTool {
 func (t *ToolSet) goalMet() einotool.BaseTool {
 	return writeTool("goal_met", "【立即结束整个任务】仅在全部目标均已通过 prove_goal 证据核验后可调用。它不能绕过逐个证明，也不是用来结束本轮规划；没有新意图或等待 worker 时直接结束本轮即可。",
 		obj(map[string]any{"reason": str("达成理由（必须是目标真正达成的证据，不能是“本轮无新方向”这类结束本轮的理由）")}, "reason"),
-		func(_ context.Context, in json.RawMessage) (string, error) {
+		func(ctx context.Context, in json.RawMessage) (string, error) {
 			var a struct{ Reason string }
 			_ = json.Unmarshal(in, &a)
 			if t.ts == nil {
@@ -1208,6 +1215,9 @@ func (t *ToolSet) goalMet() einotool.BaseTool {
 			}
 			t.GoalMet = true
 			t.Reason = a.Reason
+			if t.worker == "planner" {
+				_ = adk.SetToolReturnDirectly(ctx)
+			}
 			return toolText("acknowledged: goal marked met"), nil
 		})
 }
@@ -1487,7 +1497,7 @@ func (t *ToolSet) setGoals() einotool.BaseTool {
 			"coverage_min_pct": map[string]any{"type": "number", "minimum": 0, "maximum": 100, "description": "可选：仅当用户明确要求资产覆盖百分比时填写 0–100；批量 goals 的每项也支持此字段。"},
 			"vulnclass":        str("[单条] 对应漏洞类(若明确),如 SQLi/IDOR;业务逻辑目标可留空"),
 		}),
-		func(_ context.Context, in json.RawMessage) (string, error) {
+		func(ctx context.Context, in json.RawMessage) (string, error) {
 			if t.ts == nil {
 				return toolErrorf("set_goals 未启用: ExplorationStore 未初始化"), nil
 			}
@@ -1529,6 +1539,14 @@ func (t *ToolSet) setGoals() einotool.BaseTool {
 				if t.resumeTask != nil {
 					t.resumeTask()
 				}
+			}
+
+			if t.worker == "goals" && len(addedTexts) > 0 && len(errs) == 0 {
+				// One-shot goal decomposer finishes immediately once all goals are
+				// persisted (other parallel calls in the same batch such as
+				// set_constraints / add_task_scope still complete normally).
+				// Interactive agents (mainagent) keep normal follow-up replies.
+				_ = adk.SetToolReturnDirectly(ctx)
 			}
 
 			if !batch { // 单条:保持原返回

@@ -50,9 +50,11 @@ func TestHTTPClientModern2026Protocol(t *testing.T) {
 		case "server/discover":
 			seenDiscover = true
 			result = map[string]any{
-				"protocolVersions": []string{protocolVersionModern},
-				"serverInfo":       map[string]any{"name": "stealthcdp", "version": "0.1.2"},
-				"capabilities":     map[string]any{"tools": map[string]any{}},
+				"supportedVersions": []string{protocolVersionModern},
+				"capabilities":      map[string]any{"tools": map[string]any{}},
+				"_meta": map[string]any{
+					"io.modelcontextprotocol/serverInfo": map[string]any{"name": "stealthcdp", "version": "0.2.5"},
+				},
 			}
 		case "tools/list":
 			seenList = true
@@ -212,8 +214,10 @@ func TestHelperMCPStdioModern2026Server(t *testing.T) {
 		switch req.Method {
 		case "server/discover":
 			result = map[string]any{
-				"protocolVersions": []string{protocolVersionModern},
-				"serverInfo":       map[string]any{"name": "stealthcdp", "version": "0.1.2"},
+				"supportedVersions": []string{protocolVersionModern},
+				"_meta": map[string]any{
+					"io.modelcontextprotocol/serverInfo": map[string]any{"name": "stealthcdp", "version": "0.2.5"},
+				},
 			}
 		case "tools/list":
 			result = map[string]any{

@@ -82,7 +82,7 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov model.ToolCallingChatM
 	}
 	tsx := &ToolSet{as: as, ts: ts, taskID: taskID, worker: "goals"}
 	sys := renderSystem(ctx, "goals", goalsDefaultTmpl, GoalsVars{DataDir: dataDir, Now: nowStr()})
-	sys += "\n若用户明确要求资产覆盖百分比，在相应 set_goals 项填写 coverage_min_pct（0–100，例如 95）。不要从文字猜测其他量化指标，不得自行降低用户阈值。getshell/webshell/reverse_shell 目标要求已确认的 shell finding 和实际交互证据，不能用 RCE 或上传成功替代。"
+	sys += "\n若用户明确要求资产覆盖百分比，在相应 set_goals 项填写 coverage_min_pct（0–100，例如 95）。不要从文字猜测其他量化指标，不得自行降低用户阈值。getshell/webshell/reverse_shell 目标要求已确认的 shell finding 和实际交互证据，不能用 RCE 或上传成功替代。set_goals 全部提交成功后将立即结束本轮拆解，请确保先完成或同轮一并调用 set_constraints / add_task_scope。"
 	tools := []einotool.BaseTool{tsx.setGoals(), tsx.setConstraints()}
 	if as != nil && taskID > 0 {
 		tools = append(tools, tsx.addTaskScope())

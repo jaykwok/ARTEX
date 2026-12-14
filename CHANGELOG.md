@@ -2,6 +2,14 @@
 
 本项目的重要变更记录在此文件中，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [1.1.1] - 2026-12-15
+
+### 运行时与依赖升级
+
+- 构建工具链升级至 **Go 1.27.5**、`golang.org/x/net` 升级至 **`v0.65.0`**，修复标准库与网络依赖的 6 项 `govulncheck` 漏洞（[GO-2026-7037](https://pkg.go.dev/vuln/GO-2026-7037)、[GO-2026-7038](https://pkg.go.dev/vuln/GO-2026-7038)、[GO-2026-7039](https://pkg.go.dev/vuln/GO-2026-7039)、[GO-2026-7049](https://pkg.go.dev/vuln/GO-2026-7049)、[GO-2026-7051](https://pkg.go.dev/vuln/GO-2026-7051)、[GO-2026-7052](https://pkg.go.dev/vuln/GO-2026-7052)），同步更新 Docker 源码构建镜像与安装脚本版本要求。
+- 升级 **CloudWeGo Eino** 至 **`v0.9.24`**，并落地其新特性 `adk.SetToolReturnDirectly`：[agent/tools.go](agent/tools.go) 在 `planner` 通过 `prove_goal` 证明最后一个目标（触发全目标 `met`）或 `goal_met` 核验通过时、以及一次性目标拆解器 `goals`（[agent/goals.go](agent/goals.go)）的 `set_goals` 全部提交成功时动态请求直接返回，免去多余的收尾 LLM 轮次（同时保留同批并行工具正常完成、失败校验重试及交互式 `mainagent` 正常回复）。
+- 适配 **StealthCDP `0.2.5`**（相对 `0.1.2`）：[Dockerfile](Dockerfile) 预装版本升级至 `stealthcdp@0.2.5`（同步涵盖 `0.2.2`–`0.2.5` 的输入清理防卡死、`browser_act` 全批次静态预校验、标注截图不污染 `diff` 基线、所有权感知 `Network.disable()` 清理、隔离 Worker 上下文与无痕 `maskHeadless` 探测，以及未附着/短命弹窗下载原名落盘修复）；[skills/stealthcdp/SKILL.md](skills/stealthcdp/SKILL.md) 对齐 `0.2.x` 接口与回执语义（`browser_act` 统一改用必填 `steps: [...]` 数组与全批次静态预校验、补充 `wait` 动作与 `type` 的 `replace: true` / `--replace` 必填 `ref`，以及 `observedChange` 含所在 `ShadowRoot` 与 `"dom"` 需核对结果、`noMoveReason`、`pendingSteps` / `remainingSteps`、`failedStepIndex` / `failedPhase: "wait"`、`submitted: false | "unknown"`、`retryable: false` 与 `tabs` 的 `inputBlocked` 恢复指引，`browser_observe` 与 `wait` 步骤改用扁平选择器字段并注明 `marks` 截图不覆盖 `diff` 基线，`browser_evaluate` 注明 `world: "main"` + `ref` 的宿主侧超时边界，补充 `activeDialog` 作用域、`clear_site_data` 无 `--state-dir` 可用性、默认下载目录 `~/Downloads/stealthcdp` 以及 CLI `snap --offset` / `find --frame --limit` / `wait` 全参数 / `--diff` / `batch --stdin` / 严格 `dialog accept|dismiss` 用法）；[mcphttp/protocol.go](mcphttp/protocol.go) 与测试同步识别 MCP `2026-07-28` `server/discover` 的 `supportedVersions` 字段。
+
 ## [1.1.0] - 2026-12-09
 
 ### Agent 运行时与架构
@@ -105,9 +113,12 @@
 
 ## [1.0.1] - 2026-10-19
 
-> v1.0.0 及之后的版本均由本仓库独立维护。v1.0.1 按全新 SQLite 实例部署，不提供原 PostgreSQL 数据、配置或旧版部署的兼容及迁移；原实例数据应单独备份保留。
+> v1.0.1及之后的版本均由本仓库独立维护。v1.0.1 按全新 SQLite 实例部署，不提供原 PostgreSQL 数据、配置或旧版部署的兼容及迁移；原实例数据应单独备份保留。
 
 ### 数据库与部署
+
+- **一键更新源改为 `jaykwok/ARTEX`**，不再指向第三方 fork。
+- **Docker Compose 改为从源码本地构建镜像**（Dockerfile 新增 `source` stage），不再拉取已下架的 `autumn27/artex`；Release 工作流的镜像改推 `ghcr.io/<仓库所有者>/artex`。
 
 - 主业务库改为内嵌的纯 Go SQLite，默认保存在 `data/artex.sqlite`，不再需要安装 PostgreSQL；启用 WAL、外键和写入等待。
 - 查询、JSON、时间及事务改用 SQLite 实现，保留任务、资产、漏洞、会话、计量、通知及归档等功能。
@@ -126,30 +137,6 @@
 
 - 数据库测试使用隔离的 SQLite 实例，覆盖混合读写、归档续导、恢复中删除保护、断点数据丢失、记录 ID 替换及归档包保留。
 - 全量 Go 测试通过（Python 执行测试指定可用解释器）；Windows 与 Linux 无 CGO 构建及全新实例健康检查通过。
-
-## [1.0.0] - 2026-10-19
-
-> 本版本为基于原版 ARTEX v0.3.15（提交 `e6ec569`）的自维护修改版，自本版起版本号独立为 `v1.0.0`。
-
-### 拦截
-
-#### 修改的功能
-
-- **移除资产拦截功能**：删除「系统 → 资产拦截」页及全局黑名单（含内置的 .gov / .gov.cn / .edu / .edu.cn 规则）、任务级拦截 / 允许（白名单）规则、任务模板中的拦截规则，以及 `add_intent` / `insert_assets` 执行前的资产闸门和对应 API。任务模板的预设分类保留。旧库中遗留的 `asset_intercept_rules` / `task_intercept_rules` 表与 `task_templates.intercept_rules` 列不再使用，也不做迁移清理。
-- **移除内置命令拦截规则「删除类接口路径」**：不再种入，其余命令拦截规则不变。
-
-### 账户
-
-#### 修改的功能
-
-- **移除登录前的「使用须知与免责声明」弹窗**，登录不再需要勾选同意。
-
-### 部署
-
-#### 修改的功能
-
-- **一键更新源改为 `jaykwok/ARTEX`**，不再指向第三方 fork。
-- **Docker Compose 改为从源码本地构建镜像**（Dockerfile 新增 `source` stage），不再拉取已下架的 `autumn27/artex`；Release 工作流的镜像改推 `ghcr.io/<仓库所有者>/artex`。
 
 ## [0.3.15] - 2026-10-07
 
