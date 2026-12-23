@@ -476,7 +476,8 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 	cpStore := checkpoint.NewSQLiteCheckPointStore(s.m.pg)
 	win := cfg.CompactionWindow()
 	s.cfgMu.Lock()
-	s.chatAgent = agent.NewChatAgent(prov, s.m.dir, sessions, win)
+	// 会话路径补 stream 重试(任务路径自带,见 stream_retry.go)。
+	s.chatAgent = agent.NewChatAgent(wrapStreamRetry(prov, cfg, "conv"), s.m.dir, sessions, win) // chat page runner
 	s.chatAgent.SetHooks(s.agentHooks)
 	s.chatAgent.SetCheckPointStore(cpStore)
 	s.chatAgent.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
@@ -620,7 +621,7 @@ func (s *Server) chatAgentForProfile(id int64) *agent.ChatAgent {
 	}
 	sessions := checkpoint.NewSessionStore(s.m.pg)
 	cpStore := checkpoint.NewSQLiteCheckPointStore(s.m.pg)
-	ca := agent.NewChatAgent(s.poolForBinding(id, prov, cfg), s.m.dir, sessions, cfg.CompactionWindow())
+	ca := agent.NewChatAgent(wrapStreamRetry(s.poolForBinding(id, prov, cfg), cfg, "conv"), s.m.dir, sessions, cfg.CompactionWindow())
 	ca.SetHooks(s.agentHooks)
 	ca.SetCheckPointStore(cpStore)
 	ca.SetProxy(s.m.ProxyAddr(), s.m.ProxyCACert())
