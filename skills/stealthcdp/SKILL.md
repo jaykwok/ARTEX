@@ -1,78 +1,115 @@
 ---
 name: stealthcdp
-description: Low-trace Chrome/Chromium/Edge automation over CDP (zero WebDriver, zero Runtime.enable) via StealthCDP's 6-tool browser MCP or zero-token CLI daemon. Use for dynamic SPA exploration, interactive auth/forms, Set-of-Marks visual screenshots, shadow DOM/iframe inspection, and capturing browser network/console state.
+description: Low-trace Chrome/Chromium/Edge automation over CDP (zero WebDriver, zero Runtime.enable) via StealthCDP's intent-split browser MCP or three-tier zero-token CLI daemon. Use for dynamic SPA exploration, interactive auth/forms, Set-of-Marks visual screenshots, shadow DOM/iframe inspection, multi-tab concurrency, and capturing browser network/console state.
 mcps: browser
 ---
 
 # Browser Automation with StealthCDP
 
-ARTEX ships **StealthCDP** (`0.2.5`) as its built-in low-trace browser automation layer (no WebDriver, no `Runtime.enable`, supports open/closed Shadow DOM and OOPIFs). You can drive it via the **6-tool `browser` MCP** (recommended when enabled) or via the **zero-token `stealthcdp` CLI** over `Bash`.
+ARTEX ships **StealthCDP** (`0.7.0`, requires Node.js `>=26.15.0`) as its built-in low-trace browser automation layer (no WebDriver, no `Runtime.enable`, pierces open/closed Shadow DOM and OOPIFs, supports native multi-tab concurrency). Drive it via the **intent-split `browser` MCP** (recommended when enabled) or via the **three-tier zero-token `stealthcdp` CLI** over `Bash`.
 
-## 1. 6-Tool `browser` MCP (when `browser` MCP is enabled)
+## 1. Intent-Split `browser` MCP (when `browser` MCP is enabled)
 
-Load tools via `tool_search` when needed:
+Load tools via `tool_search` when needed. ARTEX's seeded `browser` MCP runs the default `agent` toolset (**10 core tools**) plus the standard extension bundle (`--extensions downloads,evaluate,network,console,admin`, **16 tools total**; read-only `--read-only` / `toolset: "inspect"` exposes strictly the 6 observation tools). Legacy `0.2.x` names `browser_observe` and `browser_devtools` were removed.
 
-1. **`mcp__browser__browser_navigate`** — `action`: `open` | `goto` | `back` | `forward` | `reload` | `tabs` | `close_tab` | `close_browser`.
-   - Pass `snapshot: true` (with `snapshotMode: "interactive" | "diff" | "viewport" | "full"`) to navigate and capture page refs in a single turn.
-   - `tabs` surfaces connection-level `inputBlocked: true` if managed input was permanently blocked; if `true`, call `close_browser` and open a fresh session instead of refreshing refs.
-2. **`mcp__browser__browser_observe`** — `action`: `snapshot` | `find` | `wait` | `screenshot`.
-   - `snapshot`: returns compact accessibility + layout refs (`[e12]`, `[frame=f2]`); prefer `mode: "interactive"` on the initial page, then `mode: "diff"` on subsequent turns (matches the interactive baseline and preserves scroll summary, `activeDialog`, pagination metadata, and `reordered: true`). When an unscoped first page overflows `limit`, trailing `dialog`/`alertdialog` and `contentinfo` footer nodes are pinned without breaking `nextOffset`; pass `root: "<ref>"` when `activeDialog` points to a modal.
-   - `find` / `wait`: pass **flat selector fields only** (`css` including `>>>` shadow-piercing combinator, `xpath`, `text`, `role`, `name`, `exact` — nested `selector` objects are rejected in `0.2.0`). `wait` also supports `ref`, `state`, `textGone` (piercing closed Shadow DOM), `url`, `loadState`, and `ms`.
-   - `screenshot`: supports viewport, element `ref`, `fullPage: true`, and **Set-of-Marks** (`marks: "interactive" | "all"`, canonical response key `marks`; marked screenshots do not overwrite the `diff` snapshot baseline).
-   - **Direct vision**: screenshots returned by `browser_observe` are persisted to `cmd-output/mcp-images/` and fed **directly** to multimodal models (no separate vision tool needed).
-3. **`mcp__browser__browser_act`** — **requires `steps: [...]`** (1–20 sequential fail-fast actions; even a single action MUST be wrapped in a 1-element `steps` array — flat single-step fields and `dragSteps` were removed in `0.2.0`).
-   - Supported step `action` values: `click`, `click_at`, `hover`, `drag`, `fill`, `type`, `press_key`, `select`, `check`, `scroll`, `upload`, `dialog`, `wait` (use flat selector fields inside `wait` steps). A single-step `dialog` bypasses the operation queue to answer pending JS dialogs.
-   - All `steps` are statically pre-validated before step 0 runs (invalid step/wait parameters fail fast with `completedSteps: 0`, `failedStepIndex`, `failedStepAction`, `retryable: false`, and zero input events dispatched).
-   - Returns the unified envelope `{ completedSteps, totalSteps, stepResults, ... }` (plus `stoppedEarly: true`, `stopReason`, `pendingSteps` for dialog-blocked in-flight steps, `remainingSteps` for unstarted steps, aggregated `newTabs`/`downloads`, and `failedStepIndex` / `failedPhase: "wait"` / `retryable: false` on unsafe post-dispatch failures).
-   - Check receipts carefully:
-     - `click` emits `observedChange` (`navigation` | `dialog` | `tab` | `download` | `state` | `dom` | `resource` | `focus-only` | `none`, observing the document and the clicked element's containing `ShadowRoot`) — `"none"` or `"focus-only"` only mean input arrived or focus moved, and `"dom"` can reflect unrelated frame updates (verify page outcome before retrying submits).
-     - Unmoved `scroll` (`moved: false`) emits `noMoveReason` (`not-scrollable` | `at-boundary` | `obscured-or-wrong-target` | `blocked-or-intercepted`).
-     - `fill`/`type` with `submit: true` returning `retryable: false` (`textWritten: true`, `submitted: false | "unknown"`) means text was already entered — inspect page state before acting again. Note `type` with `replace: true` (CLI `--replace`) requires an explicit `ref`.
-   - Prefer batching form fill + submit inside `steps` with `snapshot: true, snapshotMode: "diff"` (and optional `snapshotRoot`) to save turns.
-4. **`mcp__browser__browser_evaluate`** — runs async JS function bodies in `world: "isolated"` by default (zero page global pollution). Pass `world: "main"` explicitly only when inspecting page `window` globals; combining `world: "main"` with `ref` binds `el` directly via `Runtime.callFunctionOn` without writing to `globalThis` (note: timeout in that path is host-side only — check page state before retrying side-effecting scripts).
-5. **`mcp__browser__browser_devtools`** — `action`: `network` | `console` | `input_policy` | `environment` | `downloads` | `storage_state`.
-   - Inspect live XHR/fetch traffic, JS console errors, downloads (CLI-launched non-read-only browsers default to `~/Downloads/stealthcdp` with sanitized original filenames; override with `--download-dir` or disable with `--no-download-dir`), or storage state (`subAction: "clear_site_data"` works even without `--state-dir`; `save`/`restore` require `--state-dir`).
-6. **`mcp__browser__browser_handoff`** — only available when handoff is enabled; delegates manual login/verification to a human operator without exposing credentials.
+### Observation Tools (6 core)
+
+1. **`mcp__browser__browser_tabs`** — lists tabs (`tabId`, `sessionId`, `tag`, `protected`, `owned`, `url`, `title`, `frames`, `dialog`), `activeTabId`, and `inputBlocked` without launching Chrome (`filter`, `tag`, `verbose`).
+   - If `inputBlocked: true`, close the browser (`browser_admin({ command: { action: "close_browser" } })`) and open a fresh session instead of refreshing refs.
+2. **`mcp__browser__browser_snapshot`** — returns compact accessibility + layout refs (`[e12]`, `[frame=f2]`, `[s1]` snapshot IDs).
+   - Defaults to `mode: "interactive"`; use `mode: "diff"` or `since: "sN"` on subsequent turns (inherits omitted filter options from the baseline and suppresses offscreen/in-viewport scroll churn unless `includeViewportChurn: true`).
+   - Scoping & filtering: `root` (ref or `"activeDialog"`), `rootCss` (unique CSS subtree without widening to full page or clobbering the diff baseline), `roles` / `excludeRoles`, `excludeDisabled`, `excludeReadonly`, `frameId` (`f1`/`f2`) or logical `frame: { name?, url? }`. Values >500 chars emit `valueTruncated` / `valueLength` while diff still detects tail edits.
+3. **`mcp__browser__browser_find`** — queries open/closed Shadow DOM and frames by flat selector fields (`css` including `>>>`, `xpath`, `role`, `name`, `exact`, `text`) with optional `visible`, `enabled`, `frameId` / `frame`, `allFrames`, `limit`.
+4. **`mcp__browser__browser_read`** — batch-reads live state (`value` with password masking + `valueTruncated`/`valueLength` over 1,000 chars, `checked`, `selected*`, `disabled`, `readonly`, `visible`, `href`, `text`) for 1–20 refs.
+5. **`mcp__browser__browser_wait`** — waits for a document-pinned `condition` (`target` / `ref` default `state: "visible"`, pass `state: "attached"` for hidden nodes; `url`, `textGone`, `loadState`, `frameId` / `frame`) or `ms`.
+6. **`mcp__browser__browser_screenshot`** — captures viewport, `fullPage: true`, element (`ref` or dynamic `target` + `frameId`/`frame`, capturing beyond viewport), or Set-of-Marks (`marks: "interactive" | "all"`, PNG-only, does not overwrite the `diff` baseline).
+   - **Defaults (`0.5.2+`)**: MCP defaults to `preset: "preview"` (`format: "jpeg"`, `quality: 80`, `maxWidth: 1280`; `marks` stays `png` at `1280` px). Pass `preset: "original"` for lossless full-resolution PNG. Use `saveAs` + `returnImage: false` to archive disk-only (up to 32 MB vs 4.5 MB inline cap).
+   - **Direct vision**: inline PNG/JPEG screenshots are persisted to `cmd-output/mcp-images/` and fed **directly** to multimodal models (avoid explicit `format: "webp"` when relying on direct vision).
+
+### Core Write Tools (4 core)
+
+7. **`mcp__browser__browser_navigate`** — `action`: `open` | `goto` | `back` | `forward` | `reload` | `tab_meta`.
+   - `open` supports `background: true`, `tag`, `protected`, and controlled auto-recovery (`browserRecovered: true`) if a StealthCDP-launched Chrome exited; `goto` supports `reloadIfSameDocument: true`; `tab_meta` sets `tag` / `protected`.
+   - Supports unified `snapshot: true | { mode?, root?, excludeDisabled?, excludeReadonly?, limit?, frameId?, frame? }` and declarative `expect` (legacy `snapshotMode`/`snapshotRoot`/`snapshotOptions` were removed in `0.4.0`).
+8. **`mcp__browser__browser_act`** — **requires `steps: [...]`** (1–20 sequential fail-fast actions, statically pre-validated before step 0).
+   - Step actions: `click`, `click_at`, `hover`, `drag`, `fill`, `type`, `press_key`, `select`, `check`, `scroll`, `upload`, `wait` (`dialog` moved to `browser_dialog`).
+   - `click` / `fill` / `select` / `check` accept either `ref` or dynamic `target: { role | css | text | xpath }` (+ `frameId` / `frame`). `fill` / `type` also accept `textFile` when `--upload-dir` is configured (`type` with `replace: true` or `textFile` requires `ref`).
+   - `wait` steps take `target: { ... }` (not flat selector fields) and support `state` (default `"visible"`), `newDocument: true`, or `ref`+`value` / `matchStepIndex` + `stableMs`.
+   - Supports declarative `expect` (`target`, `ref`, `url`, `textGone`, `modal`, `modalGone`, `newTab`, `download`, or `anyOf` with 2–5 branches — put `frameId`/`frame` at top level of `expect` or branch, not inside `modal`) and unified `snapshot: true | { mode?, root?, ... }`.
+   - **Receipts & retry safety**: once any mutating/navigation command reaches CDP transport, failures report `dispatch: "sent"` and `retryable: false` — inspect page state before retrying submits. Check `observedChange` (`"none"`/`"focus-only"`/`"dom"` do not prove business completion), `noMoveReason`, `stoppedEarly`, `pendingSteps`, `remainingSteps`, and `failedPhase`.
+9. **`mcp__browser__browser_dialog`** — accepts or dismisses native JS dialogs (`alert`/`confirm`/`prompt`) on the interrupt lane (unblocks dialog-stuck tabs immediately), with optional unified `snapshot`.
+10. **`mcp__browser__browser_close_tab`** — closes an **explicit** `tabId` (rejects `"active"`). Refuses `protected` tabs unless `force: true`; supports lock-checked `expectedTag`, `expectedSessionId`, and `onlyOwned` guards.
+
+### Extension Tools
+
+11. **`mcp__browser__browser_downloads`** — `list` / `wait` / `get` downloads (`filter`, `path`, `sizeBytes`, `sha256`, `failedPhase: "wait_start" | "in_progress"`). Launched writable browsers default to `~/Downloads/stealthcdp` (`--download-dir` / `--no-download-dir`).
+12. **`mcp__browser__browser_evaluate`** — runs async JS in `world: "isolated"` by default (`world: "main"` only when reading page `window` globals). Supports `frameId` / `frame`, `arg`, `saveAs` (up to 12 MiB inline / 100 MiB streamed `Blob`/`ArrayBuffer`, with `minBytes`/`expectedBytes`), and optional follow-up `snapshot`. Errors classify `failedPhase: "preflight" | "exec" | "save"`.
+13. **`mcp__browser__browser_capture`**, **`mcp__browser__browser_network`**, **`mcp__browser__browser_console`** (plus opt-in **`browser_response_body`** with `--allow-network-body`) — start/stop/clear `network` / `console` capture channels and read captured XHR/fetch traffic (`durationMs`, `resourceTypes`, `onlyErrors`) or console/page errors (`levels`, `limit`).
+14. **`mcp__browser__browser_admin`** — discriminated-union `command`: `close_browser`, `input_policy_*`, `environment_*`, and `storage_*` (`storage_clear_site_data` works without `--state-dir` using explicit `domains`/`origins` or `allKnown: true`; encrypted `save`/`restore` require `--state-dir` + `--state-key-env`).
+15. Optional host-gated extensions when configured: **`browser_run_script`** (`--script-dir` + `--extensions run_script`) and **`browser_handoff`** (human-in-the-loop verification).
+
+### Multi-Tab Concurrency & Frame Rules (`0.4.0–0.7.0`)
+
+- Distinct tabs run in parallel by default (`maxConcurrentTabs=4`, same-tab FIFO, connection-wide input lock). Pass explicit `tabId` (`t1`, `t2`) for concurrent tabs; omitted/`"active"` binds once at scheduling time and fails if that tab closes while queued.
+- `frameId` strictly matches real CDP IDs or short aliases (`f1`, `f2`); to target by iframe name or URL glob, use `frame: { name?, url? }` (never pass iframe name in `frameId`).
 
 ### Recommended MCP workflow
 
-1. Navigate with initial interactive snapshot: `browser_navigate(action="open", url="https://target.example", snapshot=true, snapshotMode="interactive")`.
-2. Interact via `steps: [...]` and capture incremental diffs:
-   `browser_act(steps=[{"action": "fill", "ref": "e3", "text": "user"}, {"action": "click", "ref": "e5"}], snapshot=true, snapshotMode="diff")`.
-3. Use `browser_observe(action="snapshot", mode="diff")` (or scope to `root: activeDialog.ref` for modals) for compact text inspection, or `browser_observe(action="screenshot", marks="interactive")` whenever visual layout, captcha/UI state, or canvas/image evidence matters.
-4. Always close the browser (`browser_navigate(action="close_browser")`) when finished.
+1. Open with initial interactive snapshot:
+   `browser_navigate(action="open", url="https://target.example", snapshot={"mode": "interactive"})`.
+2. Batch form fill + submit + expectation + diff snapshot in one turn:
+   `browser_act(steps=[{"action": "fill", "ref": "e3", "text": "user"}, {"action": "click", "ref": "e5"}], snapshot={"mode": "diff"})`.
+3. Inspect incremental changes via `browser_snapshot(mode="diff")` (or `root: "activeDialog"` / `rootCss: "#modal"`), batch-read values via `browser_read`, or capture visual state via `browser_screenshot(marks="interactive")` / `browser_screenshot()` (default compact JPEG preview).
+4. Close individual tabs with `browser_close_tab(tabId="t1")` or shut down the browser with `browser_admin(command={"action": "close_browser"})` when finished.
 
-## 2. Zero-Token `stealthcdp` CLI (via `Bash`)
+## 2. Three-Tier Zero-Token `stealthcdp` CLI (via `Bash`)
 
-When operating directly from the shell (without MCP schema overhead), use the local daemon + CLI subcommands (append `--json` for structured output; `--snap` and `--diff` work across navigation and interaction subcommands including `hover` and `dialog`):
+When driving the browser from shell without MCP schema overhead, use the persistent local daemon (`--json` for structured output; `--snap` / `--diff` / `--snapshot` across navigation, interaction, and script commands). Default daemon extensions automatically include `downloads,evaluate,network,console,admin`.
 
 ```bash
-# Start headless daemon (agent preset; add --proxy http://127.0.0.1:8788 when routing via ARTEX proxy)
+# Start headless daemon (add --proxy http://127.0.0.1:8788 when routing via ARTEX proxy)
 stealthcdp daemon start --headless --preset agent
 
-# Navigate & inspect initial interactive snapshot (paginated / diff), wait, and act
-stealthcdp open https://target.example --snap
-stealthcdp snap --limit 200 --offset 200
-stealthcdp wait --text "Sign in" --frame f2
+# Tier 1: High-frequency shortcuts (open with tag & SPA wait shorthand, scoped snap, dynamic locators)
+stealthcdp open https://target.example --tag recon --wait-text "Sign in" --snap
+stealthcdp snap --root-css "main" --roles button,textbox --limit 200 --offset 0
+stealthcdp find --role button --name "Submit" --frame-name checkout   # always use --name (positional name removed)
+stealthcdp read e3 e5
 stealthcdp fill e3 "admin" --submit --diff
 
-# Batch steps from stdin (JSON array or strict {"steps":[...]} object, up to 1 MiB)
-stealthcdp batch --stdin --diff <<'EOF'
-[{"action":"fill","ref":"e3","text":"user"},{"action":"click","ref":"e5"}]
+# Tier 2: Full browser_act JSON request (replaces removed `stealthcdp batch`)
+stealthcdp act --stdin --diff <<'EOF'
+{"steps":[{"action":"fill","ref":"e3","text":"user"},{"action":"click","ref":"e5"}],"expect":{"anyOf":[{"modal":true},{"newTab":true}]}}
 EOF
 
-# Capture visual screenshot (then inspect directly with the Read tool!)
-stealthcdp shot --marks interactive
-stealthcdp eval "return document.title"
+# Tier 3: Generic MCP tools & single-connection multi-tool chaining
+stealthcdp tools
+stealthcdp describe browser_act
+stealthcdp chain --stdin <<'EOF'
+[{"tool":"browser_navigate","args":{"action":"open","url":"https://target.example"}},{"tool":"browser_snapshot","args":{"mode":"interactive"}}]
+EOF
 
-# Inspect browser network & console errors
+# Screenshots: compact preview vs full-res local file vs server-side save-as (auto returnImage=false)
+stealthcdp shot preview.jpg --preview
+stealthcdp shot marks.png --marks interactive --include-frames
+stealthcdp shot --save-as archive.png
+
+# Script evaluation with safe flat/file arguments (PowerShell-safe: --arg-kv / --arg-text / --arg-file / --arg-stdin)
+stealthcdp eval "return { title: document.title, arg };" --arg-kv id=42 --snap
+
+# Network & console capture
 stealthcdp net read --errors
 stealthcdp console read --errors
 
-# Stop daemon and clean up browser processes
+# Explicit tab cleanup (bare `close` is rejected) & daemon shutdown
+stealthcdp close --tag recon --json
+stealthcdp close browser
 stealthcdp daemon stop
 ```
 
-Supported CLI subcommands: `daemon` (`start|stop|status`), `open`, `goto`, `back`, `forward`, `reload`, `tabs`, `close`, `snap` (`--limit`, `--offset`, `--frame`, `--root`, `--diff`), `find` (`--frame`, `--all-frames`, `--limit`), `wait` (`--ms`, `--frame`, `--css`, `--xpath`, `--role`, `--name`, `--exact`, `--ref`, `--text`, `--text-gone`, `--url`, `--load-state`, `--state`), `shot`, `click`, `fill`, `type`, `press`, `select`, `check`, `hover`, `drag`, `scroll`, `dialog` (strictly `accept` or `dismiss`), `batch` (`'<jsonSteps>'` or `--stdin`), `eval`, `net`, `console`.
+Key CLI rules:
+- Use `stealthcdp act` (full `browser_act` JSON) or `stealthcdp chain` (1–20 MCP tool calls) — `stealthcdp batch` was removed.
+- `stealthcdp close` requires an explicit target: `close <tabId>`, `close --tag <tag> [--force]`, `close browser`, or `close --all`.
+- Passing explicit server flags to `stealthcdp daemon start` while a daemon is already running rejects instead of reusing; stop first or isolate instances via `STEALTHCDP_DAEMON_MODE=existing` + `STEALTHCDP_CLI_STATE=<path>`.
 
-> **Tip**: Any PNG/JPEG screenshot saved on disk (via CLI or scripts) can be inspected directly by calling `Read(file_path="...")`.
+> **Tip**: Any PNG/JPEG screenshot saved on disk (via CLI or MCP `cmd-output/mcp-images/`) can be inspected directly by calling `Read(file_path="...")`.

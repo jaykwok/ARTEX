@@ -2,6 +2,23 @@
 
 本项目的重要变更记录在此文件中，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [1.1.2] - 2026-12-24
+
+### LLM 重试与可靠性
+
+- 统一并下沉同端点提交前流重试（`StreamAttempts` / `StreamInterval`）：将该重试层由原先仅挂载在 `server/task_llm.go` 收口至 [internal/einoruntime/model/](internal/einoruntime/model/)（与 `ConnectAttempts`、`EmptyResponseRetries` 三层「跟端点走」的重试统一闭环），通过 [agent/provider.go](agent/provider.go) 透传配置并移除 [server/task_llm.go](server/task_llm.go) 中重复的同 provider 缓冲与重试循环。
+- 对话聊天（`conv-*` / `ChatAgent`）、任务、独立绑定模型的子 Agent、AI 裁判、旁路提问与视觉兜底等全部路径自动获得提交前断流/瞬时 SSE 错误重放保护；严格区分已耗尽 `ConnectAttempts` 的建连错误与建流后流中断（消除重试乘法放大），并理顺与 `llmpool` 轮询/熔断的嵌套顺序（单节点先消化瞬时抖动、耗尽后再由 `llmpool` 切换且不重复刷链，同时重试尝试由 `llmrec` 归并记录）。
+
+### 运行时、StealthCDP 与安全依赖升级
+
+- 全仓 Node.js 运行时与构建基线升级至 **`26.15.0`**（Docker、CI/Release、`README.md`、`web`、`skills/api-recon` 及 `@types/node` `26.6.12`）。
+- 升级并完成 **StealthCDP `0.7.0`**（相对 `0.2.5`）断兼容适配：[Dockerfile](Dockerfile) 预装升级至 `stealthcdp@0.7.0`；[db/db.go](db/db.go) 将内置 `browser` MCP 种子参数升级为显式开启意图拆分后的标准安全测试扩展集（`--extensions downloads,evaluate,network,console,admin`，完整暴露 16 个工具），并新增一次性幂等老库迁移 `migrateBrowserMCPStealthCDPv070`（自动补齐未自定义旧种子的 `--extensions`、保留已有 `--proxy` 并清理已移除的 `browser_observe`/`browser_devtools` 过时缓存，绝不覆盖用户自定义配置）；[skills/stealthcdp/SKILL.md](skills/stealthcdp/SKILL.md) 全量重写对齐 `0.7.0` 意图拆分 MCP 工具集（`browser_tabs`/`browser_snapshot`/`browser_find`/`browser_read`/`browser_wait`/`browser_screenshot`/`browser_navigate`/`browser_act`/`browser_dialog`/`browser_close_tab` 及扩展工具、严格 `frameId` 与逻辑 `frame`、统一 `snapshot` 选项、`browser_screenshot` 默认 `preview` JPEG 预设、原生多标签并发、`tag`/`protected`/`rootCss`/`roles`）与三层零 Token CLI（`stealthcdp act`/`chain` 替代已移除的 `batch`、`find --name`、显式 `close`、`--arg-kv`/`--arg-text` 与 `STEALTHCDP_DAEMON_MODE=existing`），同步更新 `mcphttp` 协议/JPEG 截图直连测试及前端 Mock 数据。
+- 升级前端依赖 `es-toolkit` 至 `1.54.0`，修复高危安全漏洞 [GHSA-mc5p-3gj7-h877](https://github.com/advisories/GHSA-mc5p-3gj7-h877)；重构 [README.md](README.md) 并清理失效文档引用。
+
+关联 PR：[#2](https://github.com/jaykwok/ARTEX/pull/2)（@qcnhy）。
+
+[完整变更](https://github.com/jaykwok/ARTEX/compare/v1.1.1...v1.1.2)
+
 ## [1.1.1] - 2026-12-15
 
 ### 运行时与依赖升级

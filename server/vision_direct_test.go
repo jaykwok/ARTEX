@@ -192,8 +192,11 @@ func TestSyncBrowserMCPProxyStealthCDPAndLegacy(t *testing.T) {
 	if !strings.Contains(joined, "--proxy http://127.0.0.1:8788") {
 		t.Fatalf("expected --proxy flag for stealthcdp, got %v", browserArgs)
 	}
+	if !strings.Contains(joined, "--extensions downloads,evaluate,network,console,admin") {
+		t.Fatalf("expected --extensions preserved alongside --proxy, got %v", browserArgs)
+	}
 
-	// Clearing proxy removes --proxy cleanly.
+	// Clearing proxy removes --proxy cleanly while preserving StealthCDP --extensions.
 	if err := m.SetGlobalProxy(""); err != nil {
 		t.Fatal(err)
 	}
@@ -201,8 +204,12 @@ func TestSyncBrowserMCPProxyStealthCDPAndLegacy(t *testing.T) {
 	list, _ = m.pg.ListMCP()
 	for _, s := range list {
 		if s.Name == browserMCPName {
-			if strings.Contains(strings.Join(decodeStrSlice(s.Args), " "), "--proxy") {
+			after := strings.Join(decodeStrSlice(s.Args), " ")
+			if strings.Contains(after, "--proxy") {
 				t.Fatalf("expected --proxy stripped, got %s", string(s.Args))
+			}
+			if !strings.Contains(after, "--extensions downloads,evaluate,network,console,admin") {
+				t.Fatalf("expected --extensions preserved after stripping proxy, got %s", string(s.Args))
 			}
 		}
 	}

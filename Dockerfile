@@ -17,7 +17,7 @@
 #    BuildKit 只构建目标 stage 依赖的部分，① 不会触发这里的 web/go 编译 stage。
 
 # ── 源码编译：前端静态导出 ─────────────────────────
-FROM node:22-bookworm-slim AS web
+FROM node:26.15.0-bookworm-slim AS web
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci
@@ -41,11 +41,11 @@ RUN CGO_ENABLED=0 go build -tags embedui -trimpath \
 # ── 运行时基础层（两种方式共用）─────────────────────
 FROM python:3.12-slim-bookworm AS runtime
 # 常用工具：ripgrep / curl / vim + recon 常备件 + 系统 Chromium（供 StealthCDP 驱动）。
-# Node 从 NodeSource 装 24.x：stealthcdp 要求 Node.js >=24.22.0。
+# Node 从 NodeSource 装 26.x：stealthcdp 要求 Node.js >=26.15.0。
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates ripgrep curl wget vim git jq unzip chromium \
       dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap \
-    && curl -fsSL https://deb.nodesource.com/setup_24.x | bash - \
+    && curl -fsSL https://deb.nodesource.com/setup_26.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*
 # 容器内 Chromium 轻量包装：仅在容器 root 下追加 --no-sandbox，仅在开启 ARTEX MITM
@@ -60,9 +60,9 @@ RUN printf '%s\n' \
       > /usr/local/bin/artex-chromium \
     && chmod +x /usr/local/bin/artex-chromium
 ENV CHROME_PATH=/usr/local/bin/artex-chromium
-# 预装 StealthCDP（全局提供 stealthcdp / stealthcdp-mcp 6 工具 MCP 服务与零 Token CLI），
+# 预装 StealthCDP（全局提供 stealthcdp / stealthcdp-mcp 意图拆分 MCP 服务与三层零 Token CLI），
 # 运行时直接命中全局二进制，不再联网下载。
-RUN npm install -g stealthcdp@0.2.5 \
+RUN npm install -g stealthcdp@0.7.0 \
     && stealthcdp --help >/dev/null
 WORKDIR /app
 # 守护启动脚本：进程退出后按退出码决定是否重新拉起，页面一键更新靠它完成换装。

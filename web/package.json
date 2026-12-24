@@ -1,7 +1,10 @@
 {
   "name": "artex-web",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "private": true,
+  "engines": {
+    "node": ">=26.15.0"
+  },
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 5173",
     "build": "vite build",
@@ -14,7 +17,7 @@
     "prepare": "husky",
     "generate:presets": "ts-node -P tsconfig.scripts.json src/scripts/generate-theme-presets.ts",
     "typecheck": "tsc --noEmit --incremental false",
-    "test": "node --experimental-strip-types --test tests/*.test.ts src/lib/*.test.mjs",
+    "test": "node --test tests/*.test.ts src/lib/*.test.mjs",
     "lint:strict": "biome lint",
     "lint:baseline": "node scripts/lint.mjs --update-baseline"
   },
@@ -48,7 +51,7 @@
   "devDependencies": {
     "@biomejs/biome": "^2.5.1",
     "@tailwindcss/vite": "^4.2.1",
-    "@types/node": "^22.20.0",
+    "@types/node": "^26.6.12",
     "@types/react": "^19.2.17",
     "@types/react-dom": "^19.2.3",
     "@vitejs/plugin-react": "^4.5.2",

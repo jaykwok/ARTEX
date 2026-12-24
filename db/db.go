@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	_ "embed"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"os"
@@ -265,14 +266,19 @@ ON CONFLICT (agent_id, var_name) DO UPDATE
 	// Seed the built-in browser (StealthCDP) MCP once — DISABLED by default (用户
 	// 需要时自行启用), no proxy by default. The traffic-capture toggle injects/strips
 	// the recording proxy + CA at runtime (server.Manager.syncBrowserMCPProxy).
-	// Insert only if absent so we never clobber user edits (args/env/enabled/
-	// visibility) on restart.
+	// StealthCDP 0.3.1+ splits tools into core + opt-in extensions; enable the
+	// standard security-testing bundle (downloads,evaluate,network,console,admin)
+	// matching StealthCDP's own daemon defaults. Insert only if absent so we never
+	// clobber user edits (args/env/enabled/visibility) on restart.
 	if _, err := d.Exec(`
 INSERT INTO mcp_servers(name, transport, command, args, env, enabled)
 VALUES ('browser', 'stdio', 'npx', $1, '{}', false)
 ON CONFLICT (name) DO NOTHING`,
-		`["-y","stealthcdp","--headless","--preset","agent"]`); err != nil {
+		`["-y","stealthcdp","--headless","--preset","agent","--extensions","`+defaultBrowserMCPExtensions+`"]`); err != nil {
 		return fmt.Errorf("seed browser mcp: %w", err)
+	}
+	if err := d.migrateBrowserMCPStealthCDPv070(); err != nil {
+		return fmt.Errorf("migrate browser mcp for stealthcdp 0.7.0: %w", err)
 	}
 	// NOTE: the placeholder ScopeSentry data-source MCP (empty URL + empty X-API-Key,
 	// disabled) is seeded in schema.sql so a new SQLite store receives it too.
@@ -286,6 +292,76 @@ ON CONFLICT (name) DO NOTHING`,
 		return fmt.Errorf("seed intercept rules v2: %w", err)
 	}
 	return nil
+}
+
+// defaultBrowserMCPExtensions enables the opt-in StealthCDP 0.7.0 extensions
+// needed for browser security testing (downloads, evaluate, network, console,
+// and admin for close_browser / storage_clear_site_data), matching StealthCDP's
+// own daemon default extension bundle.
+const defaultBrowserMCPExtensions = "downloads,evaluate,network,console,admin"
+
+// migrateBrowserMCPStealthCDPv070 upgrades pre-0.7.0 seeded StealthCDP browser
+// MCP rows ONCE without clobbering user customizations:
+//   - adds --extensions downloads,evaluate,network,console,admin when the seeded
+//     StealthCDP args have not explicitly set --extensions / --toolset / --read-only;
+//   - clears stale mcp_tools_cache rows referencing removed 0.2.x tools
+//     (browser_observe / browser_devtools) so startup discovery refreshes them.
+func (d *DB) migrateBrowserMCPStealthCDPv070() error {
+	if v, _, _ := d.GetSetting("browser_mcp_stealthcdp_v070_v1"); v == "done" {
+		return nil
+	}
+	var (
+		id        int64
+		transport string
+		rawArgs   string
+	)
+	err := d.QueryRow(`SELECT id, transport, args FROM mcp_servers WHERE name = 'browser'`).Scan(&id, &transport, &rawArgs)
+	if err == nil && transport == "stdio" {
+		var args []string
+		if json.Unmarshal([]byte(rawArgs), &args) == nil && isStealthCDPArgs(args) {
+			if !hasStealthCDPToolsetOrExtFlag(args) {
+				args = append(args, "--extensions", defaultBrowserMCPExtensions)
+				if encoded, mErr := json.Marshal(args); mErr == nil {
+					if _, uErr := d.Exec(`UPDATE mcp_servers SET updated_at=now(), args=$1 WHERE id=$2`, string(encoded), id); uErr != nil {
+						return uErr
+					}
+				}
+			}
+			var staleCount int
+			if qErr := d.QueryRow(
+				`SELECT COUNT(1) FROM mcp_tools_cache WHERE server_id=$1 AND tool_name IN ('browser_observe','browser_devtools')`,
+				id,
+			).Scan(&staleCount); qErr == nil && staleCount > 0 {
+				if _, dErr := d.Exec(`DELETE FROM mcp_tools_cache WHERE server_id=$1`, id); dErr != nil {
+					return dErr
+				}
+			}
+		}
+	} else if err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	return d.SetSetting("browser_mcp_stealthcdp_v070_v1", "done")
+}
+
+func isStealthCDPArgs(args []string) bool {
+	for _, a := range args {
+		if strings.Contains(strings.ToLower(a), "stealthcdp") {
+			return true
+		}
+	}
+	return false
+}
+
+func hasStealthCDPToolsetOrExtFlag(args []string) bool {
+	for _, a := range args {
+		switch {
+		case a == "--extensions", strings.HasPrefix(a, "--extensions="),
+			a == "--toolset", strings.HasPrefix(a, "--toolset="),
+			a == "--read-only":
+			return true
+		}
+	}
+	return false
 }
 
 // builtinSkillVisibility maps a shipped skill's directory name → the built-in

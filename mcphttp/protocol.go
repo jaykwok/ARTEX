@@ -15,7 +15,7 @@ const (
 	legacySSEProtocolVersion     = "2024-11-05"
 
 	mcpClientName    = "artex"
-	mcpClientVersion = "1.1.1"
+	mcpClientVersion = "1.1.2"
 )
 
 func modernMeta() map[string]any {

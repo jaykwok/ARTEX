@@ -53,15 +53,15 @@ func TestHTTPClientModern2026Protocol(t *testing.T) {
 				"supportedVersions": []string{protocolVersionModern},
 				"capabilities":      map[string]any{"tools": map[string]any{}},
 				"_meta": map[string]any{
-					"io.modelcontextprotocol/serverInfo": map[string]any{"name": "stealthcdp", "version": "0.2.5"},
+					"io.modelcontextprotocol/serverInfo": map[string]any{"name": "stealthcdp", "version": "0.7.0"},
 				},
 			}
 		case "tools/list":
 			seenList = true
 			result = map[string]any{
 				"tools": []map[string]any{{
-					"name":        "browser_observe",
-					"description": "observe page",
+					"name":        "browser_snapshot",
+					"description": "snapshot page",
 					"inputSchema": map[string]any{"type": "object"},
 				}},
 			}
@@ -216,7 +216,7 @@ func TestHelperMCPStdioModern2026Server(t *testing.T) {
 			result = map[string]any{
 				"supportedVersions": []string{protocolVersionModern},
 				"_meta": map[string]any{
-					"io.modelcontextprotocol/serverInfo": map[string]any{"name": "stealthcdp", "version": "0.2.5"},
+					"io.modelcontextprotocol/serverInfo": map[string]any{"name": "stealthcdp", "version": "0.7.0"},
 				},
 			}
 		case "tools/list":

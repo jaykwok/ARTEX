@@ -103,7 +103,7 @@ cp .env.example .env          # 可选：填写 LLM API Key
 docker compose up -d --build  # 构建并启动容器 → http://localhost:8787
 ```
 
-容器镜像预装 Node.js 24、系统 Chromium（含 root 沙箱与 MITM 代理证书包装）、**StealthCDP** 以及常用网络/侦察工具（`ripgrep` / `curl` / `nmap` / `whois` 等）；`./data` 与 `./skills` 通过绑定挂载持久化。
+容器镜像预装 Node.js 26、系统 Chromium（含 root 沙箱与 MITM 代理证书包装）、**StealthCDP** 以及常用网络/侦察工具（`ripgrep` / `curl` / `nmap` / `whois` 等）；`./data` 与 `./skills` 通过绑定挂载持久化。
 
 ### 方式三：下载预编译单二进制（Releases）
 
@@ -120,7 +120,7 @@ docker compose up -d --build  # 构建并启动容器 → http://localhost:8787
 <details>
 <summary>方式四 / 五：从源码编译单二进制 & 构建跨平台 Release 压缩包</summary>
 
-**从源码编译单二进制**（需 Go ≥ 1.27.5、Node.js ≥ 22）：
+**从源码编译单二进制**（需 Go ≥ 1.27.5、Node.js ≥ 26.15.0）：
 
 ```bash
 cd web && npm ci && npm run build:static && cd ..
