@@ -94,7 +94,8 @@ type RetryConfig struct {
 	EmptyAttempts int
 	EmptyInterval time.Duration
 	// StreamAttempts/StreamInterval:同 provider 安全窗口重试——在尚未向调用方交付
-	// 任何输出时重放流中断/过载,由 server/task_llm.go 消费。默认 2 次、0.5s 起指数(封顶 4s)。
+	// 任何输出时重放流中断/瞬时流错误,映射为 einomodel.Config.StreamRetries /
+	// StreamRetryInterval,对任务/会话/子 Agent/裁判/旁路等所有路径统一生效。默认 2 次、0.5s 起指数(封顶 4s)。
 	StreamAttempts int
 	StreamInterval time.Duration
 }
@@ -285,6 +286,8 @@ func (c Config) NewChatModel() (model.ToolCallingChatModel, error) {
 		RetryInterval:         c.Retry.ConnectInterval,
 		EmptyResponseRetries:  c.Retry.EmptyAttempts,
 		EmptyResponseInterval: c.Retry.EmptyInterval,
+		StreamRetries:         c.Retry.StreamAttempts,
+		StreamRetryInterval:   c.Retry.StreamInterval,
 	}
 	if c.RatePerSecond > 0 || c.RatePerMinute > 0 {
 		mc.RateLimit = &einomodel.RateLimit{PerSecond: c.RatePerSecond, PerMinute: c.RatePerMinute}

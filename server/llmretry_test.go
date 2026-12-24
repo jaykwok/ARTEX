@@ -6,25 +6,30 @@ import (
 
 	"github.com/jaykwok/artex/agent"
 	"github.com/jaykwok/artex/db"
+	einomodel "github.com/jaykwok/artex/internal/einoruntime/model"
 )
 
-// 没有任何配置时，解析结果必须是全零 —— 也就是 SDK 与 task_llm 各自的内置默认，
+// 没有任何配置时，解析结果必须是全零 —— 也就是 einomodel 各自的内置默认，
 // 与「重试可配」这个特性上线之前逐字节一致。
 func TestResolveRetryUnconfigured(t *testing.T) {
 	got := resolveRetry(db.RetryOverride{}, db.LLMRetryPolicy{})
 	if got != (agent.RetryConfig{}) {
 		t.Fatalf("resolveRetry=%+v, want zero", got)
 	}
-	retries, backoff := sameProviderRetryPolicy(got)
-	if retries != sameProviderStreamRetries {
-		t.Fatalf("retries=%d, want %d", retries, sameProviderStreamRetries)
+	cfg := agent.ConfigFrom("openai", "gpt-4o", "https://example.invalid/v1", "sk-test", "")
+	cfg.Retry = got
+	cm, err := cfg.NewChatModel()
+	if err != nil {
+		t.Fatalf("NewChatModel: %v", err)
 	}
-	if d := backoff(1); d != time.Second {
-		t.Fatalf("backoff(1)=%v, want 1s (the default ladder)", d)
+	mc := cm.(*einomodel.ChatModel).Config()
+	if mc.MaxRetries != 0 || mc.EmptyResponseRetries != 0 || mc.StreamRetries != 0 || mc.StreamRetryInterval != 0 {
+		t.Fatalf("unexpected non-zero einomodel retry defaults: %+v", mc)
 	}
 }
 
-// The global policy applies to a profile that overrides nothing.
+// The global policy applies to a profile that overrides nothing and wires all
+// three endpoint-level retry layers into einomodel.Config.
 func TestResolveRetryFromGlobal(t *testing.T) {
 	pol := db.LLMRetryPolicy{
 		Connect: db.RetryRule{Attempts: 5, IntervalMS: 2000},
@@ -40,14 +45,17 @@ func TestResolveRetryFromGlobal(t *testing.T) {
 	if got != want {
 		t.Fatalf("resolveRetry=%+v, want %+v", got, want)
 	}
-	retries, backoff := sameProviderRetryPolicy(got)
-	if retries != 4 {
-		t.Fatalf("retries=%d, want 4", retries)
+	cfg := agent.ConfigFrom("openai-responses", "gpt-5", "https://example.invalid/v1", "sk-test", "")
+	cfg.Retry = got
+	cm, err := cfg.NewChatModel()
+	if err != nil {
+		t.Fatalf("NewChatModel: %v", err)
 	}
-	for _, attempt := range []int{0, 3} {
-		if d := backoff(attempt); d != 1500*time.Millisecond {
-			t.Fatalf("backoff(%d)=%v, want a fixed 1.5s", attempt, d)
-		}
+	mc := cm.(*einomodel.ChatModel).Config()
+	if mc.MaxRetries != 5 || mc.RetryInterval != 2*time.Second ||
+		mc.EmptyResponseRetries != -1 ||
+		mc.StreamRetries != 4 || mc.StreamRetryInterval != 1500*time.Millisecond {
+		t.Fatalf("einomodel config did not receive resolved retry policy: %+v", mc)
 	}
 }
 
@@ -71,12 +79,16 @@ func TestResolveRetryProfileOverridesPerField(t *testing.T) {
 	}
 }
 
-// -1 turns the same-provider layer off entirely (0 retries), rather than being
-// mistaken for "unset".
+// -1 turns the same-provider layer off entirely rather than being mistaken for "unset".
 func TestSameProviderRetryDisabled(t *testing.T) {
-	retries, _ := sameProviderRetryPolicy(agent.RetryConfig{StreamAttempts: -1})
-	if retries != 0 {
-		t.Fatalf("retries=%d, want 0 (disabled)", retries)
+	cfg := agent.ConfigFrom("openai", "gpt-4o", "https://example.invalid/v1", "sk-test", "")
+	cfg.Retry = agent.RetryConfig{StreamAttempts: -1}
+	cm, err := cfg.NewChatModel()
+	if err != nil {
+		t.Fatalf("NewChatModel: %v", err)
+	}
+	if got := cm.(*einomodel.ChatModel).Config().StreamRetries; got != -1 {
+		t.Fatalf("StreamRetries=%d, want -1 (disabled)", got)
 	}
 }
 

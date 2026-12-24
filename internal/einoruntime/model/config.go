@@ -63,6 +63,13 @@ type Config struct {
 	// EmptyResponseInterval, when >0, replaces exponential backoff before empty retries.
 	EmptyResponseInterval time.Duration
 
+	// StreamRetries bounds pre-commit retries on the same provider when a stream
+	// or post-200 response read fails transiently before any substantive output
+	// has been delivered (0 = default 2, <0 = off).
+	StreamRetries int
+	// StreamRetryInterval, when >0, replaces exponential backoff before stream retries.
+	StreamRetryInterval time.Duration
+
 	// RateLimit bounds shared request throughput across all goroutines using the model.
 	RateLimit *RateLimit
 
@@ -103,6 +110,30 @@ func (c Config) effectiveEmptyRetries() int {
 		return 0
 	}
 	return c.EmptyResponseRetries
+}
+
+func (c Config) effectiveStreamRetries() int {
+	if c.StreamRetries == 0 {
+		return 2
+	}
+	if c.StreamRetries < 0 {
+		return 0
+	}
+	return c.StreamRetries
+}
+
+// MsgCommitsOutput reports whether a streamed assistant chunk carries
+// substantive output (text, reasoning, tool call, or terminal finish reason).
+// Once any chunk satisfies this predicate, the response has committed to the
+// caller and must not be replayed on error.
+func MsgCommitsOutput(m *schema.Message) bool {
+	if m == nil {
+		return false
+	}
+	if m.Content != "" || m.ReasoningContent != "" || len(m.ToolCalls) > 0 {
+		return true
+	}
+	return m.ResponseMeta != nil && m.ResponseMeta.FinishReason != ""
 }
 
 // CallOptions holds implementation-specific Eino model.Option overrides.

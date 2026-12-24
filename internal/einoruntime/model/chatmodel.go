@@ -165,20 +165,18 @@ func (m *ChatModel) resolveOptions(opts []einomodel.Option) resolvedCall {
 func (m *ChatModel) Generate(ctx context.Context, input []*schema.Message, opts ...einomodel.Option) (*schema.Message, error) {
 	rc := m.resolveOptions(opts)
 	input, sentImages := sanitizeMessagesForVision(input, m.cfg.DisableVision)
-	var (
-		msg *schema.Message
-		err error
-	)
-	switch m.cfg.Format {
-	case FormatAnthropic:
-		msg, err = m.generateAnthropic(ctx, input, rc)
-	case FormatOpenAI:
-		msg, err = m.generateOpenAIChat(ctx, input, rc)
-	case FormatOpenAIResponses:
-		msg, err = m.generateOpenAIResponses(ctx, input, rc)
-	default:
-		return nil, fmt.Errorf("einomodel: unsupported format %q", m.cfg.Format)
-	}
+	msg, err := m.generateWithRetry(ctx, func() (*schema.Message, error) {
+		switch m.cfg.Format {
+		case FormatAnthropic:
+			return m.generateAnthropic(ctx, input, rc)
+		case FormatOpenAI:
+			return m.generateOpenAIChat(ctx, input, rc)
+		case FormatOpenAIResponses:
+			return m.generateOpenAIResponses(ctx, input, rc)
+		default:
+			return nil, wrapConnectError(fmt.Errorf("einomodel: unsupported format %q", m.cfg.Format))
+		}
+	})
 	return msg, annotateVisionError(err, sentImages)
 }
 
@@ -198,20 +196,18 @@ func (m *ChatModel) Stream(ctx context.Context, input []*schema.Message, opts ..
 		return sr, nil
 	}
 	input, sentImages := sanitizeMessagesForVision(input, m.cfg.DisableVision)
-	var (
-		sr  *schema.StreamReader[*schema.Message]
-		err error
-	)
-	switch m.cfg.Format {
-	case FormatAnthropic:
-		sr, err = m.streamAnthropic(ctx, input, rc)
-	case FormatOpenAI:
-		sr, err = m.streamOpenAIChat(ctx, input, rc)
-	case FormatOpenAIResponses:
-		sr, err = m.streamOpenAIResponses(ctx, input, rc)
-	default:
-		return nil, fmt.Errorf("einomodel: unsupported format %q", m.cfg.Format)
-	}
+	sr, err := m.streamWithRetry(ctx, func() (*schema.StreamReader[*schema.Message], error) {
+		switch m.cfg.Format {
+		case FormatAnthropic:
+			return m.streamAnthropic(ctx, input, rc)
+		case FormatOpenAI:
+			return m.streamOpenAIChat(ctx, input, rc)
+		case FormatOpenAIResponses:
+			return m.streamOpenAIResponses(ctx, input, rc)
+		default:
+			return nil, wrapConnectError(fmt.Errorf("einomodel: unsupported format %q", m.cfg.Format))
+		}
+	})
 	return sr, annotateVisionError(err, sentImages)
 }
 

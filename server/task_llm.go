@@ -91,8 +91,6 @@ type taskLLMSelection struct {
 	profileID int64
 	revision  int64
 	provider  model.ToolCallingChatModel
-	// retry 是这次选中的配置解析出来的重试参数(profile 覆盖 → 全局策略 → 内置默认)。
-	retry agent.RetryConfig
 }
 
 type taskLLMStreamHooks struct {
@@ -118,8 +116,8 @@ func (r *taskLLMRuntime) current() (taskLLMSelection, error) {
 	r.s.syncTaskLLMState(pt)
 	t, _ := r.s.m.Task(r.taskID)
 	sel := taskLLMSelection{task: t, revision: pt.LLMChainRevision}
-	if prov, cfg, ok := r.s.agentBindingProvider(r.agentKey); ok {
-		sel.provider, sel.retry = prov, cfg.Retry
+	if prov, _, ok := r.s.agentBindingProvider(r.agentKey); ok {
+		sel.provider = prov
 		return sel, nil
 	}
 	if len(pt.LLMProfileIDs) > 0 {
@@ -127,18 +125,18 @@ func (r *taskLLMRuntime) current() (taskLLMSelection, error) {
 			return sel, &taskLLMError{taskID: r.taskID, chainExhausted: true, cause: errors.New("all selected profiles are quota exhausted")}
 		}
 		sel.profileID = *pt.ActiveLLMProfileID
-		prov, cfg, ok := r.s.providerForProfile(sel.profileID)
+		prov, _, ok := r.s.providerForProfile(sel.profileID)
 		if !ok {
 			return sel, fmt.Errorf("LLM profile #%d is missing or invalid", sel.profileID)
 		}
-		sel.provider, sel.retry = prov, cfg.Retry
+		sel.provider = prov
 		return sel, nil
 	}
-	prov, cfg, ok := r.s.globalProvider()
+	prov, _, ok := r.s.globalProvider()
 	if !ok {
 		return sel, fmt.Errorf("task %s has no available fallback LLM provider", r.taskID)
 	}
-	sel.provider, sel.retry = prov, cfg.Retry
+	sel.provider = prov
 	return sel, nil
 }
 
@@ -241,25 +239,7 @@ func completeTaskLLM(ctx context.Context, taskID string, input []*schema.Message
 		if err != nil {
 			return nil, err
 		}
-		var (
-			msg     *schema.Message
-			callErr error
-		)
-		retries, backoffOf := sameProviderRetryPolicy(selection.retry)
-		for attempt := 0; ; attempt++ {
-			msg, callErr = cm.Generate(ctx, input, opts...)
-			if callErr != nil && ctx.Err() == nil &&
-				attempt < retries && isRetryableStreamError(callErr) {
-				backoff := backoffOf(attempt)
-				log.Printf("[task-llm] task %s 非流式调用失败,%v 后同 provider 重试 (%d/%d): %v",
-					taskID, backoff, attempt+1, retries, callErr)
-				if sleepCtx(ctx, backoff) {
-					break
-				}
-				continue
-			}
-			break
-		}
+		msg, callErr := cm.Generate(ctx, input, opts...)
 		if callErr == nil {
 			return msg, nil
 		}
@@ -289,90 +269,73 @@ func streamTaskLLM(ctx context.Context, taskID string, input []*schema.Message, 
 		if err != nil {
 			return nil, err
 		}
-		retries, backoffOf := sameProviderRetryPolicy(selection.retry)
 		var (
 			streamErr error
 			pending   []*schema.Message
 		)
-		for attempt := 0; ; attempt++ {
-			streamErr = nil
-			pending = nil
-			sr, openErr := cm.Stream(ctx, input, opts...)
-			if openErr != nil {
-				streamErr = openErr
-			} else {
-				var committed bool
-				for {
-					chunk, rErr := sr.Recv()
-					if errors.Is(rErr, io.EOF) {
-						sr.Close()
-						return schema.StreamReaderFromArray(pending), nil
-					}
-					if rErr != nil {
-						sr.Close()
-						streamErr = rErr
-						break
-					}
-					pending = append(pending, chunk)
-					if msgCommitsOutput(chunk) {
-						committed = true
-						break
-					}
+		sr, openErr := cm.Stream(ctx, input, opts...)
+		if openErr != nil {
+			streamErr = openErr
+		} else {
+			var committed bool
+			for {
+				chunk, rErr := sr.Recv()
+				if errors.Is(rErr, io.EOF) {
+					sr.Close()
+					return schema.StreamReaderFromArray(pending), nil
 				}
-				if committed {
-					// First substantive output observed: stream buffered + remaining chunks lazily.
-					outReader, outWriter := schema.Pipe[*schema.Message](0)
-					buffered := pending
-					go func(sel taskLLMSelection, src *schema.StreamReader[*schema.Message], initChunks []*schema.Message) {
-						defer src.Close()
-						defer outWriter.Close()
-						for _, b := range initChunks {
-							if outWriter.Send(b, nil) {
-								return
-							}
-						}
-						for {
-							next, rErr := src.Recv()
-							if errors.Is(rErr, io.EOF) {
-								return
-							}
-							if rErr != nil {
-								if sel.profileID != 0 && isQuotaExhaustedError(rErr) {
-									transition, markErr := hooks.exhaust(sel, rErr)
-									if markErr != nil {
-										cause := fmt.Errorf("mark profile quota exhausted after %v: %w", rErr, markErr)
-										outWriter.Send(nil, &taskLLMError{taskID: taskID, cause: cause})
-										return
-									}
-									if transition.Advanced && !transition.Stale && hooks.transition != nil {
-										hooks.transition(sel, transition, rErr)
-									}
-									outWriter.Send(nil, &taskLLMError{taskID: taskID, chainExhausted: transition.ChainExhausted, cause: rErr})
-									return
-								}
-								outWriter.Send(nil, rErr)
-								return
-							}
-							if outWriter.Send(next, nil) {
-								return
-							}
-						}
-					}(selection, sr, buffered)
-					return outReader, nil
-				}
-			}
-
-			if streamErr != nil && ctx.Err() == nil &&
-				attempt < retries && isRetryableStreamError(streamErr) {
-				backoff := backoffOf(attempt)
-				log.Printf("[task-llm] task %s 提交前流失败,%v 后同 provider 重试 (%d/%d): %v",
-					taskID, backoff, attempt+1, retries, streamErr)
-				if sleepCtx(ctx, backoff) {
+				if rErr != nil {
+					sr.Close()
+					streamErr = rErr
 					break
 				}
-				continue
+				pending = append(pending, chunk)
+				if einomodel.MsgCommitsOutput(chunk) {
+					committed = true
+					break
+				}
 			}
-			break
+			if committed {
+				// First substantive output observed: stream buffered + remaining chunks lazily.
+				outReader, outWriter := schema.Pipe[*schema.Message](0)
+				buffered := pending
+				go func(sel taskLLMSelection, src *schema.StreamReader[*schema.Message], initChunks []*schema.Message) {
+					defer src.Close()
+					defer outWriter.Close()
+					for _, b := range initChunks {
+						if outWriter.Send(b, nil) {
+							return
+						}
+					}
+					for {
+						next, rErr := src.Recv()
+						if errors.Is(rErr, io.EOF) {
+							return
+						}
+						if rErr != nil {
+							if sel.profileID != 0 && isQuotaExhaustedError(rErr) {
+								transition, markErr := hooks.exhaust(sel, rErr)
+								if markErr != nil {
+									cause := fmt.Errorf("mark profile quota exhausted after %v: %w", rErr, markErr)
+									outWriter.Send(nil, &taskLLMError{taskID: taskID, cause: cause})
+									return
+								}
+								if transition.Advanced && !transition.Stale && hooks.transition != nil {
+									hooks.transition(sel, transition, rErr)
+								}
+								outWriter.Send(nil, &taskLLMError{taskID: taskID, chainExhausted: transition.ChainExhausted, cause: rErr})
+								return
+							}
+							outWriter.Send(nil, rErr)
+							return
+						}
+						if outWriter.Send(next, nil) {
+							return
+						}
+					}
+				}(selection, sr, buffered)
+				return outReader, nil
+			}
 		}
 
 		// Pre-commit error: either non-quota/unbound error, or rotate to next profile.
@@ -400,49 +363,6 @@ func streamTaskLLM(ctx context.Context, taskID string, input []*schema.Message, 
 		}
 		// No output reached the caller yet; safely replay on the next profile.
 	}
-}
-
-func msgCommitsOutput(m *schema.Message) bool {
-	if m == nil {
-		return false
-	}
-	if m.Content != "" || m.ReasoningContent != "" || len(m.ToolCalls) > 0 {
-		return true
-	}
-	return m.ResponseMeta != nil && m.ResponseMeta.FinishReason != ""
-}
-
-const sameProviderStreamRetries = 2
-
-var sameProviderRetryBackoff = func(attempt int) time.Duration {
-	return min(500*time.Millisecond*(1<<attempt), 4*time.Second)
-}
-
-func sameProviderRetryPolicy(r agent.RetryConfig) (retries int, backoff func(int) time.Duration) {
-	retries, backoff = sameProviderStreamRetries, sameProviderRetryBackoff
-	if r.StreamAttempts != 0 {
-		retries = max(r.StreamAttempts, 0)
-	}
-	if r.StreamInterval > 0 {
-		d := r.StreamInterval
-		backoff = func(int) time.Duration { return d }
-	}
-	return retries, backoff
-}
-
-func isRetryableStreamError(err error) bool {
-	if err == nil {
-		return false
-	}
-	if einomodel.IsQuotaExhausted(err) || einomodel.IsPromptTooLongError(err) {
-		return false
-	}
-	// HTTP 4xx errors are deterministic and 429/5xx APIErrors already exhausted
-	// ConnectAttempts retries in einomodel/retry.go; only transport/stream drops retry here.
-	if code := einomodel.StatusCode(err); code >= 400 {
-		return false
-	}
-	return true
 }
 
 func (r *taskLLMRuntime) CompactionWindow() int {

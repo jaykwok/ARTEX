@@ -6,14 +6,19 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/jaykwok/artex/agent"
 	"github.com/jaykwok/artex/db"
 	"github.com/jaykwok/artex/internal/einoruntime/middleware"
+	"github.com/jaykwok/artex/llmpool"
+	"github.com/jaykwok/artex/llmrec"
 	"github.com/cloudwego/eino/components/model"
 	"github.com/cloudwego/eino/schema"
 )
@@ -45,65 +50,6 @@ func (p *scriptedLLMProvider) Stream(context.Context, []*schema.Message, ...mode
 }
 
 func (p *scriptedLLMProvider) Generate(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.Message, error) {
-	sr, err := p.Stream(ctx, input, opts...)
-	if err != nil {
-		return nil, err
-	}
-	defer sr.Close()
-	var parts []*schema.Message
-	for {
-		ch, rErr := sr.Recv()
-		if errors.Is(rErr, io.EOF) {
-			break
-		}
-		if rErr != nil {
-			return nil, rErr
-		}
-		if ch != nil {
-			parts = append(parts, ch)
-		}
-	}
-	if len(parts) == 0 {
-		return &schema.Message{Role: schema.Assistant}, nil
-	}
-	return schema.ConcatMessages(parts)
-}
-
-func withZeroRetryBackoff() func() {
-	prev := sameProviderRetryBackoff
-	sameProviderRetryBackoff = func(int) time.Duration { return 0 }
-	return func() { sameProviderRetryBackoff = prev }
-}
-
-type flakyThenOKProvider struct {
-	failCount int
-	failErr   error
-	okChunks  []*schema.Message
-	calls     int
-}
-
-func (p *flakyThenOKProvider) WithTools([]*schema.ToolInfo) (model.ToolCallingChatModel, error) {
-	return p, nil
-}
-
-func (p *flakyThenOKProvider) Stream(context.Context, []*schema.Message, ...model.Option) (*schema.StreamReader[*schema.Message], error) {
-	p.calls++
-	if p.calls <= p.failCount {
-		sr, sw := schema.Pipe[*schema.Message](2)
-		sw.Send(&schema.Message{Role: schema.Assistant}, nil)
-		sw.Send(nil, p.failErr)
-		sw.Close()
-		return sr, nil
-	}
-	sr, sw := schema.Pipe[*schema.Message](len(p.okChunks) + 1)
-	for _, ch := range p.okChunks {
-		sw.Send(ch, nil)
-	}
-	sw.Close()
-	return sr, nil
-}
-
-func (p *flakyThenOKProvider) Generate(ctx context.Context, input []*schema.Message, opts ...model.Option) (*schema.Message, error) {
 	sr, err := p.Stream(ctx, input, opts...)
 	if err != nil {
 		return nil, err
@@ -381,7 +327,7 @@ func TestTaskLLMStreamRetriesStalePreStreamFailureAgainstReplacementChain(t *tes
 }
 
 func TestTaskLLMStreamDoesNotSwitchForOrdinaryErrors(t *testing.T) {
-	defer withZeroRetryBackoff()()
+	t.Parallel()
 	tests := []string{
 		"openai: status 429: rate limit exceeded",
 		"openai: status 401: invalid api key",
@@ -499,11 +445,24 @@ func TestTaskLLMRuntimeErrorSkipsWorkerReplay(t *testing.T) {
 }
 
 func TestTaskLLMStreamRetriesTransientPreCommitOnSameProvider(t *testing.T) {
-	defer withZeroRetryBackoff()()
-	provider := &flakyThenOKProvider{
-		failCount: 2,
-		failErr:   errors.New("anthropic: overloaded_error"),
-		okChunks:  []*schema.Message{{Role: schema.Assistant}, schema.AssistantMessage("ok", nil)},
+	t.Parallel()
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := calls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		if n <= 2 {
+			_, _ = io.WriteString(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\nevent: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"overloaded\"}}\n\n")
+			return
+		}
+		_, _ = io.WriteString(w, "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n")
+	}))
+	defer srv.Close()
+
+	cfg := agent.ConfigFrom("anthropic", "claude-sonnet-4", srv.URL, "sk-test", "")
+	cfg.Retry = agent.RetryConfig{StreamAttempts: 2, StreamInterval: time.Millisecond}
+	provider, err := cfg.NewChatModel()
+	if err != nil {
+		t.Fatal(err)
 	}
 	exhausted := 0
 	hooks := taskLLMStreamHooks{
@@ -515,26 +474,37 @@ func TestTaskLLMStreamRetriesTransientPreCommitOnSameProvider(t *testing.T) {
 			return db.TaskLLMTransition{}, nil
 		},
 	}
-	events, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "7", nil, nil, nil, hooks))
+	events, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "7", []*schema.Message{schema.UserMessage("hi")}, nil, nil, hooks))
 	if err != nil {
 		t.Fatalf("transient pre-commit failure should have been retried to success, got %v", err)
 	}
-	if provider.calls != 3 {
-		t.Fatalf("provider calls=%d, want 3 (1 initial + 2 retries)", provider.calls)
+	if calls.Load() != 3 {
+		t.Fatalf("provider calls=%d, want 3 (1 initial + 2 retries)", calls.Load())
 	}
 	if exhausted != 0 {
 		t.Fatalf("same-provider retry must not change failover state (exhausted=%d)", exhausted)
 	}
-	if len(events) == 0 || events[len(events)-1].Content != "ok" {
-		t.Fatalf("recovered stream missing its committed output: %+v", events)
+	msg, err := schema.ConcatMessages(events)
+	if err != nil || msg.Content != "ok" {
+		t.Fatalf("recovered stream missing its committed output: events=%+v err=%v", events, err)
 	}
 }
 
 func TestTaskLLMStreamSurfacesTransientAfterRetriesExhausted(t *testing.T) {
-	defer withZeroRetryBackoff()()
-	provider := &flakyThenOKProvider{
-		failCount: 99,
-		failErr:   errors.New("dial tcp: connection reset by peer"),
+	t.Parallel()
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: error\ndata: {\"type\":\"error\",\"error\":{\"code\":\"server_error\",\"message\":\"stream error\"}}\n\n")
+	}))
+	defer srv.Close()
+
+	cfg := agent.ConfigFrom("openai-responses", "gpt-5", srv.URL, "sk-test", "")
+	cfg.Retry = agent.RetryConfig{StreamAttempts: 2, StreamInterval: time.Millisecond}
+	provider, err := cfg.NewChatModel()
+	if err != nil {
+		t.Fatal(err)
 	}
 	hooks := taskLLMStreamHooks{
 		current: func() (taskLLMSelection, error) {
@@ -544,20 +514,30 @@ func TestTaskLLMStreamSurfacesTransientAfterRetriesExhausted(t *testing.T) {
 			return db.TaskLLMTransition{}, nil
 		},
 	}
-	_, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "7", nil, nil, nil, hooks))
+	_, err = collectTaskLLMStream(streamTaskLLM(context.Background(), "7", []*schema.Message{schema.UserMessage("hi")}, nil, nil, hooks))
 	if err == nil {
 		t.Fatal("persistent transient failure must still surface an error")
 	}
-	if provider.calls != sameProviderStreamRetries+1 {
-		t.Fatalf("provider calls=%d, want %d", provider.calls, sameProviderStreamRetries+1)
+	if calls.Load() != 3 {
+		t.Fatalf("provider calls=%d, want 3 (1 initial + 2 retries)", calls.Load())
 	}
 }
 
 func TestTaskLLMStreamDoesNotRetryDeterministicRejection(t *testing.T) {
-	defer withZeroRetryBackoff()()
-	provider := &flakyThenOKProvider{
-		failCount: 99,
-		failErr:   errors.New("anthropic: status 400: messages.1: invalid request"),
+	t.Parallel()
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":{"type":"invalid_request_error","message":"messages.1: invalid request"}}`)
+	}))
+	defer srv.Close()
+
+	cfg := agent.ConfigFrom("anthropic", "claude-sonnet-4", srv.URL, "sk-test", "")
+	cfg.Retry = agent.RetryConfig{StreamAttempts: 3, StreamInterval: time.Millisecond}
+	provider, err := cfg.NewChatModel()
+	if err != nil {
+		t.Fatal(err)
 	}
 	hooks := taskLLMStreamHooks{
 		current: func() (taskLLMSelection, error) {
@@ -567,13 +547,132 @@ func TestTaskLLMStreamDoesNotRetryDeterministicRejection(t *testing.T) {
 			return db.TaskLLMTransition{}, nil
 		},
 	}
-	_, err := collectTaskLLMStream(streamTaskLLM(context.Background(), "7", nil, nil, nil, hooks))
+	_, err = collectTaskLLMStream(streamTaskLLM(context.Background(), "7", []*schema.Message{schema.UserMessage("hi")}, nil, nil, hooks))
 	if err == nil {
 		t.Fatal("expected the deterministic rejection to surface")
 	}
-	if provider.calls != 1 {
-		t.Fatalf("deterministic 4xx must not be retried: provider calls=%d, want 1", provider.calls)
+	if calls.Load() != 1 {
+		t.Fatalf("deterministic 4xx must not be retried: provider calls=%d, want 1", calls.Load())
 	}
+}
+
+// Conversation / direct provider callers (outside taskLLMRuntime) automatically
+// receive same-provider pre-commit stream retry and llmpool failover runs AFTER
+// each member finishes its own stream retries without multiplying the chain.
+func TestDirectProviderAndPoolStreamRetryOrder(t *testing.T) {
+	t.Parallel()
+
+	t.Run("member_recovers_without_tripping_pool", func(t *testing.T) {
+		t.Parallel()
+		var aCalls, bCalls atomic.Int32
+		srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			n := aCalls.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			if n <= 2 {
+				_, _ = io.WriteString(w, "event: error\ndata: {\"type\":\"error\",\"error\":{\"code\":\"server_error\",\"message\":\"stream error\"}}\n\n")
+				return
+			}
+			_, _ = io.WriteString(w, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"from-a\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n")
+		}))
+		defer srvA.Close()
+		srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			bCalls.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"from-b\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n")
+		}))
+		defer srvB.Close()
+
+		cfgA := agent.ConfigFrom("openai-responses", "gpt-5", srvA.URL, "sk-a", "")
+		cfgA.Retry = agent.RetryConfig{StreamAttempts: 2, StreamInterval: time.Millisecond}
+		provA, err := cfgA.NewChatModel()
+		if err != nil {
+			t.Fatal(err)
+		}
+		provA = llmrec.Wrap(provA, nil, cfgA.Model, "A", "", "", func() bool { return true })
+
+		cfgB := agent.ConfigFrom("openai-responses", "gpt-5", srvB.URL, "sk-b", "")
+		cfgB.Retry = agent.RetryConfig{StreamAttempts: 2, StreamInterval: time.Millisecond}
+		provB, err := cfgB.NewChatModel()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		reg := llmpool.NewRegistry(nil, nil)
+		pool := llmpool.New([]*llmpool.Member{
+			{ID: 1, Name: "A", Model: "gpt-5", Rank: llmpool.RankActive, Prov: provA},
+			{ID: 2, Name: "B", Model: "gpt-5", Rank: 10, Prov: provB},
+		}, reg)
+
+		sr, err := pool.Stream(context.Background(), []*schema.Message{schema.UserMessage("hi")})
+		if err != nil {
+			t.Fatalf("pool.Stream: %v", err)
+		}
+		msg, err := schema.ConcatMessageStream(sr)
+		if err != nil {
+			t.Fatalf("ConcatMessageStream: %v", err)
+		}
+		if msg.Content != "from-a" {
+			t.Fatalf("content=%q, want from-a", msg.Content)
+		}
+		if aCalls.Load() != 3 || bCalls.Load() != 0 {
+			t.Fatalf("calls a=%d b=%d, want 3 / 0 (same-provider retry before pool failover)", aCalls.Load(), bCalls.Load())
+		}
+		if st := reg.Get(1); st.Fails != 0 {
+			t.Fatalf("recovered member A should not accrue pool failures: %+v", st)
+		}
+	})
+
+	t.Run("member_exhausts_stream_retries_then_fails_over_once", func(t *testing.T) {
+		t.Parallel()
+		var aCalls, bCalls atomic.Int32
+		srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			aCalls.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\nevent: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"overloaded\"}}\n\n")
+		}))
+		defer srvA.Close()
+		srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			bCalls.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, "event: error\ndata: {\"type\":\"error\",\"error\":{\"code\":\"server_error\",\"message\":\"b down\"}}\n\n")
+		}))
+		defer srvB.Close()
+
+		cfgA := agent.ConfigFrom("anthropic", "claude-sonnet-4", srvA.URL, "sk-a", "")
+		cfgA.Retry = agent.RetryConfig{StreamAttempts: 1, StreamInterval: time.Millisecond}
+		provA, err := cfgA.NewChatModel()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfgB := agent.ConfigFrom("openai-responses", "gpt-5", srvB.URL, "sk-b", "")
+		cfgB.Retry = agent.RetryConfig{StreamAttempts: 2, StreamInterval: time.Millisecond}
+		provB, err := cfgB.NewChatModel()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		reg := llmpool.NewRegistry(nil, nil)
+		pool := llmpool.New([]*llmpool.Member{
+			{ID: 1, Name: "A", Model: "claude-sonnet-4", Rank: llmpool.RankActive, Prov: provA},
+			{ID: 2, Name: "B", Model: "gpt-5", Rank: 10, Prov: provB},
+		}, reg)
+
+		sr, err := pool.Stream(context.Background(), []*schema.Message{schema.UserMessage("hi")})
+		if sr != nil {
+			sr.Close()
+		}
+		if !errors.Is(err, llmpool.ErrExhausted) {
+			t.Fatalf("err=%v, want ErrExhausted", err)
+		}
+		// Member A: 1 initial + 1 retry = 2; Member B: 1 initial + 2 retries = 3.
+		// Pool must NOT replay the whole chain after ErrExhausted.
+		if aCalls.Load() != 2 || bCalls.Load() != 3 {
+			t.Fatalf("calls a=%d b=%d, want 2 / 3", aCalls.Load(), bCalls.Load())
+		}
+		if reg.Get(1).Fails != 1 || reg.Get(2).Fails != 1 {
+			t.Fatalf("expected 1 pool failure each: A=%+v B=%+v", reg.Get(1), reg.Get(2))
+		}
+	})
 }
 
 func TestEngineReadyForTaskOverride(t *testing.T) {
